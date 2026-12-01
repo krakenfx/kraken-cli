@@ -278,6 +278,18 @@ mod tests {
         };
         assert_eq!(level3.endpoint(), Endpoint::L3);
     }
+
+    #[test]
+    fn whole_feed_instrument_subscription_survives_retain() {
+        // An empty instrument list is the whole feed, so evicting symbols
+        // must not turn it into "subscribes to nothing".
+        let mut sub = WsSubscription::Instrument {
+            symbol: vec![],
+            snapshot: None,
+        };
+        assert!(sub.retain_symbols(|_| false));
+        assert!(sub.symbols().is_empty());
+    }
 }
 
 #[cfg(test)]
