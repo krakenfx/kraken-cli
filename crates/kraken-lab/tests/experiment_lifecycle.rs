@@ -97,6 +97,23 @@ fn failing_criteria_produce_a_failing_verdict_with_named_checks() {
 }
 
 #[test]
+fn an_underivable_return_fails_the_return_criterion() {
+    let mut card = score(&stopped_session()).unwrap();
+    // What a zero-balance epoch scores: no return to compare.
+    card.metrics.return_pct = None;
+    let verdict = Criteria {
+        min_return_pct: Some(dec!(1.0)),
+        ..Criteria::default()
+    }
+    .evaluate(&card);
+
+    assert!(!verdict.pass);
+    assert_eq!(verdict.checks[0].criterion, "min_return_pct");
+    assert!(verdict.checks[0].observed.is_none());
+    assert!(!verdict.checks[0].pass);
+}
+
+#[test]
 fn on_disk_tamper_is_damage_at_show() {
     let base = tempfile::tempdir().unwrap();
     let lab = Lab::new(base.path());
