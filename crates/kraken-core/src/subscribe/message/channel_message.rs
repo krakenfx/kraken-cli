@@ -288,6 +288,20 @@ mod tests {
     }
 
     #[test]
+    fn decodes_execution_canceled_event() {
+        let raw = r#"{"channel":"executions","type":"update","data":[{
+            "order_id":"OK4GJX-KSTLS-7DZZO5","order_userref":3,"symbol":"BTC/USD",
+            "exec_type":"canceled","order_status":"canceled","cum_qty":0.0,"cum_cost":0.0,
+            "avg_price":0.0,"fee_usd_equiv":0.0,"cancel_reason":"User requested",
+            "reason":"User requested","timestamp":"2023-09-22T10:34:12.130427Z"}],"sequence":11}"#;
+        let ChannelData::Executions(data) = round_trips(raw).body else {
+            panic!("expected Executions");
+        };
+        assert_eq!(data[0].exec_type, ExecType::Canceled);
+        assert_eq!(data[0].order_status, Some(OrderStatus::Canceled));
+    }
+
+    #[test]
     fn decodes_balance_ledger_update() {
         let raw = r#"{"channel":"balances","type":"update","data":[{
             "ledger_id":"AAICKV-NMQSR-ZO5IJD","ref_id":"AGBB7L-HT5LX-J3BB4A",
