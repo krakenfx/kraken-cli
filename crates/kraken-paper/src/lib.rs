@@ -1055,6 +1055,22 @@ mod tests {
     }
 
     #[test]
+    fn test_market_buy_fee_counts_against_balance() {
+        // 0.1 BTC at 50,000 costs the whole 5,000 USD; the fee does not fit.
+        let mut state = PaperState::new(dec!(5000.0), "USD");
+        let result = state.place_market_order(
+            OrderSide::Buy,
+            "BTCUSD",
+            dec!(0.1),
+            dec!(50000.0),
+            dec!(49900.0),
+        );
+        let err = result.unwrap_err().to_string();
+        assert!(err.contains("Insufficient USD"));
+        assert_eq!(*state.balances.get("USD").unwrap(), dec!(5000.0));
+    }
+
+    #[test]
     fn test_market_sell_insufficient_balance() {
         let mut state = PaperState::new(dec!(10000.0), "USD");
         let result = state.place_market_order(
