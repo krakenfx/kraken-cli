@@ -3,6 +3,7 @@ name: recipe-launch-grid-bot
 version: 1.0.0
 description: "Deploy a grid trading bot with paper validation and live safety controls."
 metadata:
+  kraken_cli_version: "0.6.0"
   openclaw:
     category: "recipe"
     domain: "strategy"
@@ -12,6 +13,8 @@ metadata:
 ---
 
 # Launch a Grid Bot
+
+Once per session for each distinct `metadata.kraken_cli_version`, pass this skill's stamp to `kraken whats-new --skill-cli-version <version>` or to `kraken_whats_new` as `skill_cli_version`. If the option is unavailable, compare the stamp with `kraken --version` or MCP `serverInfo.version`.
 
 > **PREREQUISITE:** Load the following skills to execute this recipe: `kraken-grid-trading`, `kraken-paper-to-live`
 
@@ -23,7 +26,7 @@ Deploy a grid of buy and sell orders across a price range.
 
 1. Get current price: `PRICE=$(kraken ticker BTCUSD -o json 2>/dev/null | jq -r '.[].last_price')`
 2. Compute grid levels (e.g., 3 levels at $1000 spacing): `BUY1=$(echo "$PRICE - 1000" | bc)`, `BUY2=$(echo "$PRICE - 2000" | bc)`, `BUY3=$(echo "$PRICE - 3000" | bc)`, `SELL1=$(echo "$PRICE + 1000" | bc)`, `SELL2=$(echo "$PRICE + 2000" | bc)`, `SELL3=$(echo "$PRICE + 3000" | bc)`
-3. Paper-test the grid in its own workspace: `kraken workspace create sandbox --capital 10000 --mode paper -o json 2>/dev/null`
+3. Paper-test the grid in its own workspace: `kraken workspace create sandbox --capital 10000 --mode paper --fee-rate "${PAPER_FEE_RATE:?Set PAPER_FEE_RATE to your chosen fee fraction}" -o json`. Stop the recipe if creation fails.
 4. Place paper buy levels: `kraken --workspace sandbox paper buy BTCUSD 0.001 --type limit --price $BUY1 -o json 2>/dev/null` (repeat for BUY2, BUY3)
 5. Place paper sell levels: `kraken --workspace sandbox paper sell BTCUSD 0.001 --type limit --price $SELL1 -o json 2>/dev/null` (repeat for SELL2, SELL3)
 6. Monitor paper fills: `kraken --workspace sandbox paper orders -o json 2>/dev/null`

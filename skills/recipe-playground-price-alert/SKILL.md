@@ -3,6 +3,7 @@ name: recipe-playground-price-alert
 version: 1.0.0
 description: "Example driver: drive a price-level-alert hypothesis into a recorded session."
 metadata:
+  kraken_cli_version: "0.6.0"
   openclaw:
     category: "recipe"
     domain: "playground"
@@ -12,6 +13,8 @@ metadata:
 ---
 
 # Playground: Price Alert
+
+Once per session for each distinct `metadata.kraken_cli_version`, pass this skill's stamp to `kraken whats-new --skill-cli-version <version>` or to `kraken_whats_new` as `skill_cli_version`. If the option is unavailable, compare the stamp with `kraken --version` or MCP `serverInfo.version`.
 
 > **PREREQUISITE:** Load `kraken-playground` and `kraken-alert-patterns` to run this recipe.
 > **This recipe is an example, not a boundary.** Adapt the steps to your hypothesis, or write your own driver (see `kraken-playground` → Driving Your Own Hypothesis).
@@ -52,7 +55,7 @@ $60,000. Check every 5 minutes. At the end, show which levels were hit and when.
 
 ## Start the Session
 
-Work inside a paper workspace (create one once: `kraken workspace create alerts --capital 10000 --mode paper`). Every session command below names it with `--workspace alerts`, because an exported `KRAKEN_WORKSPACE` does not reach a later shell, such as a `/loop` fire.
+Work inside a paper workspace (create one once: `kraken workspace create alerts --capital 10000 --mode paper --fee-rate "$PAPER_FEE_RATE"`). Every session command below names it with `--workspace alerts`, because an exported `KRAKEN_WORKSPACE` does not reach a later shell, such as a `/loop` fire.
 
 ```bash
 kraken --workspace alerts session start \

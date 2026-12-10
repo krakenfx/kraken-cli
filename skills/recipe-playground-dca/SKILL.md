@@ -3,6 +3,7 @@ name: recipe-playground-dca
 version: 1.0.0
 description: "Example driver: drive a time-based dollar-cost-averaging hypothesis into a recorded session."
 metadata:
+  kraken_cli_version: "0.6.0"
   openclaw:
     category: "recipe"
     domain: "sessions"
@@ -12,6 +13,8 @@ metadata:
 ---
 
 # Playground: DCA (Time-Gated)
+
+Once per session for each distinct `metadata.kraken_cli_version`, pass this skill's stamp to `kraken whats-new --skill-cli-version <version>` or to `kraken_whats_new` as `skill_cli_version`. If the option is unavailable, compare the stamp with `kraken --version` or MCP `serverInfo.version`.
 
 > **PREREQUISITE:** Load `kraken-playground` and `kraken-dca-strategy` to run this recipe.
 > **This recipe is an example, not a boundary.** Adapt the steps to your hypothesis, or write your own driver (see `kraken-playground` → Driving Your Own Hypothesis).
@@ -50,7 +53,7 @@ average cost. At the end, show P&L.
 
 ## Start the Session
 
-Work inside a paper workspace (create one once: `kraken workspace create dca --capital 10000 --mode paper`). Every session and order command below names it with `--workspace dca`. An exported `KRAKEN_WORKSPACE` does not reach a later shell, such as a `/loop` fire, and without a workspace `kraken order buy` trades the real account.
+Work inside a paper workspace (create one once: `kraken workspace create dca --capital 10000 --mode paper --fee-rate "$PAPER_FEE_RATE"`). Every session and order command below names it with `--workspace dca`. An exported `KRAKEN_WORKSPACE` does not reach a later shell, such as a `/loop` fire, and without a workspace `kraken order buy` trades the real account.
 
 ```bash
 kraken --workspace dca session start \

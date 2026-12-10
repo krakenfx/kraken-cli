@@ -1,10 +1,14 @@
-//! Stable error taxonomy for JSON envelopes and exit handling.
-//!
-//! Protocol-specific errors are normalized here so every surface exposes the
-//! same categories.
+//! Stable error taxonomy for JSON envelopes and exit handling. A domain crate's
+//! failure keeps the category that crate assigns; only the transports'
+//! mappings, which carry published guidance, are decided here.
 
+pub use kraken_core::ErrorCategory;
+use kraken_core::{Rejection, SpotRejection, VenueCode};
+use kraken_workspace::{allocation::Refusal, receipt::CancelCount};
 use serde::Serialize;
-use strum::{Display, EnumIter};
+
+const READ_BACKOFF: &str =
+    "Wait before retrying this read. If it fails again, increase the delay between attempts.";
 
 /// One order a cancel sweep could not close, named so the caller can retry it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -16,94 +20,91 @@ pub struct CancelFailure {
     pub verify_first: bool,
 }
 
-/// The structured face of a live-workspace gate refusal — one type both
-/// renderers consume. The `refusal` tag plus its fields land verbatim in the
-/// JSON envelope; [`Refusal::detail_lines`] renders the same facts as rows.
-#[derive(Debug, Clone, Serialize)]
-#[serde(tag = "refusal", rename_all = "snake_case")]
-pub enum Refusal {
-    /// The order spends beyond what the allocation ledger holds free of
-    /// reservations.
-    AllocationBudget {
-        workspace: String,
-        /// The asset the order spends (a pair leg, not necessarily the
-        /// allocation currency).
-        funding: String,
-        #[serde(with = "rust_decimal::serde::str")]
-        available: rust_decimal::Decimal,
-        #[serde(with = "rust_decimal::serde::str")]
-        required: rust_decimal::Decimal,
-        /// False when the ledger could not be fully confirmed against the
-        /// venue, so `available` may be stale.
-        reconciled: bool,
-    },
-    /// Live claims exceed what the account holds.
-    OverAllocated {
-        workspace: String,
-        backing: kraken_workspace::backing::Backing,
-    },
-    /// The account balance could not be read, so the claim is uncheckable.
-    Unverified {
-        workspace: String,
-        backing: kraken_workspace::backing::Backing,
-    },
+/// The code and its facts, one per line, as the envelope carries them.
+fn coded_lines(rejection: &Rejection) -> Vec<String> {
+    let fields = flat_fields(rejection);
+    let width = fields.keys().map(String::len).max().unwrap_or(0) + 1;
+    fields
+        .iter()
+        .map(|(key, value)| {
+            let label = format!("{key}:");
+            format!("  {label:<width$} {}", crate::output::cell(value))
+        })
+        .collect()
 }
 
-impl Refusal {
-    /// The envelope facts as aligned rows for the table-mode error render —
-    /// same style as the cancel sweep's detail lines.
-    fn detail_lines(&self) -> Vec<String> {
-        match self {
-            Self::AllocationBudget {
-                workspace,
-                funding,
-                available,
-                required,
-                reconciled,
-            } => {
-                let mut lines = vec![
-                    "  refused:    allocation budget".to_string(),
-                    format!("  workspace:  {workspace}"),
-                    format!("  available:  {available} {funding}"),
-                    format!("  required:   {required} {funding}"),
-                ];
-                if !reconciled {
-                    lines.push(
-                        "  note:       ledger unconfirmed by the venue; available may be stale"
-                            .to_string(),
-                    );
-                }
-                lines
-            }
-            Self::OverAllocated { workspace, backing }
-            | Self::Unverified { workspace, backing } => {
-                let kind = match self {
-                    Self::Unverified { .. } => "backing unverified",
-                    _ => "backing over-allocated",
-                };
-                vec![
-                    format!("  refused:    {kind}"),
-                    format!("  workspace:  {workspace}"),
-                    format!("  allocation: {} {}", backing.allocation, backing.asset),
-                    format!(
-                        "  account:    {} {}",
-                        backing
-                            .account
-                            .map_or_else(|| "unread".to_string(), |held| held.to_string()),
-                        backing.asset
-                    ),
-                    format!(
-                        "  elsewhere:  {} {} claimed by other live workspaces",
-                        backing.allocated_elsewhere, backing.asset
-                    ),
-                ]
-            }
+/// The tag and fields of one of our tagged enums, as one JSON object.
+fn flat_fields(fields: &impl Serialize) -> serde_json::Map<String, serde_json::Value> {
+    match serde_json::to_value(fields) {
+        Ok(serde_json::Value::Object(fields)) => fields,
+        Ok(_) => serde_json::Map::new(),
+        Err(err) => {
+            tracing::warn!(error = %err, "fields left out of the error output");
+            serde_json::Map::new()
         }
     }
 }
 
-/// Kraken's reply for a transaction ID its trading engine does not hold open.
-const UNKNOWN_ORDER_CODE: &str = "EOrder:Unknown order";
+/// A gate refusal's facts as aligned rows for the table-mode error render,
+/// in the cancel sweep's detail style.
+fn refusal_lines(refusal: &Refusal) -> Vec<String> {
+    match refusal {
+        Refusal::Budget {
+            workspace,
+            funding,
+            available,
+            required,
+            reconciled,
+            exit: _,
+        } => {
+            let mut lines = vec![
+                "  refused:    allocation budget".to_string(),
+                format!("  workspace:  {workspace}"),
+                format!("  available:  {available} {funding}"),
+                format!("  required:   {required} {funding}"),
+            ];
+            if !reconciled {
+                lines.push(
+                    "  note:       ledger unconfirmed by the venue; available may be stale unless \
+                     the order is an exit"
+                        .to_string(),
+                );
+            }
+            lines
+        }
+        Refusal::OverAllocated { workspace, backing } => {
+            backing_lines("backing over-allocated", workspace, backing)
+        }
+        Refusal::Unverified { workspace, backing } => {
+            backing_lines("backing unverified", workspace, backing)
+        }
+        // Converted to its own error, never held as a refusal.
+        Refusal::Money(_) => Vec::new(),
+    }
+}
+
+fn backing_lines(
+    kind: &str,
+    workspace: &kraken_workspace::WorkspaceName,
+    backing: &kraken_workspace::backing::Backing,
+) -> Vec<String> {
+    vec![
+        format!("  refused:    {kind}"),
+        format!("  workspace:  {workspace}"),
+        format!("  allocation: {} {}", backing.allocation, backing.asset),
+        format!(
+            "  account:    {} {}",
+            backing
+                .account
+                .map_or_else(|| "unread".to_string(), |held| held.to_string()),
+            backing.asset
+        ),
+        format!(
+            "  elsewhere:  {} {} claimed by other live workspaces",
+            backing.allocated_elsewhere, backing.asset
+        ),
+    ]
+}
 
 /// The one-line summary of a mixed cancel sweep. The middle clause is dropped
 /// when nothing was already gone, so the common failure keeps its old wording.
@@ -111,7 +112,15 @@ fn cancel_summary(
     cancelled: &[String],
     already_gone: &[String],
     failed: &[CancelFailure],
+    totals: &Option<CancelCount>,
 ) -> String {
+    if let Some(totals) = totals {
+        return format!(
+            "venue reported a cancellation count of {}; {} request(s) failed",
+            totals.count,
+            failed.len()
+        );
+    }
     let total = cancelled.len() + already_gone.len() + failed.len();
     let gone = if already_gone.is_empty() {
         String::new()
@@ -125,32 +134,15 @@ fn cancel_summary(
     )
 }
 
-/// Top-level error categories used in JSON error envelopes and exit codes.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Display, EnumIter)]
-#[strum(serialize_all = "snake_case")]
-pub enum ErrorCategory {
-    Api,
-    Auth,
-    Network,
-    RateLimit,
-    Validation,
-    Config,
-    // snake_case would render "web_socket"; the envelope code is "websocket".
-    #[strum(to_string = "websocket")]
-    WebSocket,
-    Io,
-    Timeout,
-    Parse,
-}
-
-/// The primary error type for all CLI operations.
 #[derive(Debug, thiserror::Error)]
 pub enum KrakenError {
-    #[error("{message}")]
-    Api {
-        category: ErrorCategory,
-        message: String,
-    },
+    #[error("{0}")]
+    Api(String),
+
+    /// A read failed temporarily and can be repeated without changing account
+    /// state.
+    #[error("{0}")]
+    RetryableRead(String),
 
     #[error("Authentication failed: {0}")]
     Auth(String),
@@ -160,7 +152,7 @@ pub enum KrakenError {
     #[error("{message}")]
     NotPromotable {
         message: String,
-        checklist: serde_json::Value,
+        checklist: Box<kraken_workspace::promote::PromotionChecklist>,
     },
 
     /// Some orders closed at the venue and some did not. Every list rides the
@@ -168,10 +160,11 @@ pub enum KrakenError {
     /// needs the failures by name to retry. Fails the command so a flatten
     /// that only partly worked can never read as success.
     ///
-    /// `already_gone` counts toward the total but not the failures: the venue
-    /// holds no such order, so there was nothing left to cancel.
-    #[error("{}", cancel_summary(cancelled, already_gone, failed))]
+    /// Without venue totals, `already_gone` contributes to the number of
+    /// requests. With totals, the summary reports the venue’s count directly.
+    #[error("{}", cancel_summary(cancelled, already_gone, failed, totals))]
     PartialCancel {
+        totals: Option<CancelCount>,
         cancelled: Vec<String>,
         already_gone: Vec<String>,
         failed: Vec<CancelFailure>,
@@ -200,12 +193,16 @@ pub enum KrakenError {
 
     /// A pre-venue refusal from a live-workspace gate, structured so both
     /// output modes carry the same facts: typed envelope fields for agents,
-    /// detail rows for humans. `message` keeps the full prose, so the
-    /// rendered text is identical to the plain `Validation` form it replaced.
-    #[error("Validation error: {message}")]
-    Refused {
+    /// detail rows for humans, under the plain `Validation` prose.
+    #[error("Validation error: {0}")]
+    Refused(Box<Refusal>),
+
+    /// A failure with a stable `code` and the facts to fix it; see
+    /// [`Rejection`]. It shows the prefix of its code's category.
+    #[error("{}", Self::categorized(rejection.category(), message.clone()))]
+    Coded {
         message: String,
-        refusal: Box<Refusal>,
+        rejection: Rejection,
     },
 
     #[error("Configuration error: {0}")]
@@ -217,11 +214,20 @@ pub enum KrakenError {
     #[error("WebSocket error: {message}")]
     WebSocket { message: String, verify_first: bool },
 
-    /// A REST write that may have executed without proof — `verify_first` in
-    /// the envelope. The cause, the failure that hid the outcome, shapes the
+    /// A REST or WS write that may have executed without proof — `verify_first`
+    /// in the envelope. The cause, the failure that hid the outcome, shapes the
     /// rest of it.
     #[error("{0}; the request may have executed — verify its state before retrying")]
     Unconfirmed(Box<KrakenError>),
+
+    /// A WS batch that did not wholly succeed: its most actionable failure
+    /// shapes the envelope under the summary. With none, every shortfall is a
+    /// reply that never came, which a dropped socket explains: `websocket`.
+    #[error("{summary}")]
+    PartialBatch {
+        summary: String,
+        lead: Option<Box<KrakenError>>,
+    },
 
     #[error("I/O error: {0}")]
     Io(#[from] std::io::Error),
@@ -240,15 +246,16 @@ pub enum KrakenError {
 }
 
 impl KrakenError {
-    /// Returns the error category for JSON envelope output.
     pub fn category(&self) -> ErrorCategory {
         match self {
-            Self::Api { category, .. } => *category,
             Self::Unconfirmed(cause) => cause.category(),
+            Self::PartialBatch { lead, .. } => lead
+                .as_deref()
+                .map_or(ErrorCategory::WebSocket, Self::category),
             Self::Auth(_) => ErrorCategory::Auth,
             Self::Network(_) => ErrorCategory::Network,
             Self::RateLimit { .. } => ErrorCategory::RateLimit,
-            Self::Validation(_) | Self::Refused { .. } | Self::NotPromotable { .. } => {
+            Self::Validation(_) | Self::Refused(_) | Self::NotPromotable { .. } => {
                 ErrorCategory::Validation
             }
             Self::Config(_) => ErrorCategory::Config,
@@ -258,8 +265,96 @@ impl KrakenError {
             Self::Task(_) => ErrorCategory::Io,
             Self::Timeout(_) => ErrorCategory::Timeout,
             Self::Parse(_) => ErrorCategory::Parse,
-            Self::Other(_) | Self::PartialCancel { .. } | Self::UnknownOrder(_) => {
-                ErrorCategory::Api
+            Self::Coded { rejection, .. } => rejection.category(),
+            Self::Api(_)
+            | Self::RetryableRead(_)
+            | Self::Other(_)
+            | Self::PartialCancel { .. }
+            | Self::UnknownOrder(_) => ErrorCategory::Api,
+        }
+    }
+
+    /// A coded failure, with what the source text leaves out appended.
+    fn coded(message: String, rejection: Rejection) -> Self {
+        let message = match rejection.explanation() {
+            Some(explanation) => format!("{message}: {explanation}"),
+            None => message,
+        };
+        Self::Coded { message, rejection }
+    }
+
+    /// A domain failure under the category its own crate assigns, worded by
+    /// its own `Display`.
+    pub(crate) fn categorized(category: ErrorCategory, message: String) -> Self {
+        match category {
+            ErrorCategory::Validation => Self::Validation(message),
+            ErrorCategory::Config => Self::Config(message),
+            ErrorCategory::Parse => Self::Parse(message),
+            ErrorCategory::Io => Self::Io(std::io::Error::other(message)),
+            ErrorCategory::Auth => Self::Auth(message),
+            ErrorCategory::Network => Self::Network(message),
+            ErrorCategory::Timeout => Self::Timeout(message),
+            ErrorCategory::WebSocket => Self::websocket(message),
+            ErrorCategory::Api => Self::Api(message),
+            // Throttle guidance comes only from a venue code, which no domain
+            // crate sees; each crate's bridge test fails if one claims it.
+            ErrorCategory::RateLimit => Self::Api(message),
+        }
+    }
+
+    /// The same failure — category, envelope fields, `verify_first` — with its
+    /// own message passed through `reword`. A category's `Display` prefix
+    /// stays outside, so added context lands after it.
+    pub(crate) fn reword(self, reword: impl FnOnce(String) -> String) -> Self {
+        match self {
+            Self::Api(message) => Self::Api(reword(message)),
+            Self::RetryableRead(message) => Self::RetryableRead(reword(message)),
+            Self::Auth(reason) => Self::Auth(reword(reason)),
+            Self::NotPromotable { message, checklist } => Self::NotPromotable {
+                message: reword(message),
+                checklist,
+            },
+            // A sweep's summary is counted from its order lists, and a gate
+            // refusal's prose is the domain's: neither is worded.
+            Self::PartialCancel { .. } | Self::Refused(_) => self,
+            Self::Coded { message, rejection } => Self::Coded {
+                message: reword(message),
+                rejection,
+            },
+            Self::UnknownOrder(message) => Self::UnknownOrder(reword(message)),
+            Self::Network(message) => Self::Network(reword(message)),
+            Self::RateLimit {
+                message,
+                suggestion,
+                retryable,
+                docs_url,
+            } => Self::RateLimit {
+                message: reword(message),
+                suggestion,
+                retryable,
+                docs_url,
+            },
+            Self::Validation(message) => Self::Validation(reword(message)),
+            Self::Config(message) => Self::Config(reword(message)),
+            Self::WebSocket {
+                message,
+                verify_first,
+            } => Self::WebSocket {
+                message: reword(message),
+                verify_first,
+            },
+            Self::Unconfirmed(cause) => Self::Unconfirmed(Box::new(cause.reword(reword))),
+            Self::PartialBatch { summary, lead } => Self::PartialBatch {
+                summary: reword(summary),
+                lead,
+            },
+            Self::Io(err) => Self::Io(std::io::Error::new(err.kind(), reword(err.to_string()))),
+            Self::Task(message) => Self::Task(reword(message)),
+            Self::Timeout(message) => Self::Timeout(reword(message)),
+            Self::Parse(message) => Self::Parse(reword(message)),
+            Self::Other(err) => {
+                let message = reword(err.to_string());
+                Self::Other(err.context(message))
             }
         }
     }
@@ -279,7 +374,10 @@ impl KrakenError {
         match self {
             Self::Unconfirmed(_) => true,
             Self::WebSocket { verify_first, .. } => *verify_first,
-            Self::PartialCancel { failed, .. } => failed.iter().any(|f| f.verify_first),
+            Self::PartialCancel { totals, failed, .. } => {
+                totals.is_some_and(|ack| ack.pending == Some(true))
+                    || failed.iter().any(|f| f.verify_first)
+            }
             _ => false,
         }
     }
@@ -294,11 +392,11 @@ impl KrakenError {
         Self::Validation(format!("{label}: {inner}"))
     }
 
-    /// Constructs an API error from a Kraken error string (e.g. "EAPI:Invalid
-    /// key").
+    /// The failure a Kraken error string names: a throttle, an auth refusal, an
+    /// unknown order, a coded rejection, or a plain API error.
     pub(crate) fn from_kraken_error(msg: &str) -> Self {
-        if msg.starts_with("EAPI:Rate limit") {
-            return Self::RateLimit {
+        match VenueCode::from(msg) {
+            VenueCode::RestRateLimit => Self::RateLimit {
                 message: format!("Spot REST API rate limit exceeded ({msg})."),
                 suggestion: "Wait 5-15 seconds before retrying. Reduce request frequency. Use \
                              WebSocket streaming instead of REST polling for real-time data. \
@@ -310,10 +408,8 @@ impl KrakenError {
                     .to_string(),
                 retryable: true,
                 docs_url: SPOT_REST_RATE_LIMITS_DOCS.to_string(),
-            };
-        }
-        if msg.starts_with("EService:Throttled") || msg.starts_with("EService: Throttled") {
-            return Self::RateLimit {
+            },
+            VenueCode::Throttled => Self::RateLimit {
                 message: format!("Too many concurrent requests ({msg})."),
                 suggestion: "Reduce the number of parallel in-flight requests. This is a \
                              concurrency throttle, not a rate counter. Serialize requests or add \
@@ -321,10 +417,8 @@ impl KrakenError {
                     .to_string(),
                 retryable: true,
                 docs_url: SPOT_REST_RATE_LIMITS_DOCS.to_string(),
-            };
-        }
-        if msg.starts_with("EOrder:Rate limit") {
-            return Self::RateLimit {
+            },
+            VenueCode::TradingRateLimit => Self::RateLimit {
                 message: format!("Trading engine rate limit exceeded ({msg})."),
                 suggestion: "The matching engine has per-pair rate limits separate from the REST \
                              API. Cancelling orders within 5 seconds costs +8 per order. Amending \
@@ -334,10 +428,8 @@ impl KrakenError {
                     .to_string(),
                 retryable: true,
                 docs_url: "https://docs.kraken.com/api/docs/guides/spot-ratelimits".to_string(),
-            };
-        }
-        if msg == "apiLimitExceeded" {
-            return Self::RateLimit {
+            },
+            VenueCode::FuturesRateLimit => Self::RateLimit {
                 message: "Futures API rate limit exceeded.".to_string(),
                 suggestion: "Futures uses cost-based budgets: /derivatives endpoints have a \
                              budget of 500 per 10 seconds (sendorder costs 10, editorder costs \
@@ -349,21 +441,15 @@ impl KrakenError {
                 retryable: true,
                 docs_url: "https://docs.kraken.com/api/docs/guides/futures-rate-limits/"
                     .to_string(),
-            };
-        }
-        if msg.starts_with("EGeneral:Permission")
-            || msg.starts_with("EAPI:Invalid key")
-            || msg == "authenticationError"
-            || msg == "insufficientPrivileges"
-        {
-            return Self::Auth(msg.to_string());
-        }
-        if msg.starts_with(UNKNOWN_ORDER_CODE) {
-            return Self::UnknownOrder(msg.to_string());
-        }
-        Self::Api {
-            category: ErrorCategory::Api,
-            message: msg.to_string(),
+            },
+            VenueCode::AuthRejected => Self::Auth(msg.to_string()),
+            VenueCode::UnknownOrder => Self::UnknownOrder(msg.to_string()),
+            // A catch-all on purpose: `VenueCode::rejection` classifies every
+            // code, so a new coded rejection changes kraken-core only.
+            code => match code.rejection() {
+                Some(rejection) => Self::coded(msg.to_string(), rejection),
+                None => Self::Api(msg.to_string()),
+            },
         }
     }
 
@@ -375,6 +461,7 @@ impl KrakenError {
     pub(crate) fn detail_lines(&self) -> Vec<String> {
         match self {
             Self::PartialCancel {
+                totals,
                 cancelled,
                 already_gone,
                 failed,
@@ -384,6 +471,12 @@ impl KrakenError {
                     .iter()
                     .map(|f| format!("  failed:       {} — {}", f.txid, f.error))
                     .collect();
+                if let Some(totals) = totals {
+                    lines.push(format!("  venue count:  {}", totals.count));
+                    if let Some(pending) = totals.pending {
+                        lines.push(format!("  pending:      {pending}"));
+                    }
+                }
                 lines.extend(
                     already_gone.iter().map(|txid| {
                         format!("  already gone: {txid} — the venue holds no such order")
@@ -396,77 +489,108 @@ impl KrakenError {
                 );
                 lines
             }
-            Self::Refused { refusal, .. } => refusal.detail_lines(),
+            Self::Refused(refusal) => refusal_lines(refusal),
+            Self::RetryableRead(_) => vec![READ_BACKOFF.to_owned()],
+            Self::Coded { rejection, .. } => coded_lines(rejection),
             Self::Unconfirmed(cause) => cause.detail_lines(),
             _ => Vec::new(),
         }
     }
 
-    /// Builds the JSON error envelope.
-    ///
-    /// Rate limit errors include additional fields that LLM agents can use
-    /// to adapt their strategy: `suggestion`, `retryable`, and `docs_url`.
+    /// Temporary read failures carry backoff guidance. An uncertain write
+    /// requires verification even when its cause would normally allow a retry.
     pub fn to_json_envelope(&self) -> serde_json::Value {
         let mut envelope = self.envelope_fields();
         if self.is_verify_first() {
             envelope["verify_first"] = true.into();
+            // A rate-limit lead copies `retryable: true`, but a blind resend could
+            // place the unconfirmed order twice.
+            if envelope.get("retryable").is_some() {
+                envelope["retryable"] = false.into();
+            }
+            if let Some(suggestion) = envelope.get_mut("suggestion") {
+                *suggestion = "Check the state of the original request before any retry.".into();
+            }
         }
         envelope
     }
 
+    /// `error` and `message`, with the tag and fields of `fields` flat beside
+    /// them; a field named `error` or `message` would overwrite its namesake.
+    fn with_flat_fields(&self, fields: &impl Serialize) -> serde_json::Value {
+        let mut envelope = serde_json::Map::new();
+        envelope.insert("error".into(), self.category().to_string().into());
+        envelope.insert("message".into(), self.to_string().into());
+        envelope.extend(flat_fields(fields));
+        serde_json::Value::Object(envelope)
+    }
+
     fn envelope_fields(&self) -> serde_json::Value {
         match self {
+            Self::RetryableRead(message) => serde_json::json!({
+                "error": self.category().to_string(),
+                "message": message,
+                "retryable": true,
+                "suggestion": READ_BACKOFF,
+            }),
             Self::RateLimit {
                 message,
                 suggestion,
                 retryable,
                 docs_url,
             } => serde_json::json!({
-                "error": "rate_limit",
+                "error": self.category().to_string(),
                 "message": message,
                 "suggestion": suggestion,
                 "retryable": retryable,
                 "docs_url": docs_url,
             }),
-            Self::Unconfirmed(cause) => {
+            // The failure behind each shapes the envelope; their own text leads it.
+            Self::Unconfirmed(cause)
+            | Self::PartialBatch {
+                lead: Some(cause), ..
+            } => {
                 let mut envelope = cause.envelope_fields();
                 envelope["message"] = self.to_string().into();
                 envelope
             }
-            Self::NotPromotable { message, checklist } => serde_json::json!({
-                "error": "validation",
-                "message": message,
-                "checklist": checklist,
-            }),
-            Self::Refused { refusal, .. } => {
+            Self::NotPromotable { message, checklist } => {
                 let mut envelope = serde_json::json!({
-                    "error": "validation",
-                    "message": self.to_string(),
+                    "error": self.category().to_string(),
+                    "message": message,
                 });
-                // The refusal's tag and fields land flat beside `message`, so
-                // an agent reads `.refusal`/`.available` without re-parsing
-                // prose; serialization of our own enum cannot fail. `extend`
-                // overwrites on key collision, so no Refusal field may ever be
-                // named `error` or `message`.
-                if let (Some(envelope), Ok(serde_json::Value::Object(fields))) = (
-                    envelope.as_object_mut(),
-                    serde_json::to_value(refusal.as_ref()),
-                ) {
-                    envelope.extend(fields);
+                match serde_json::to_value(checklist.as_ref()) {
+                    Ok(checklist) => envelope["checklist"] = checklist,
+                    // The category and message still route the refusal.
+                    Err(err) => {
+                        tracing::warn!(error = %err, "promotion checklist left out of the envelope");
+                    }
                 }
                 envelope
             }
+            Self::Refused(refusal) => self.with_flat_fields(refusal.as_ref()),
+            Self::Coded { rejection, .. } => self.with_flat_fields(rejection),
             Self::PartialCancel {
+                totals,
                 cancelled,
                 already_gone,
                 failed,
-            } => serde_json::json!({
-                "error": "api",
-                "message": self.to_string(),
-                "cancelled": cancelled,
-                "already_gone_at_venue": already_gone,
-                "failed": failed,
-            }),
+            } => {
+                let mut result = serde_json::json!({
+                    "error": self.category().to_string(),
+                    "message": self.to_string(),
+                    "cancelled": cancelled,
+                    "already_gone_at_venue": already_gone,
+                    "failed": failed,
+                });
+                if let Some(totals) = totals {
+                    result["count"] = totals.count.into();
+                    if let Some(pending) = totals.pending {
+                        result["pending"] = pending.into();
+                    }
+                }
+                result
+            }
             _ => serde_json::json!({
                 "error": self.category().to_string(),
                 "message": self.to_string(),
@@ -499,26 +623,76 @@ impl From<kraken_contract::error::InvalidRequest> for KrakenError {
     }
 }
 
+impl From<SpotRejection> for KrakenError {
+    fn from(rejection: SpotRejection) -> Self {
+        match rejection {
+            SpotRejection::Reported(message) => Self::from_kraken_error(&message),
+            SpotRejection::RetryableRead(message) => Self::RetryableRead(message),
+            SpotRejection::Unconfirmed(message) => {
+                // A code-specific remedy assumes the write was refused.
+                let cause = match Self::from_kraken_error(&message) {
+                    lead @ (Self::RateLimit { .. } | Self::Auth(_)) => lead,
+                    _ => Self::Api(message),
+                };
+                Self::Unconfirmed(Box::new(cause))
+            }
+        }
+    }
+}
+
+/// A trade request refused before it is sent: `validation`, as nothing reached
+/// the venue, or the category of its code.
+impl From<kraken_types::trade::TradeError> for KrakenError {
+    fn from(err: kraken_types::trade::TradeError) -> Self {
+        match err.rejection() {
+            Some(rejection) => Self::coded(err.to_string(), rejection),
+            None => Self::Validation(err.to_string()),
+        }
+    }
+}
+
+/// Kraken quoted no rate for a pair it was asked about: the pair is not one
+/// it trades, which `validation` tells the caller to fix.
+impl From<kraken_fees::FeesError> for KrakenError {
+    fn from(err: kraken_fees::FeesError) -> Self {
+        Self::Validation(format!(
+            "{err}. Check the pair with `kraken pairs --pair <PAIR>`."
+        ))
+    }
+}
+
+/// A trailing-stop deviation live Kraken would refuse, caught before sending.
+impl From<kraken_types::futures::DeviationError> for KrakenError {
+    fn from(err: kraken_types::futures::DeviationError) -> Self {
+        Self::Validation(err.to_string())
+    }
+}
+
+/// A pair the CLI cannot read: `validation`, as nothing reached the venue.
+impl From<kraken_types::SymbolError> for KrakenError {
+    fn from(err: kraken_types::SymbolError) -> Self {
+        Self::Validation(err.to_string())
+    }
+}
+
 impl From<kraken_core::Error> for KrakenError {
     fn from(err: kraken_core::Error) -> Self {
         use kraken_core::Error;
         match err {
             // A server rejection is classified exactly like a REST error so callers
             // route on the same stable categories (rate_limit, auth, api, ...).
-            Error::ServerRejected(message) | Error::FrameRejected(message) => {
-                KrakenError::from_kraken_error(&message)
-            }
+            Error::ServerRejected(rejection) | Error::FrameRejected(rejection) => rejection.into(),
             Error::NoTokenSource(_) => KrakenError::Auth(err.to_string()),
+            // The token arms invert `into_mint_error`.
             Error::TokenRejected(message) => KrakenError::Auth(message),
             // The mint failure carries this binary's own error whole; recover it so
             // nothing — category or rate-limit guidance — is lost crossing the WS layer.
-            Error::MintFailed(source) => match source.downcast::<KrakenError>() {
-                Ok(err) => *err,
-                Err(source) => KrakenError::Api {
-                    category: ErrorCategory::Api,
-                    message: format!("token mint failed: {source}"),
-                },
-            },
+            Error::MintFailed(source) | Error::MintThrottled(source) => {
+                match source.downcast::<KrakenError>() {
+                    Ok(err) => *err,
+                    Err(source) => KrakenError::Api(format!("token mint failed: {source}")),
+                }
+            }
             Error::MintTimeout(_) => KrakenError::Timeout(err.to_string()),
             Error::Validation(message) => KrakenError::Validation(message),
             Error::Json(e) => KrakenError::Parse(e.to_string()),
@@ -540,6 +714,22 @@ impl From<kraken_core::Error> for KrakenError {
     }
 }
 
+impl KrakenError {
+    /// A failed token mint in the WS layer's terms. The token arms of
+    /// `From<kraken_core::Error>` invert it, so the failure reaches the
+    /// envelope exactly as the REST call that minted the token would.
+    pub(crate) fn into_mint_error(self) -> kraken_core::Error {
+        use kraken_core::Error;
+        match self {
+            // The raw reason: `TokenRejected` returns as `Auth`, which re-adds the prefix.
+            Self::Auth(reason) => Error::TokenRejected(reason),
+            // Its own variant, so a reconnect give-up ranks it above other mint failures.
+            throttle @ Self::RateLimit { .. } => Error::MintThrottled(Box::new(throttle)),
+            other => Error::MintFailed(Box::new(other)),
+        }
+    }
+}
+
 impl From<reqwest::Error> for KrakenError {
     fn from(err: reqwest::Error) -> Self {
         // reqwest's Display stops at "error sending request"; the cause
@@ -557,6 +747,8 @@ pub(crate) const SIGN_IN_KEY_EXPIRED: &str = "The sign-in key expired. Run `krak
                                               or `kraken auth switch api-key` to use the key from \
                                               `kraken auth set`.";
 
+/// kraken-auth is a leaf with no kraken-* dependency, so its categories are
+/// decided here, beside the sign-in throttle's guidance.
 impl From<kraken_auth::Error> for KrakenError {
     fn from(err: kraken_auth::Error) -> Self {
         use kraken_auth::Error;
@@ -574,10 +766,7 @@ impl From<kraken_auth::Error> for KrakenError {
                 docs_url: SPOT_REST_RATE_LIMITS_DOCS.to_string(),
             },
             Error::TimedOut(_) => Self::Timeout(message),
-            Error::UnexpectedKey { .. } => Self::Api {
-                category: ErrorCategory::Api,
-                message,
-            },
+            Error::UnexpectedKey { .. } => Self::Api(message),
             Error::Denied
             | Error::AuthorizationFailed(_)
             | Error::ScopeNotGranted { .. }
@@ -588,10 +777,7 @@ impl From<kraken_auth::Error> for KrakenError {
             }
             | Error::EmptySecretStdin
             | Error::EmptySecretFile(_) => Self::Auth(message),
-            Error::Rejected { .. } => Self::Api {
-                category: ErrorCategory::Api,
-                message,
-            },
+            Error::Rejected { .. } => Self::Api(message),
             Error::NoFreePort { .. } | Error::Io(_) => Self::Io(std::io::Error::other(message)),
             Error::InsecureEndpoint(_)
             | Error::ProductionCodeOffKraken(_)
@@ -613,31 +799,6 @@ impl From<serde_json::Error> for KrakenError {
     }
 }
 
-/// The REST crate reports what happened; the category, remedy and retry
-/// verdict for Kraken's own codes are decided here, once.
-impl From<kraken_rest::RestError> for KrakenError {
-    fn from(err: kraken_rest::RestError) -> Self {
-        use kraken_rest::RestError;
-        match err {
-            RestError::Transport(e) => e.into(),
-            RestError::Rejected(code) => Self::from_kraken_error(&code),
-            e @ RestError::Status { .. } => Self::Network(e.to_string()),
-            e @ (RestError::Decode { .. } | RestError::NotText { .. }) => {
-                Self::Parse(e.to_string())
-            }
-            RestError::Unconfirmed(cause) => match Self::from(*cause) {
-                // A refusal by name executed nothing, whatever the HTTP status.
-                refused @ (Self::RateLimit { .. } | Self::Auth(_) | Self::UnknownOrder(_)) => {
-                    refused
-                }
-                lost => Self::Unconfirmed(Box::new(lost)),
-            },
-            RestError::Encode(reason) => Self::Validation(reason),
-            RestError::Signing(reason) => Self::Auth(reason),
-        }
-    }
-}
-
 impl From<tokio::task::JoinError> for KrakenError {
     fn from(err: tokio::task::JoinError) -> Self {
         Self::Task(err.to_string())
@@ -650,157 +811,152 @@ impl From<url::ParseError> for KrakenError {
     }
 }
 
-impl From<tokio_tungstenite::tungstenite::Error> for KrakenError {
-    fn from(err: tokio_tungstenite::tungstenite::Error) -> Self {
-        // tungstenite's own Display already says what failed (handshake, IO, protocol,
-        // closed); surface it verbatim under the `websocket` category so the `?`
-        // operator can carry connect/send/handshake failures with no per-site wrapping.
-        Self::websocket(err.to_string())
-    }
-}
-
-impl From<tokio_tungstenite::tungstenite::http::header::InvalidHeaderValue> for KrakenError {
-    fn from(err: tokio_tungstenite::tungstenite::http::header::InvalidHeaderValue) -> Self {
-        Self::websocket(format!("Invalid header value: {err}"))
-    }
-}
-
-/// The recording crate's envelope mapping: each of its failure modes lands on a
-/// stable category (`agents/error-catalog.json`), so agent retry routing is
-/// independent of where storage lives.
 impl From<kraken_recording::Error> for KrakenError {
     fn from(err: kraken_recording::Error) -> Self {
+        Self::categorized(err.category(), err.to_string())
+    }
+}
+
+/// The engine's texts, recovery hints included, are its own.
+impl From<kraken_paper::spot::SpotError> for KrakenError {
+    fn from(err: kraken_paper::spot::SpotError) -> Self {
+        Self::categorized(err.category(), err.to_string())
+    }
+}
+
+impl From<kraken_paper::futures::FuturesError> for KrakenError {
+    fn from(err: kraken_paper::futures::FuturesError) -> Self {
+        Self::categorized(err.category(), futures_paper_message(&err))
+    }
+}
+
+/// The engine names what is missing; the CLI names how to recover, or which
+/// flag gives it.
+fn futures_paper_message(err: &kraken_paper::futures::FuturesError) -> String {
+    use kraken_paper::futures::{FuturesError as E, trade::PriceField};
+    match err {
+        E::NotInitialized => {
+            format!("{err}. Run 'kraken futures paper init --fee-rate <rate>' first.")
+        }
+        E::AlreadyInitialized => format!("{err}. Use 'kraken futures paper reset' to start over."),
+        E::Unreadable(_) => {
+            format!("{err}. Run 'kraken futures paper reset --fee-rate <rate>' to start over.")
+        }
+        E::UnknownFormat { .. } => {
+            format!(
+                "{err}. Upgrade kraken-cli, or run 'kraken futures paper reset --fee-rate <rate>' \
+                 to start over."
+            )
+        }
+        E::LeverageUnset { symbol } => format!(
+            "No leverage for {symbol}. Pass --leverage, or set a default with 'kraken futures \
+             paper set-leverage {symbol} <leverage>'."
+        ),
+        E::PriceRequired { order_type } => format!("{order_type} orders require --price"),
+        E::StopPriceRequired { order_type } => format!("{order_type} orders require --stop-price"),
+        E::PriceNotAccepted { field, order_type } => match field {
+            PriceField::Price => format!("--price is not valid for {order_type} orders"),
+            PriceField::StopPrice => format!(
+                "--stop-price is not valid for {order_type} orders: they trail the \
+                 --trigger-signal price"
+            ),
+        },
+        E::DeviationRequired => {
+            "trailing-stop orders require --trailing-stop-max-deviation".to_owned()
+        }
+        E::Money(_)
+        | E::FeeRate(_)
+        | E::Leverage(_)
+        | E::Symbol(_)
+        | E::NotListed(_)
+        | E::NoMarketPrice
+        | E::UnpricedQuote(_)
+        | E::UnpricedTrigger { .. }
+        | E::Deviation(_)
+        | E::DeviationPastZero { .. }
+        | E::PostOnlyWouldCross
+        | E::NothingToReduce
+        | E::ReduceExceedsPosition { .. }
+        | E::InsufficientMargin { .. }
+        | E::OrderNotFound(_)
+        | E::ClientOrderNotFound(_)
+        | E::Store(_)
+        | E::Io(_) => err.to_string(),
+    }
+}
+
+/// Either paper facade's failure: the engine's refusal keeps its own bridge,
+/// and the venue port already speaks this binary's errors.
+impl<P> From<kraken_paper::Error<P, KrakenError>> for KrakenError
+where
+    KrakenError: From<P>,
+{
+    fn from(err: kraken_paper::Error<P, KrakenError>) -> Self {
         match err {
-            kraken_recording::Error::Rejected(what) => KrakenError::Validation(what),
-            kraken_recording::Error::Damaged(what) => KrakenError::Parse(what),
-            // Local store, local I/O — `io`, without leaking engine internals
-            // into the envelope's category vocabulary.
-            #[cfg(feature = "record-duckdb")]
-            kraken_recording::Error::Engine(e) => KrakenError::Io(std::io::Error::other(e)),
-            kraken_recording::Error::Io(e) => KrakenError::Io(e),
+            kraken_paper::Error::Paper(e) => e.into(),
+            kraken_paper::Error::Venue(e) => e,
         }
     }
 }
 
-/// The paper engine's envelope mapping. `Journal` delegates to the recording
-/// bridge above, so every storage failure mode keeps exactly one category
-/// authority — no re-mapping drift between layers.
-impl From<kraken_paper::PaperError> for KrakenError {
-    fn from(err: kraken_paper::PaperError) -> Self {
-        match err {
-            kraken_paper::PaperError::Rejected(what) => KrakenError::Validation(what),
-            kraken_paper::PaperError::Incompatible(what) => KrakenError::Config(what),
-            kraken_paper::PaperError::Journal(e) => e.into(),
-        }
+impl From<kraken_paper::spot::UnknownOrderType> for KrakenError {
+    fn from(err: kraken_paper::spot::UnknownOrderType) -> Self {
+        Self::categorized(err.category(), err.to_string())
     }
 }
 
-/// The lab layer's envelope mapping. `Replay` delegates to the replay bridge
-/// below — every failure mode keeps exactly one category authority.
+impl From<kraken_paper::MoneyError> for KrakenError {
+    fn from(err: kraken_paper::MoneyError) -> Self {
+        Self::categorized(err.category(), err.to_string())
+    }
+}
+
 impl From<kraken_lab::LabError> for KrakenError {
     fn from(err: kraken_lab::LabError) -> Self {
-        use kraken_lab::LabError;
-        match err {
-            e @ (LabError::NoEpoch { .. }
-            | LabError::ExperimentNotFound(_)
-            | LabError::ExperimentExists(_)
-            | LabError::Spec(_)) => KrakenError::Validation(e.to_string()),
-            LabError::Damaged(what) => KrakenError::Parse(what),
-            LabError::Store(e) => KrakenError::Io(e),
-            LabError::Recording(e) => e.into(),
-            LabError::Session(e) => e.into(),
-            LabError::Replay(e) => e.into(),
-        }
+        Self::categorized(err.category(), err.to_string())
     }
 }
 
-/// The recipe layer's envelope mapping: refusals and absence are agent
-/// guidance (`validation`), a newer schema is `config`, a broken artifact is
-/// `parse`, and `Recording` delegates to the recording bridge above — one
-/// category authority per storage failure mode.
 impl From<kraken_recipe::RecipeError> for KrakenError {
     fn from(err: kraken_recipe::RecipeError) -> Self {
-        use kraken_recipe::RecipeError;
-        match err {
-            e @ (RecipeError::NotFound(_) | RecipeError::Exists(_) | RecipeError::Spec(_)) => {
-                KrakenError::Validation(e.to_string())
-            }
-            e @ RecipeError::Incompatible { .. } => KrakenError::Config(e.to_string()),
-            RecipeError::Damaged(what) => KrakenError::Parse(what),
-            RecipeError::Store(e) => KrakenError::Io(e),
-            RecipeError::Recording(e) => e.into(),
-        }
+        Self::categorized(err.category(), err.to_string())
     }
 }
 
-/// The workspace layer's envelope mapping: refusals are agent guidance
-/// (`validation`), store failures are local machine faults.
 impl From<kraken_workspace::WorkspaceError> for KrakenError {
     fn from(err: kraken_workspace::WorkspaceError) -> Self {
-        use kraken_workspace::WorkspaceError;
+        let message = err.to_string();
         match err {
-            e @ (WorkspaceError::NotFound(_)
-            | WorkspaceError::Exists(_)
-            | WorkspaceError::Spec(_)
-            | WorkspaceError::CapitalManaged(_)
-            | WorkspaceError::PairNotAllowed { .. }
-            | WorkspaceError::Unsupported { .. }
-            | WorkspaceError::FuturesUnscoped { .. }
-            | WorkspaceError::SimulationOnLiveLedger { .. }
-            | WorkspaceError::NotReproducibleOnLiveLedger { .. }
-            | WorkspaceError::SessionActive { .. }
-            | WorkspaceError::NoActiveSession
-            | WorkspaceError::SessionNotFound { .. }
-            | WorkspaceError::LabelTaken { .. }) => KrakenError::Validation(e.to_string()),
-            e @ WorkspaceError::NotPromotable { .. } => {
-                let message = e.to_string();
-                let WorkspaceError::NotPromotable { checklist, .. } = e else {
-                    unreachable!("matched NotPromotable above");
-                };
-                KrakenError::NotPromotable {
-                    message,
-                    checklist: serde_json::to_value(*checklist).unwrap_or_default(),
-                }
+            kraken_workspace::WorkspaceError::NotPromotable { checklist, .. } => {
+                Self::NotPromotable { message, checklist }
             }
-            e @ WorkspaceError::Incompatible { .. } => KrakenError::Config(e.to_string()),
-            e @ WorkspaceError::Damaged { .. } => KrakenError::Parse(e.to_string()),
-            WorkspaceError::Paper(e) => e.into(),
-            WorkspaceError::Recording(e) => e.into(),
-            WorkspaceError::Session(e) => e.into(),
-            WorkspaceError::Store(e) => KrakenError::Io(e),
+            other => Self::categorized(other.category(), message),
         }
     }
 }
 
-/// The replay layer's envelope mapping: the not-stopped refusal is agent
-/// guidance (`validation`), sink and render failures are local machine
-/// faults.
+/// A live-workspace gate refusal: the domain's prose, plus the same facts as
+/// typed envelope fields.
+impl From<Refusal> for KrakenError {
+    fn from(refusal: Refusal) -> Self {
+        match refusal {
+            Refusal::Money(err) => err.into(),
+            refusal @ (Refusal::OverAllocated { .. }
+            | Refusal::Unverified { .. }
+            | Refusal::Budget { .. }) => Self::Refused(Box::new(refusal)),
+        }
+    }
+}
+
 impl From<kraken_replay::ReplayError> for KrakenError {
     fn from(err: kraken_replay::ReplayError) -> Self {
-        use kraken_replay::ReplayError;
-        match err {
-            e @ ReplayError::NotStopped { .. } => KrakenError::Validation(e.to_string()),
-            e @ ReplayError::NewerJournal { .. } => KrakenError::Config(e.to_string()),
-            e @ ReplayError::NoEpoch { .. } => KrakenError::Validation(e.to_string()),
-            ReplayError::Source(what) => KrakenError::Validation(what),
-            ReplayError::Emit(e) => KrakenError::Io(e),
-            ReplayError::Render(e) => KrakenError::Parse(e.to_string()),
-        }
+        Self::categorized(err.category(), err.to_string())
     }
 }
 
-/// The session layer's envelope mapping. `Recording` delegates to the
-/// recording bridge above — one category authority per storage failure mode.
 impl From<kraken_session::SessionError> for KrakenError {
     fn from(err: kraken_session::SessionError) -> Self {
-        use kraken_session::SessionError;
-        match err {
-            SessionError::Rejected(what) => KrakenError::Validation(what),
-            e @ SessionError::IncompatibleManifest { .. } => KrakenError::Config(e.to_string()),
-            SessionError::Damaged(what) => KrakenError::Parse(what),
-            SessionError::Recording(e) => e.into(),
-            SessionError::Io(e) => KrakenError::Io(e),
-        }
+        Self::categorized(err.category(), err.to_string())
     }
 }
 
@@ -839,28 +995,27 @@ mod tests {
             }
         ));
     }
-    use strum::IntoEnumIterator;
 
-    /// The category codes are the CLI's stable JSON envelope contract; a new
-    /// variant must be added here deliberately, with its wire string.
-    #[test]
-    fn category_codes_match_the_envelope_contract() {
-        let codes: Vec<String> = ErrorCategory::iter().map(|c| c.to_string()).collect();
-        assert_eq!(
-            codes,
-            [
-                "api",
-                "auth",
-                "network",
-                "rate_limit",
-                "validation",
-                "config",
-                "websocket",
-                "io",
-                "timeout",
-                "parse",
-            ]
-        );
+    /// A funds refusal on workspace `prod`: 4 USD asked, 3.4844 free.
+    fn budget_refusal(reconciled: bool) -> KrakenError {
+        use rust_decimal_macros::dec;
+        KrakenError::from(Refusal::Budget {
+            workspace: "prod".parse().unwrap(),
+            funding: "USD".into(),
+            available: dec!(3.4844),
+            required: dec!(4),
+            reconciled,
+            exit: false,
+        })
+    }
+
+    fn backing(account: Option<rust_decimal::Decimal>) -> Box<kraken_workspace::backing::Backing> {
+        Box::new(kraken_workspace::backing::Backing::evaluate(
+            "USD",
+            rust_decimal::Decimal::ONE_HUNDRED,
+            kraken_workspace::backing::Claims::known(rust_decimal::Decimal::ZERO),
+            account,
+        ))
     }
 
     /// A gate refusal's envelope carries its facts as typed fields beside the
@@ -868,19 +1023,7 @@ mod tests {
     /// the `refusal` tag values are pinned: agents route on them.
     #[test]
     fn a_refusal_envelope_carries_typed_fields_beside_the_message() {
-        use rust_decimal_macros::dec;
-        let err = KrakenError::Refused {
-            message: "Insufficient USD in live workspace 'prod': available 3.4844, required 4."
-                .into(),
-            refusal: Box::new(Refusal::AllocationBudget {
-                workspace: "prod".into(),
-                funding: "USD".into(),
-                available: dec!(3.4844),
-                required: dec!(4),
-                reconciled: true,
-            }),
-        };
-        let envelope = err.to_json_envelope();
+        let envelope = budget_refusal(true).to_json_envelope();
         assert_eq!(envelope["error"], "validation");
         assert_eq!(envelope["refusal"], "allocation_budget");
         assert_eq!(envelope["workspace"], "prod");
@@ -888,6 +1031,7 @@ mod tests {
         assert_eq!(envelope["available"], "3.4844");
         assert_eq!(envelope["required"], "4");
         assert_eq!(envelope["reconciled"], true);
+        assert!(envelope.get("exit").is_none(), "{envelope}");
         assert!(
             envelope["message"]
                 .as_str()
@@ -900,20 +1044,10 @@ mod tests {
     /// the same shape a successful command stamps.
     #[test]
     fn a_backing_refusal_envelope_carries_the_backing_object() {
-        use rust_decimal_macros::dec;
-        let backing = kraken_workspace::backing::Backing::evaluate(
-            "USD",
-            dec!(100),
-            kraken_workspace::backing::Claims::known(dec!(0)),
-            None,
-        );
-        let err = KrakenError::Refused {
-            message: "cannot verify".into(),
-            refusal: Box::new(Refusal::Unverified {
-                workspace: "prod".into(),
-                backing,
-            }),
-        };
+        let err = KrakenError::from(Refusal::Unverified {
+            workspace: "prod".parse().unwrap(),
+            backing: backing(None),
+        });
         let envelope = err.to_json_envelope();
         assert_eq!(envelope["refusal"], "unverified");
         assert_eq!(envelope["backing"]["status"], "unverified");
@@ -925,18 +1059,7 @@ mod tests {
     /// the human-facing half of the same contract.
     #[test]
     fn a_refusal_renders_its_facts_as_detail_rows() {
-        use rust_decimal_macros::dec;
-        let err = KrakenError::Refused {
-            message: "whatever".into(),
-            refusal: Box::new(Refusal::AllocationBudget {
-                workspace: "prod".into(),
-                funding: "USD".into(),
-                available: dec!(3.4844),
-                required: dec!(4),
-                reconciled: false,
-            }),
-        };
-        let lines = err.detail_lines().join("\n");
+        let lines = budget_refusal(false).detail_lines().join("\n");
         assert!(lines.contains("allocation budget"), "{lines}");
         assert!(lines.contains("workspace:  prod"), "{lines}");
         assert!(lines.contains("available:  3.4844 USD"), "{lines}");
@@ -944,27 +1067,15 @@ mod tests {
         assert!(lines.contains("may be stale"), "{lines}");
     }
 
-    /// The two backing refusals share one detail arm; each must name itself,
-    /// not the other — an unverified outage mislabelled "over-allocated"
-    /// sends the user moving funds instead of fixing credentials.
+    /// Each backing refusal must name itself, not the other — an unverified
+    /// outage mislabelled "over-allocated" sends the user moving funds instead
+    /// of fixing credentials.
     #[test]
     fn each_backing_refusal_names_its_own_kind() {
-        use rust_decimal_macros::dec;
-        let backing = |account| {
-            kraken_workspace::backing::Backing::evaluate(
-                "USD",
-                dec!(100),
-                kraken_workspace::backing::Claims::known(dec!(0)),
-                account,
-            )
-        };
-        let unverified = KrakenError::Refused {
-            message: String::new(),
-            refusal: Box::new(Refusal::Unverified {
-                workspace: "prod".into(),
-                backing: backing(None),
-            }),
-        };
+        let unverified = KrakenError::from(Refusal::Unverified {
+            workspace: "prod".parse().unwrap(),
+            backing: backing(None),
+        });
         assert!(
             unverified
                 .detail_lines()
@@ -973,13 +1084,10 @@ mod tests {
             "{:?}",
             unverified.detail_lines()
         );
-        let over = KrakenError::Refused {
-            message: String::new(),
-            refusal: Box::new(Refusal::OverAllocated {
-                workspace: "prod".into(),
-                backing: backing(Some(dec!(50))),
-            }),
-        };
+        let over = KrakenError::from(Refusal::OverAllocated {
+            workspace: "prod".parse().unwrap(),
+            backing: backing(Some(rust_decimal::Decimal::new(50, 0))),
+        });
         assert!(
             over.detail_lines()
                 .join("\n")
@@ -989,291 +1097,761 @@ mod tests {
         );
     }
 
-    /// One row per `PaperError` variant: the envelope category each failure
-    /// mode of the paper crate lands on is a pinned agent-routing contract.
-    #[test]
-    fn paper_error_categories_are_pinned() {
-        use kraken_paper::PaperError;
-        let cases: [(KrakenError, ErrorCategory); 4] = [
-            (
-                PaperError::Rejected("volume must be a positive number".into()).into(),
-                ErrorCategory::Validation,
-            ),
-            (
-                PaperError::Incompatible("record version 2 is newer".into()).into(),
-                ErrorCategory::Config,
-            ),
-            (
-                PaperError::Journal(kraken_recording::Error::Rejected("in use".into())).into(),
-                ErrorCategory::Validation,
-            ),
-            (
-                PaperError::Journal(std::io::Error::other("disk gone").into()).into(),
-                ErrorCategory::Io,
-            ),
-        ];
-        for (err, category) in cases {
-            assert_eq!(err.category(), category, "{err}");
+    /// The `error` code is published, so each case names its category as a
+    /// literal: in its own crate and again after the bridge.
+    fn assert_categories_pinned<E>(
+        cases: impl IntoIterator<Item = (E, ErrorCategory)>,
+        category: impl Fn(&E) -> ErrorCategory,
+    ) where
+        E: std::fmt::Display,
+        KrakenError: From<E>,
+    {
+        for (err, expected) in cases {
+            let text = err.to_string();
+            assert_eq!(category(&err), expected, "crate category: {text}");
+            assert_eq!(
+                KrakenError::from(err).category(),
+                expected,
+                "bridged: {text}"
+            );
         }
     }
 
-    /// One row per `LabError` variant: pinned agent-routing contract; the
-    /// nested replay failure keeps the replay bridge's category, and the
-    /// not-found hint — the agent skill's retry cue — stays byte-stable.
-    #[test]
-    fn lab_error_categories_are_pinned() {
-        use kraken_lab::LabError;
-        let not_found: KrakenError = LabError::ExperimentNotFound("m1".into()).into();
-        assert_eq!(
-            not_found.to_string(),
-            "Validation error: experiment 'm1' not found; run 'kraken lab new m1' first"
-        );
-        let cases: [(KrakenError, ErrorCategory); 7] = [
-            (not_found, ErrorCategory::Validation),
+    /// One store failure per recording failure mode; `Engine` exists only
+    /// with the DuckDB feature.
+    fn recording_failures() -> [(kraken_recording::Error, ErrorCategory); 3] {
+        [
             (
-                LabError::ExperimentExists("m1".into()).into(),
+                kraken_recording::Error::Rejected("in use".into()),
                 ErrorCategory::Validation,
             ),
             (
-                LabError::Spec("an experiment needs a hypothesis".into()).into(),
-                ErrorCategory::Validation,
-            ),
-            (
-                LabError::NoEpoch {
-                    session: "s1".into(),
-                }
-                .into(),
-                ErrorCategory::Validation,
-            ),
-            (
-                LabError::Damaged("experiment file tampered".into()).into(),
+                kraken_recording::Error::Damaged("bad line".into()),
                 ErrorCategory::Parse,
             ),
             (
-                LabError::Store(std::io::Error::other("disk gone")).into(),
+                kraken_recording::Error::Io(std::io::Error::other("disk gone")),
                 ErrorCategory::Io,
             ),
-            (
-                LabError::Replay(kraken_replay::ReplayError::NotStopped {
-                    session: "s1".into(),
-                })
-                .into(),
-                ErrorCategory::Validation,
-            ),
-        ];
-        for (err, category) in cases {
-            assert_eq!(err.category(), category, "{err}");
-        }
+        ]
     }
 
-    /// One row per `RecipeError` variant: pinned agent-routing contract; the
-    /// nested recording failure keeps the recording bridge's category, and
-    /// the not-found hint — the agent skill's retry cue — stays byte-stable.
+    fn not_json() -> serde_json::Error {
+        serde_json::from_str::<u8>("{").expect_err("not a number")
+    }
+
     #[test]
-    fn recipe_error_categories_are_pinned() {
-        use kraken_recipe::RecipeError;
-        let not_found: KrakenError = RecipeError::NotFound("btc-levels".into()).into();
-        assert_eq!(
-            not_found.to_string(),
-            "Validation error: recipe 'btc-levels' not found; list local recipes with 'kraken \
-             recipe list'"
-        );
-        let cases: [(KrakenError, ErrorCategory); 7] = [
-            (not_found, ErrorCategory::Validation),
+    fn every_recording_failure_lands_on_its_pinned_category() {
+        assert_categories_pinned(recording_failures(), kraken_recording::Error::category);
+    }
+
+    #[test]
+    fn every_spot_paper_failure_lands_on_its_pinned_category() {
+        use kraken_paper::spot::SpotError;
+        let money = kraken_paper::validate_money(rust_decimal::Decimal::ZERO, "Volume")
+            .expect_err("zero is not money");
+        let refusals = [
+            (SpotError::Money(money), ErrorCategory::Validation),
             (
-                RecipeError::Exists("btc-levels".into()).into(),
+                SpotError::Symbol(kraken_types::SymbolError::UnknownPair("NOPEUSD".into())),
                 ErrorCategory::Validation,
             ),
             (
-                RecipeError::Spec("session 's1' has no strategy label".into()).into(),
+                SpotError::CashShort {
+                    currency: "USD".into(),
+                    available: rust_decimal::Decimal::new(5, 0),
+                    required: rust_decimal::Decimal::new(1005, 2),
+                },
                 ErrorCategory::Validation,
             ),
             (
-                RecipeError::Incompatible {
-                    found: "2.0".into(),
-                    expected: "1.0".into(),
-                }
-                .into(),
+                SpotError::BalanceShort {
+                    asset: "BTC".into(),
+                    available: rust_decimal::Decimal::new(5, 3),
+                    required: rust_decimal::Decimal::new(5, 0),
+                },
+                ErrorCategory::Validation,
+            ),
+            (
+                SpotError::OrderNotFound {
+                    id: "PAPER-99999".into(),
+                },
+                ErrorCategory::Validation,
+            ),
+            (SpotError::NotInitialized, ErrorCategory::Validation),
+            (SpotError::MissingSimulationFees, ErrorCategory::Validation),
+            (SpotError::AlreadyInitialized, ErrorCategory::Validation),
+            (
+                SpotError::NewerJournal {
+                    found: 2,
+                    supported: 1,
+                },
                 ErrorCategory::Config,
             ),
+        ];
+        let journal = recording_failures().map(|(err, cat)| (SpotError::Journal(err), cat));
+        assert_categories_pinned(refusals.into_iter().chain(journal), SpotError::category);
+    }
+
+    #[test]
+    fn every_paper_input_refusal_lands_on_its_pinned_category() {
+        use kraken_paper::{MoneyError, spot::UnknownOrderType};
+        assert_categories_pinned(
+            [
+                (
+                    MoneyError::NotPositive {
+                        what: "Volume".into(),
+                    },
+                    ErrorCategory::Validation,
+                ),
+                (
+                    MoneyError::AboveCap {
+                        what: "Volume".into(),
+                    },
+                    ErrorCategory::Validation,
+                ),
+            ],
+            MoneyError::category,
+        );
+        assert_categories_pinned(
+            [(UnknownOrderType("stop".into()), ErrorCategory::Validation)],
+            UnknownOrderType::category,
+        );
+    }
+
+    /// A venue failure inside a paper verb reaches the envelope untouched.
+    #[test]
+    fn a_paper_venue_failure_keeps_the_venues_error() {
+        let err: KrakenError =
+            kraken_paper::Error::<kraken_paper::spot::SpotError, KrakenError>::Venue(
+                KrakenError::Parse("Empty ticker response for X".into()),
+            )
+            .into();
+        assert_eq!(err.category(), ErrorCategory::Parse);
+        assert_eq!(err.to_string(), "Parse error: Empty ticker response for X");
+    }
+
+    #[test]
+    fn every_futures_paper_failure_lands_on_its_pinned_category() {
+        use kraken_paper::futures::{
+            FuturesError,
+            trade::{OrderType, PriceField, TriggerSignal},
+            types::Perpetual,
+        };
+        let perpetual = || "PF_ETHUSD".parse::<Perpetual>().unwrap();
+        let money = kraken_paper::validate_money(rust_decimal::Decimal::ZERO, "Size")
+            .expect_err("zero is not money");
+        let validation = [
+            FuturesError::Money(money),
+            FuturesError::FeeRate(kraken_paper::RateOutOfRange(rust_decimal::Decimal::TWO)),
+            FuturesError::Leverage(kraken_paper::futures::types::LeverageOutOfRange(
+                rust_decimal::Decimal::ZERO,
+            )),
+            FuturesError::Symbol("XBTUSD".parse::<Perpetual>().unwrap_err()),
+            FuturesError::NotListed(perpetual()),
+            FuturesError::LeverageUnset {
+                symbol: perpetual(),
+            },
+            FuturesError::PriceRequired {
+                order_type: OrderType::Limit,
+            },
+            FuturesError::StopPriceRequired {
+                order_type: OrderType::Stop,
+            },
+            FuturesError::PriceNotAccepted {
+                field: PriceField::StopPrice,
+                order_type: OrderType::TrailingStop,
+            },
+            FuturesError::DeviationRequired,
+            FuturesError::Deviation(kraken_types::futures::DeviationError::PercentOutOfRange(
+                rust_decimal::Decimal::ONE_HUNDRED,
+            )),
+            FuturesError::DeviationPastZero {
+                max_deviation: rust_decimal::Decimal::ONE_HUNDRED,
+                unit: kraken_paper::futures::trade::DeviationUnit::Percent,
+                anchor: rust_decimal::Decimal::ONE,
+            },
+            FuturesError::NoMarketPrice,
+            FuturesError::PostOnlyWouldCross,
+            FuturesError::NothingToReduce,
+            FuturesError::ReduceExceedsPosition {
+                requested: rust_decimal::Decimal::TWO,
+                position: rust_decimal::Decimal::ONE,
+            },
+            FuturesError::InsufficientMargin {
+                required: rust_decimal::Decimal::TWO,
+                available: rust_decimal::Decimal::ONE,
+            },
+            FuturesError::OrderNotFound("o1".into()),
+            FuturesError::ClientOrderNotFound("c1".into()),
+            FuturesError::NotInitialized,
+            FuturesError::AlreadyInitialized,
+        ]
+        .map(|err| (err, ErrorCategory::Validation));
+        let others = [
             (
-                RecipeError::Damaged("recipe 'x' cannot be decoded".into()).into(),
+                FuturesError::UnpricedQuote(perpetual()),
                 ErrorCategory::Parse,
             ),
             (
-                RecipeError::Store(std::io::Error::other("disk gone")).into(),
-                ErrorCategory::Io,
+                FuturesError::UnpricedTrigger {
+                    symbol: perpetual(),
+                    signal: TriggerSignal::Index,
+                },
+                ErrorCategory::Parse,
+            ),
+            (FuturesError::Unreadable(not_json()), ErrorCategory::Parse),
+            (
+                FuturesError::UnknownFormat { found: 3 },
+                ErrorCategory::Config,
             ),
             (
-                RecipeError::Recording(kraken_recording::Error::Rejected("tape is in use".into()))
-                    .into(),
-                ErrorCategory::Validation,
+                FuturesError::Io(std::io::Error::other("disk gone")),
+                ErrorCategory::Io,
             ),
         ];
-        for (err, category) in cases {
-            assert_eq!(err.category(), category, "{err}");
-        }
+        let store = recording_failures().map(|(err, cat)| (FuturesError::Store(err), cat));
+        assert_categories_pinned(
+            validation.into_iter().chain(others).chain(store),
+            FuturesError::category,
+        );
     }
 
-    /// One row per `WorkspaceError` variant: pinned agent-routing contract;
-    /// the not-found hint — the agent skill's retry cue — stays byte-stable.
+    /// The futures hints are the CLI's own text: how to recover, and which flag
+    /// gives what the engine found missing.
     #[test]
-    fn workspace_error_categories_are_pinned() {
-        use kraken_workspace::WorkspaceError;
-        let not_found: KrakenError = WorkspaceError::NotFound("btc-momentum".into()).into();
-        assert_eq!(
-            not_found.to_string(),
-            "Validation error: Workspace 'btc-momentum' not found. Create it with 'kraken \
-             workspace create btc-momentum --capital <amount> --mode paper'."
-        );
-        let unsupported: KrakenError = WorkspaceError::Unsupported {
-            what: "withdraw".into(),
-            workspace: "w1".into(),
-            mode: kraken_workspace::WorkspaceMode::Paper,
-        }
-        .into();
+    fn a_futures_paper_refusal_names_the_cli_recovery() {
+        use kraken_paper::futures::FuturesError;
+        let not_initialized = KrakenError::from(FuturesError::NotInitialized).to_string();
         assert!(
-            unsupported.to_string().contains("workspace promote"),
-            "the refusal names the promotion path: {unsupported}"
+            not_initialized.ends_with("Run 'kraken futures paper init --fee-rate <rate>' first."),
+            "{not_initialized}"
         );
-        let cases: [(KrakenError, ErrorCategory); 11] = [
-            (not_found, ErrorCategory::Validation),
-            (
-                WorkspaceError::PairNotAllowed {
-                    pair: "SOL/USD".into(),
-                    workspace: "scalper".into(),
-                    allowed: "BTC/USD".into(),
-                }
-                .into(),
-                ErrorCategory::Validation,
-            ),
-            (unsupported, ErrorCategory::Validation),
-            (
-                WorkspaceError::FuturesUnscoped {
-                    workspace: "w1".into(),
-                }
-                .into(),
-                ErrorCategory::Validation,
-            ),
-            (
-                WorkspaceError::Exists("btc-momentum".into()).into(),
-                ErrorCategory::Validation,
-            ),
-            (
-                WorkspaceError::Spec("Invalid workspace name".into()).into(),
-                ErrorCategory::Validation,
-            ),
-            (
-                WorkspaceError::CapitalManaged("capital is fixed at create".into()).into(),
-                ErrorCategory::Validation,
-            ),
-            (
-                WorkspaceError::Incompatible {
-                    found: "2.0".into(),
-                    expected: "1.0".into(),
-                }
-                .into(),
-                ErrorCategory::Config,
-            ),
-            (
-                WorkspaceError::Damaged {
-                    name: "w1".into(),
-                    what: "not json".into(),
-                }
-                .into(),
-                ErrorCategory::Parse,
-            ),
-            (
-                WorkspaceError::Paper(kraken_paper::PaperError::Rejected("no epoch".into())).into(),
-                ErrorCategory::Validation,
-            ),
-            (
-                WorkspaceError::Store(std::io::Error::other("disk gone")).into(),
-                ErrorCategory::Io,
-            ),
-        ];
-        for (err, category) in cases {
-            assert_eq!(err.category(), category, "{err}");
-        }
+        let unset = KrakenError::from(FuturesError::LeverageUnset {
+            symbol: "PF_ETHUSD".parse().unwrap(),
+        })
+        .to_string();
+        assert!(
+            unset.contains("'kraken futures paper set-leverage PF_ETHUSD <leverage>'"),
+            "the refusal says what to run: {unset}"
+        );
     }
 
-    /// One row per `ReplayError` variant, and the not-stopped hint — the
-    /// agent skill's retry cue — stays byte-stable across the bridge.
     #[test]
-    fn replay_error_categories_are_pinned() {
-        use kraken_replay::ReplayError;
-        let not_stopped: KrakenError = ReplayError::NotStopped {
-            session: "s1".into(),
-        }
-        .into();
-        assert_eq!(not_stopped.category(), ErrorCategory::Validation);
-        assert_eq!(
-            not_stopped.to_string(),
-            "Validation error: session 's1' has no final summary to anchor on; run 'kraken \
-             session stop' first"
-        );
-
-        let newer_journal: KrakenError = ReplayError::NewerJournal { skipped: 2 }.into();
-        assert_eq!(newer_journal.category(), ErrorCategory::Config);
-
-        let no_epoch: KrakenError = ReplayError::NoEpoch {
-            session: "s1".into(),
-        }
-        .into();
-        assert_eq!(no_epoch.category(), ErrorCategory::Validation);
-
-        let emit: KrakenError = ReplayError::Emit(std::io::Error::other("sink gone")).into();
-        assert_eq!(emit.category(), ErrorCategory::Io);
-
-        let render_failure = serde_json::from_str::<serde_json::Value>("not json").unwrap_err();
-        let render: KrakenError = ReplayError::Render(render_failure).into();
-        assert_eq!(render.category(), ErrorCategory::Parse);
-    }
-
-    /// One row per `SessionError` variant: pinned agent-routing contract, and
-    /// the incompatible-manifest message stays byte-stable across the bridge.
-    #[test]
-    fn session_error_categories_are_pinned() {
+    fn every_session_failure_lands_on_its_pinned_category() {
         use kraken_session::SessionError;
-        let cases: [(KrakenError, ErrorCategory); 5] = [
+        let failures = [
             (
-                SessionError::Rejected("session x not found".into()).into(),
+                SessionError::Rejected("session x not found".into()),
                 ErrorCategory::Validation,
             ),
             (
                 SessionError::IncompatibleManifest {
                     found: "2.0".into(),
                     expected: "1.0".into(),
-                }
-                .into(),
+                },
                 ErrorCategory::Config,
             ),
             (
-                SessionError::Damaged("expected value at line 1".into()).into(),
+                SessionError::Damaged("expected value at line 1".into()),
                 ErrorCategory::Parse,
             ),
             (
-                SessionError::Recording(kraken_recording::Error::Damaged("bad line".into())).into(),
-                ErrorCategory::Parse,
-            ),
-            (
-                SessionError::Io(std::io::Error::other("disk gone")).into(),
+                SessionError::Io(std::io::Error::other("disk gone")),
                 ErrorCategory::Io,
             ),
         ];
-        for (err, category) in cases {
-            assert_eq!(err.category(), category, "{err}");
-        }
-        let incompatible: KrakenError = SessionError::IncompatibleManifest {
-            found: "2.0".into(),
-            expected: "1.0".into(),
-        }
-        .into();
-        assert_eq!(
-            incompatible.to_string(),
-            "Configuration error: session manifest version 2.0 is incompatible with this build \
-             (expects 1.0)"
+        let recording = recording_failures().map(|(err, cat)| (SessionError::Recording(err), cat));
+        assert_categories_pinned(
+            failures.into_iter().chain(recording),
+            SessionError::category,
         );
+    }
+
+    #[test]
+    fn every_replay_failure_lands_on_its_pinned_category() {
+        use kraken_replay::ReplayError;
+        let failures = [
+            (
+                ReplayError::NotStopped {
+                    session: "s1".into(),
+                },
+                ErrorCategory::Validation,
+            ),
+            (
+                ReplayError::NewerJournal { skipped: 2 },
+                ErrorCategory::Config,
+            ),
+            (
+                ReplayError::NoEpoch {
+                    session: "s1".into(),
+                },
+                ErrorCategory::Validation,
+            ),
+            (
+                ReplayError::Source("tape:t has no JSONL file".into()),
+                ErrorCategory::Validation,
+            ),
+            (
+                ReplayError::Emit(std::io::Error::other("sink gone")),
+                ErrorCategory::Io,
+            ),
+            (ReplayError::Render(not_json()), ErrorCategory::Parse),
+            (
+                ReplayError::Paper(kraken_paper::spot::SpotError::NotInitialized),
+                ErrorCategory::Validation,
+            ),
+            (
+                ReplayError::NoMark {
+                    symbol: kraken_types::Symbol::from_wire("BTC/USD").unwrap(),
+                    tape: "tape:t".into(),
+                },
+                ErrorCategory::Validation,
+            ),
+            (
+                ReplayError::CursorIo(std::io::Error::other("disk gone")),
+                ErrorCategory::Io,
+            ),
+            (ReplayError::DamagedCursor(not_json()), ErrorCategory::Parse),
+        ];
+        let recording = recording_failures().map(|(err, cat)| (ReplayError::Recording(err), cat));
+        assert_categories_pinned(failures.into_iter().chain(recording), ReplayError::category);
+    }
+
+    #[test]
+    fn every_lab_failure_lands_on_its_pinned_category() {
+        use kraken_lab::LabError;
+        let failures = [
+            (
+                LabError::NoEpoch {
+                    session: "s1".into(),
+                },
+                ErrorCategory::Validation,
+            ),
+            (
+                LabError::ExperimentNotFound("m1".into()),
+                ErrorCategory::Validation,
+            ),
+            (
+                LabError::ExperimentExists("m1".into()),
+                ErrorCategory::Validation,
+            ),
+            (
+                LabError::Spec("an experiment needs a hypothesis".into()),
+                ErrorCategory::Validation,
+            ),
+            (
+                LabError::Damaged("experiment file tampered".into()),
+                ErrorCategory::Parse,
+            ),
+            (
+                LabError::Store(std::io::Error::other("disk gone")),
+                ErrorCategory::Io,
+            ),
+            (
+                LabError::Session(kraken_session::SessionError::Damaged("bad line".into())),
+                ErrorCategory::Parse,
+            ),
+            (
+                LabError::Replay(kraken_replay::ReplayError::NotStopped {
+                    session: "s1".into(),
+                }),
+                ErrorCategory::Validation,
+            ),
+        ];
+        let recording = recording_failures().map(|(err, cat)| (LabError::Recording(err), cat));
+        assert_categories_pinned(failures.into_iter().chain(recording), LabError::category);
+    }
+
+    #[test]
+    fn every_recipe_failure_lands_on_its_pinned_category() {
+        use kraken_recipe::RecipeError;
+        let failures = [
+            (
+                RecipeError::NotFound("btc-levels".into()),
+                ErrorCategory::Validation,
+            ),
+            (
+                RecipeError::Exists("btc-levels".into()),
+                ErrorCategory::Validation,
+            ),
+            (
+                RecipeError::Spec("session 's1' has no strategy label".into()),
+                ErrorCategory::Validation,
+            ),
+            (
+                RecipeError::Incompatible {
+                    found: "2.0".into(),
+                    expected: "1.0".into(),
+                },
+                ErrorCategory::Config,
+            ),
+            (
+                RecipeError::Damaged("recipe 'x' cannot be decoded".into()),
+                ErrorCategory::Parse,
+            ),
+            (
+                RecipeError::Store(std::io::Error::other("disk gone")),
+                ErrorCategory::Io,
+            ),
+        ];
+        let recording = recording_failures().map(|(err, cat)| (RecipeError::Recording(err), cat));
+        assert_categories_pinned(failures.into_iter().chain(recording), RecipeError::category);
+    }
+
+    fn checklist() -> Box<kraken_workspace::promote::PromotionChecklist> {
+        Box::new(kraken_workspace::promote::PromotionChecklist {
+            workspace: "w1".into(),
+            mode: kraken_workspace::WorkspaceMode::Paper,
+            promotable: false,
+            criteria: Vec::new(),
+            experiments: Vec::new(),
+            manual_trades_in_windows: 0,
+            blockers: vec!["no sealed experiment".into()],
+        })
+    }
+
+    #[test]
+    fn every_workspace_failure_lands_on_its_pinned_category() {
+        use kraken_workspace::{WorkspaceError, WorkspaceMode};
+        let validation = [
+            WorkspaceError::NotFound("btc-momentum".into()),
+            WorkspaceError::Exists("btc-momentum".into()),
+            WorkspaceError::Spec("Invalid workspace name".into()),
+            WorkspaceError::MissingPaperFees,
+            WorkspaceError::CapitalManaged("capital is fixed at create".into()),
+            WorkspaceError::PairNotAllowed {
+                pair: "SOL/USD".into(),
+                workspace: "scalper".into(),
+                allowed: "BTC/USD".into(),
+            },
+            WorkspaceError::RelativePrice {
+                price: "+10".into(),
+                mode: WorkspaceMode::Live,
+            },
+            WorkspaceError::NoPaperEquivalent {
+                what: "withdraw".into(),
+                workspace: "w1".into(),
+            },
+            WorkspaceError::NotInLiveWorkspace {
+                what: "withdraw".into(),
+                workspace: "w1".into(),
+            },
+            WorkspaceError::FuturesUnscoped {
+                workspace: "w1".into(),
+            },
+            WorkspaceError::SimulationOnLiveLedger {
+                what: "paper buy".into(),
+                workspace: "w1".into(),
+                live_verb: "order buy".into(),
+            },
+            WorkspaceError::NotReproducibleOnLiveLedger {
+                what: "replay".into(),
+                workspace: "w1".into(),
+            },
+            WorkspaceError::ReplayOnAccount,
+            WorkspaceError::ReplayNotClosable,
+            WorkspaceError::ReplayNotReadable,
+            WorkspaceError::SessionActive {
+                session: "s1".into(),
+            },
+            WorkspaceError::NoActiveSession,
+            WorkspaceError::SessionNotFound {
+                reference: "s9".into(),
+                known: "s1".into(),
+            },
+            WorkspaceError::LabelTaken {
+                label: "run".into(),
+                session: "s1".into(),
+            },
+            WorkspaceError::NotPromotable {
+                workspace: "w1".into(),
+                checklist: checklist(),
+            },
+            WorkspaceError::AllocationUncovered {
+                currency: "USD".into(),
+                backing: backing(Some(rust_decimal::Decimal::TEN)),
+            },
+            WorkspaceError::AllocationUnchecked {
+                currency: "USD".into(),
+                backing: backing(None),
+            },
+            WorkspaceError::Paper(kraken_paper::spot::SpotError::NotInitialized),
+            WorkspaceError::Pair(kraken_types::SymbolError::UnknownPair("NOPEUSD".into())),
+        ]
+        .map(|err| (err, ErrorCategory::Validation));
+        let others = [
+            (
+                WorkspaceError::Session(kraken_session::SessionError::Damaged("bad".into())),
+                ErrorCategory::Parse,
+            ),
+            (
+                WorkspaceError::Incompatible {
+                    found: "2.0".into(),
+                    expected: "1.0".into(),
+                },
+                ErrorCategory::Config,
+            ),
+            (
+                WorkspaceError::Damaged {
+                    name: "w1".into(),
+                    what: "not json".into(),
+                },
+                ErrorCategory::Parse,
+            ),
+            (
+                WorkspaceError::Store(std::io::Error::other("disk gone")),
+                ErrorCategory::Io,
+            ),
+        ];
+        let recording =
+            recording_failures().map(|(err, cat)| (WorkspaceError::Recording(err), cat));
+        assert_categories_pinned(
+            validation.into_iter().chain(others).chain(recording),
+            WorkspaceError::category,
+        );
+    }
+
+    /// Agents and skills retry on these exact envelope messages, CLI hints
+    /// included, so each stays byte-stable across the bridge.
+    #[test]
+    fn a_bridged_failure_keeps_the_exact_text_agents_retry_on() {
+        use kraken_paper::spot::{SpotError, UnknownOrderType};
+        let money = kraken_paper::validate_money(rust_decimal::Decimal::ZERO, "Volume")
+            .expect_err("zero is not money");
+        let cases: [(KrakenError, &str); 17] = [
+            (
+                SpotError::Money(money).into(),
+                "Validation error: Volume must be a positive number",
+            ),
+            (
+                SpotError::Symbol(kraken_types::SymbolError::UnknownPair("NOPEUSD".into())).into(),
+                "Validation error: Unknown pair 'NOPEUSD'. Use slash format (e.g., BTC/USD) for \
+                 uncommon pairs.",
+            ),
+            (
+                SpotError::BalanceShort {
+                    asset: "BTC".into(),
+                    available: rust_decimal::Decimal::new(5, 3),
+                    required: rust_decimal::Decimal::new(5, 0),
+                }
+                .into(),
+                "Validation error: Insufficient BTC balance. Available: 0.00500000, Required: \
+                 5.00000000",
+            ),
+            (
+                SpotError::CashShort {
+                    currency: "USD".into(),
+                    available: rust_decimal::Decimal::new(5, 0),
+                    required: rust_decimal::Decimal::new(1005, 2),
+                }
+                .into(),
+                "Validation error: Insufficient USD balance. Available: 5.00, Required: 10.05",
+            ),
+            (
+                SpotError::OrderNotFound {
+                    id: "PAPER-99999".into(),
+                }
+                .into(),
+                "Validation error: Order PAPER-99999 not found in open orders",
+            ),
+            (
+                SpotError::Journal(std::io::Error::other("disk gone").into()).into(),
+                "I/O error: disk gone",
+            ),
+            (
+                SpotError::Journal(kraken_recording::Error::Rejected("in use".into())).into(),
+                "Validation error: in use",
+            ),
+            (
+                SpotError::NotInitialized.into(),
+                "Validation error: Paper account not initialized. Create a workspace: 'kraken \
+                 paper init <name> --capital <amount> --fee-rate <rate>'.",
+            ),
+            (
+                SpotError::AlreadyInitialized.into(),
+                "Validation error: Paper account already initialized. Use 'kraken paper reset' to \
+                 start over.",
+            ),
+            (
+                SpotError::NewerJournal {
+                    found: 2,
+                    supported: 1,
+                }
+                .into(),
+                "Configuration error: account log record version 2 is newer than this build \
+                 supports (1); upgrade kraken",
+            ),
+            (
+                UnknownOrderType("stop".into()).into(),
+                "Validation error: Invalid order type 'stop'. Must be 'market' or 'limit'.",
+            ),
+            (
+                kraken_lab::LabError::ExperimentNotFound("m1".into()).into(),
+                "Validation error: experiment 'm1' not found; run 'kraken lab new m1' first",
+            ),
+            (
+                kraken_recipe::RecipeError::NotFound("btc-levels".into()).into(),
+                "Validation error: recipe 'btc-levels' not found; list local recipes with 'kraken \
+                 recipe list'",
+            ),
+            (
+                kraken_workspace::WorkspaceError::NotFound("btc-momentum".into()).into(),
+                "Validation error: Workspace 'btc-momentum' not found. Create it with 'kraken \
+                 workspace create btc-momentum --capital <amount> --mode paper --fee-rate <rate>'.",
+            ),
+            (
+                kraken_replay::ReplayError::NotStopped {
+                    session: "s1".into(),
+                }
+                .into(),
+                "Validation error: session 's1' has no final summary to anchor on; run 'kraken \
+                 session stop' first",
+            ),
+            (
+                kraken_replay::ReplayError::NoMark {
+                    symbol: kraken_types::Symbol::from_wire("BTC/USD").unwrap(),
+                    tape: "tape:t".into(),
+                }
+                .into(),
+                "Validation error: no recorded BTC/USD mark at this tape position yet; wait for \
+                 the replay to reach a price frame (source tape:t)",
+            ),
+            (
+                kraken_session::SessionError::IncompatibleManifest {
+                    found: "2.0".into(),
+                    expected: "1.0".into(),
+                }
+                .into(),
+                "Configuration error: session manifest version 2.0 is incompatible with this \
+                 build (expects 1.0)",
+            ),
+        ];
+        for (err, text) in cases {
+            assert_eq!(err.to_string(), text);
+        }
+    }
+
+    /// Only the prefix is pinned: the detail after it is serde's own text.
+    #[test]
+    fn a_damaged_replay_cursor_reads_as_a_damaged_venue_cursor() {
+        let err = KrakenError::from(kraken_replay::ReplayError::DamagedCursor(not_json()));
+        assert!(
+            err.to_string()
+                .starts_with("Parse error: damaged venue cursor: "),
+            "{err}"
+        );
+    }
+
+    /// A paper-mode refusal of a money surface names the promotion path, the
+    /// only way to reach it from a paper workspace.
+    #[test]
+    fn a_paper_workspace_refusal_names_the_promotion_path() {
+        let err = KrakenError::from(kraken_workspace::WorkspaceError::NoPaperEquivalent {
+            what: "withdraw".into(),
+            workspace: "w1".into(),
+        });
+        assert!(
+            err.to_string().contains("workspace promote"),
+            "the refusal names the promotion path: {err}"
+        );
+    }
+
+    /// The checklist rides the refusal's envelope, so an agent reads what is
+    /// missing instead of re-parsing prose.
+    #[test]
+    fn a_refused_promotion_carries_its_checklist() {
+        let err = KrakenError::from(kraken_workspace::WorkspaceError::NotPromotable {
+            workspace: "w1".into(),
+            checklist: checklist(),
+        });
+        let envelope = err.to_json_envelope();
+        assert_eq!(envelope["error"], "validation");
+        assert_eq!(envelope["checklist"]["blockers"][0], "no sealed experiment");
+    }
+
+    /// The app adds only its category's prefix; the text is the domain's own.
+    #[test]
+    fn a_domain_failure_keeps_its_own_text_behind_the_category_prefix() {
+        use kraken_session::SessionError;
+        let cases = [
+            (
+                SessionError::Rejected("session x not found".into()),
+                "Validation error: ",
+            ),
+            (
+                SessionError::IncompatibleManifest {
+                    found: "2.0".into(),
+                    expected: "1.0".into(),
+                },
+                "Configuration error: ",
+            ),
+            (SessionError::Damaged("bad line".into()), "Parse error: "),
+            (
+                SessionError::Io(std::io::Error::other("disk gone")),
+                "I/O error: ",
+            ),
+        ];
+        for (err, prefix) in cases {
+            let text = err.to_string();
+            assert_eq!(
+                KrakenError::from(err).to_string(),
+                format!("{prefix}{text}")
+            );
+        }
+    }
+
+    /// Context lands after the category's prefix, never before it.
+    #[test]
+    fn rewording_keeps_the_category_prefix_first() {
+        let err = KrakenError::Network("connection reset".into())
+            .reword(|message| format!("Futures check: {message}"));
+        assert_eq!(
+            err.to_string(),
+            "Network error: Futures check: connection reset"
+        );
+    }
+
+    #[test]
+    fn rewording_a_rate_limit_keeps_its_guidance() {
+        let err = KrakenError::from_kraken_error("EAPI:Rate limit exceeded")
+            .reword(|message| format!("context: {message}"));
+        let envelope = err.to_json_envelope();
+        assert_eq!(envelope["error"], "rate_limit");
+        assert_eq!(envelope["retryable"], true);
+        assert_eq!(envelope["docs_url"], SPOT_REST_RATE_LIMITS_DOCS);
+        assert!(
+            envelope["message"]
+                .as_str()
+                .unwrap()
+                .starts_with("context: ")
+        );
+    }
+
+    /// A mint failure crosses the WS layer and back unchanged, so the token
+    /// mint never re-labels the REST failure behind it.
+    #[test]
+    fn a_mint_failure_comes_back_as_the_failure_it_was() {
+        for failure in [
+            KrakenError::Auth("EAPI:Invalid key".into()),
+            KrakenError::from_kraken_error("EOrder:Rate limit exceeded"),
+            KrakenError::Network("connection reset".into()),
+        ] {
+            let (category, text) = (failure.category(), failure.to_string());
+            let back = KrakenError::from(failure.into_mint_error());
+            assert_eq!(back.category(), category, "{text}");
+            assert_eq!(back.to_string(), text);
+        }
+    }
+
+    /// The throttle keeps its own WS variant: a reconnect give-up ranks it.
+    #[test]
+    fn a_throttled_mint_is_a_mint_throttle() {
+        let throttle = KrakenError::from_kraken_error("EAPI:Rate limit exceeded");
+        assert!(matches!(
+            throttle.into_mint_error(),
+            kraken_core::Error::MintThrottled(_)
+        ));
     }
 
     /// `ReplyLost`'s Display names only the failure phase; the envelope's one
@@ -1288,33 +1866,48 @@ mod tests {
     }
 
     #[test]
-    fn from_kraken_error_spot_rest_rate_limit() {
-        let err = KrakenError::from_kraken_error("EAPI:Rate limit exceeded");
-        assert_eq!(err.category(), ErrorCategory::RateLimit);
-        if let KrakenError::RateLimit {
-            retryable,
-            docs_url,
-            suggestion,
-            ..
-        } = &err
-        {
-            assert!(retryable);
-            assert!(docs_url.contains("spot-rest-ratelimits"));
-            assert!(suggestion.contains("Ledger"));
-        } else {
-            panic!("Expected RateLimit variant, got {err:?}");
+    fn mixed_spot_codes_keep_the_same_recovery_in_either_order() {
+        use kraken_core::RequestEffect::{MayWrite, ReadOnly};
+
+        let busy = "EService:Busy";
+        let internal = "EGeneral:Internal error";
+        let limit = "EAPI:Rate limit exceeded";
+        let key = "EAPI:Invalid key";
+        let minimum = "EOrder:Order minimum not met";
+        for (effect, other, lead, category, retryable) in [
+            (ReadOnly, busy, limit, "rate_limit", Some(true)),
+            (ReadOnly, limit, key, "auth", None),
+            (ReadOnly, "EOrder:Insufficient funds", key, "auth", None),
+            (MayWrite, minimum, key, "auth", None),
+            (MayWrite, internal, limit, "rate_limit", Some(false)),
+            (MayWrite, internal, key, "auth", None),
+            (MayWrite, internal, minimum, "api", None),
+        ] {
+            for codes in [[other, lead], [lead, other]] {
+                let rejection =
+                    SpotRejection::from_codes(codes.map(str::to_owned).into(), effect).unwrap();
+                let envelope = KrakenError::from(rejection).to_json_envelope();
+                assert_eq!(envelope["error"], category);
+                assert_eq!(envelope["retryable"].as_bool(), retryable);
+                assert_eq!(
+                    envelope["verify_first"] == true,
+                    effect == MayWrite && codes.contains(&internal)
+                );
+                assert_eq!(envelope["docs_url"].is_string(), category == "rate_limit");
+                assert!(envelope.get("code").is_none());
+                let message = envelope["message"].as_str().unwrap();
+                assert!(codes.iter().all(|code| message.contains(code)));
+            }
         }
     }
 
     #[test]
-    fn from_kraken_error_eservice_throttled() {
-        let err = KrakenError::from_kraken_error("EService:Throttled");
-        assert_eq!(err.category(), ErrorCategory::RateLimit);
-        if let KrakenError::RateLimit { suggestion, .. } = &err {
-            assert!(suggestion.contains("concurrency"));
-        } else {
-            panic!("Expected RateLimit variant");
-        }
+    fn from_kraken_error_spot_rest_rate_limit() {
+        let envelope =
+            KrakenError::from_kraken_error("EAPI:Rate limit exceeded").to_json_envelope();
+        assert_eq!(envelope["error"], "rate_limit");
+        assert_eq!(envelope["retryable"], true);
+        assert_eq!(envelope["docs_url"], SPOT_REST_RATE_LIMITS_DOCS);
     }
 
     #[test]
@@ -1325,84 +1918,14 @@ mod tests {
 
     #[test]
     fn from_kraken_error_trading_engine() {
-        let err = KrakenError::from_kraken_error("EOrder:Rate limit exceeded");
-        assert_eq!(err.category(), ErrorCategory::RateLimit);
-        if let KrakenError::RateLimit {
-            docs_url,
-            suggestion,
-            ..
-        } = &err
-        {
-            assert!(docs_url.contains("spot-ratelimits"));
-            assert!(suggestion.contains("per-pair"));
-        } else {
-            panic!("Expected RateLimit variant");
-        }
-    }
-
-    /// Automation retries `network` and `rate_limit` and re-keys on `auth`, so
-    /// a gateway page must never read as `parse` nor a throttle as `api`.
-    #[test]
-    fn a_rest_failure_keeps_the_category_automation_routes_on() {
-        use kraken_rest::RestError;
-        let category = |err: RestError| KrakenError::from(err).category();
-        assert_eq!(
-            category(RestError::Status {
-                status: reqwest::StatusCode::BAD_GATEWAY,
-                excerpt: "<html>".into(),
-            }),
-            ErrorCategory::Network
-        );
-        assert_eq!(
-            category(RestError::Rejected("apiLimitExceeded".into())),
-            ErrorCategory::RateLimit
-        );
-        assert_eq!(
-            category(RestError::Rejected("EService:Throttled".into())),
-            ErrorCategory::RateLimit
-        );
-        assert_eq!(
-            category(RestError::Rejected("authenticationError".into())),
-            ErrorCategory::Auth
-        );
-        assert_eq!(
-            category(RestError::Signing("bad secret".into())),
-            ErrorCategory::Auth
-        );
-        assert_eq!(
-            category(RestError::Encode("Invalid X-Agent header".into())),
-            ErrorCategory::Validation
-        );
-        assert_eq!(
-            category(RestError::NotText {
-                endpoint: "accountlogcsv",
-                source: String::from_utf8(vec![0xff]).unwrap_err(),
-            }),
-            ErrorCategory::Parse
-        );
-    }
-
-    /// A rate limit behind a 5xx was refused, not lost: it keeps its own
-    /// envelope and needs no state check.
-    #[test]
-    fn an_unconfirmed_rate_limit_leads_as_a_rate_limit() {
-        let cause = kraken_rest::RestError::Rejected("EAPI:Rate limit exceeded".into());
-        let err = KrakenError::from(kraken_rest::RestError::Unconfirmed(Box::new(cause)));
-
-        let envelope = err.to_json_envelope();
-
+        let envelope =
+            KrakenError::from_kraken_error("EOrder:Rate limit exceeded").to_json_envelope();
         assert_eq!(envelope["error"], "rate_limit");
         assert_eq!(envelope["retryable"], true);
-        assert!(envelope.get("verify_first").is_none());
-    }
-
-    /// A cancel sweep reads this as "nothing left to cancel there".
-    #[test]
-    fn an_unconfirmed_unknown_order_stays_an_unknown_order() {
-        let cause = kraken_rest::RestError::Rejected("EOrder:Unknown order".into());
-        let err = KrakenError::from(kraken_rest::RestError::Unconfirmed(Box::new(cause)));
-
-        assert!(matches!(err, KrakenError::UnknownOrder(_)), "{err:?}");
+        assert_eq!(
+            envelope["docs_url"],
+            "https://docs.kraken.com/api/docs/guides/spot-ratelimits"
+        );
     }
 
     /// One unconfirmed cancel in a sweep flags the whole envelope; a plain
@@ -1410,6 +1933,7 @@ mod tests {
     #[test]
     fn a_cancel_sweep_surfaces_an_unconfirmed_failure() {
         let sweep = |verify_first| KrakenError::PartialCancel {
+            totals: None,
             cancelled: vec!["OA".into()],
             already_gone: Vec::new(),
             failed: vec![CancelFailure {
@@ -1428,43 +1952,46 @@ mod tests {
         assert!(plain["failed"][0].get("verify_first").is_none());
     }
 
-    /// An accepted write with an unreadable reply keeps its cause's category
-    /// and tells the agent to verify, not resend.
     #[test]
-    fn an_unconfirmed_rest_write_carries_verify_first() {
-        let cause = kraken_rest::RestError::Status {
-            status: reqwest::StatusCode::BAD_GATEWAY,
-            excerpt: "<html>".into(),
-        };
-        let err = KrakenError::from(kraken_rest::RestError::Unconfirmed(Box::new(cause)));
-
-        let envelope = err.to_json_envelope();
-
-        assert_eq!(envelope["error"], "network");
-        assert_eq!(envelope["verify_first"], true);
-        let message = envelope["message"].as_str().unwrap();
-        assert!(message.starts_with("Network error: HTTP 502"), "{message}");
-        assert!(
-            message.ends_with("verify its state before retrying"),
-            "{message}"
-        );
+    fn partial_cancel_preserves_the_venue_count_and_pending_verdict() {
+        for pending in [Some(true), None] {
+            let error = KrakenError::PartialCancel {
+                totals: Some(CancelCount { count: 1, pending }),
+                cancelled: Vec::new(),
+                already_gone: Vec::new(),
+                failed: vec![CancelFailure {
+                    txid: "OB".into(),
+                    error: "permission denied".into(),
+                    verify_first: false,
+                }],
+            };
+            let envelope = error.to_json_envelope();
+            assert_eq!(error.is_verify_first(), pending == Some(true));
+            assert_eq!(envelope["count"], 1);
+            assert_eq!(
+                envelope.get("pending").map(|v| v.as_bool().unwrap()),
+                pending
+            );
+            assert_eq!(
+                envelope.get("verify_first").map(|v| v.as_bool().unwrap()),
+                pending
+            );
+            assert_eq!(
+                envelope["message"],
+                "venue reported a cancellation count of 1; 1 request(s) failed"
+            );
+        }
     }
 
     #[test]
     fn from_kraken_error_futures_api_limit() {
-        let err = KrakenError::from_kraken_error("apiLimitExceeded");
-        assert_eq!(err.category(), ErrorCategory::RateLimit);
-        if let KrakenError::RateLimit {
-            docs_url,
-            suggestion,
-            ..
-        } = &err
-        {
-            assert!(docs_url.contains("futures-rate-limits"));
-            assert!(suggestion.contains("500 per 10 seconds"));
-        } else {
-            panic!("Expected RateLimit variant");
-        }
+        let envelope = KrakenError::from_kraken_error("apiLimitExceeded").to_json_envelope();
+        assert_eq!(envelope["error"], "rate_limit");
+        assert_eq!(envelope["retryable"], true);
+        assert_eq!(
+            envelope["docs_url"],
+            "https://docs.kraken.com/api/docs/guides/futures-rate-limits/"
+        );
     }
 
     #[test]
@@ -1473,15 +2000,61 @@ mod tests {
         assert_eq!(err.category(), ErrorCategory::Auth);
     }
 
+    /// Agents that route on `error` and `message` see no change; the code is
+    /// added beside them.
     #[test]
-    fn from_kraken_error_permission() {
-        let err = KrakenError::from_kraken_error("EGeneral:Permission denied");
-        assert_eq!(err.category(), ErrorCategory::Auth);
+    fn an_order_under_the_minimum_keeps_its_envelope_and_gains_a_code() {
+        let text = "EGeneral:Invalid arguments:volume minimum not met";
+        let envelope = KrakenError::from_kraken_error(text).to_json_envelope();
+        assert_eq!(envelope["error"], "api");
+        assert_eq!(envelope["message"], text);
+        assert_eq!(envelope["code"], "order_below_minimum");
     }
 
     #[test]
-    fn from_kraken_error_futures_authentication_error() {
-        let err = KrakenError::from_kraken_error("authenticationError");
+    fn an_uncoded_kraken_error_has_no_code() {
+        let envelope =
+            KrakenError::from_kraken_error("EOrder:Insufficient funds").to_json_envelope();
+        assert_eq!(envelope.get("code"), None);
+    }
+
+    #[test]
+    fn a_non_ecp_rejection_names_the_retail_market_and_onboarding_step() {
+        let raw = "EOrder:Reduce only:Non-ECP";
+        let envelope = KrakenError::from_kraken_error(raw).to_json_envelope();
+        assert_eq!(envelope["code"], "non_ecp");
+        assert_eq!(envelope["error"], "api");
+        let message = envelope["message"].as_str().unwrap();
+        assert!(message.starts_with(raw));
+        assert!(message.contains("Do not retry this order or switch pairs automatically"));
+        assert!(message.contains("Unlock"));
+        assert!(message.contains(":BTNL"));
+        assert!(envelope.get("retryable").is_none());
+        assert!(envelope.get("verify_first").is_none());
+        let other = KrakenError::from_kraken_error("EOrder:Reduce only").to_json_envelope();
+        assert!(other.get("code").is_none());
+    }
+
+    /// A user read "Insufficient margin" as their own margin. Kraken
+    /// means its margin pool, so the account is not the cause.
+    #[test]
+    fn the_margin_pool_error_says_the_account_is_not_the_cause() {
+        let envelope =
+            KrakenError::from_kraken_error("EOrder:Insufficient margin").to_json_envelope();
+        assert_eq!(envelope["error"], "api");
+        assert_eq!(envelope["code"], "margin_pool_unavailable");
+        assert!(
+            envelope["message"]
+                .as_str()
+                .unwrap()
+                .contains("not the cause")
+        );
+        assert_eq!(envelope.get("verify_first"), None);
+    }
+
+    #[test]
+    fn from_kraken_error_permission() {
+        let err = KrakenError::from_kraken_error("EGeneral:Permission denied");
         assert_eq!(err.category(), ErrorCategory::Auth);
     }
 
@@ -1569,9 +2142,12 @@ mod tests {
             .send()
             .await
             .unwrap_err();
+        let cause = std::error::Error::source(&err)
+            .expect("a builder error carries its cause")
+            .to_string();
 
         let message = KrakenError::from(err).to_string();
 
-        assert!(message.contains("relative URL without a base"), "{message}");
+        assert!(message.contains(&cause), "{message}");
     }
 }

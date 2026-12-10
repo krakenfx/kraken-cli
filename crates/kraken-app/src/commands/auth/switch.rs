@@ -33,7 +33,7 @@ impl Execute for Switch {
         if stored.is_active_key_expired() {
             tracing::warn!(run = "kraken auth login", "the active sign-in key expired");
         }
-        let overridden_by = report_override(active, ctx.spot.source_in_use());
+        let overridden_by = report_override(active, ctx.venues.spot().source_in_use());
 
         let pairs = vec![("Active Spot Key".into(), active_cell(active))];
         let json = serde_json::json!({

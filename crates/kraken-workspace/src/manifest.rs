@@ -3,9 +3,28 @@
 //! Additive fields remain forward-compatible; major layout changes do not.
 
 use chrono::{DateTime, Utc};
+use kraken_paper::spot::FeeRates;
+use kraken_types::current_code;
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 use serde_with::skip_serializing_none;
+
+/// A stored allow-list in today's canonical form, so an entry written while a
+/// pair had another name (`XDG/USD`) still allows its market. An entry that no
+/// longer parses stays as written: it can only refuse.
+fn current_pairs<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> std::result::Result<Option<Vec<String>>, D::Error> {
+    Ok(Option::<Vec<String>>::deserialize(d)?.map(|stored| {
+        let mut pairs: Vec<String> = stored
+            .into_iter()
+            .map(|pair| crate::policy::canonical_pair(&pair).unwrap_or(pair))
+            .collect();
+        pairs.sort_unstable();
+        pairs.dedup();
+        pairs
+    }))
+}
 
 /// Manifest schema version; compatibility is MAJOR-only (see
 /// [`is_compatible`]).
@@ -43,23 +62,37 @@ pub struct WorkspaceManifest {
     /// The workspace name (its directory under `workspaces/`).
     pub name: String,
     /// Starting capital. In live mode this is the allocation: the CLI refuses
-    /// spending beyond what the allocation ledger holds (never the order that
-    /// pays the allocated asset back in), but the venue enforces none of it.
+    /// spending beyond what the allocation ledger holds, but the venue
+    /// enforces none of it.
     /// Digit-exact on the wire.
     #[serde(with = "rust_decimal::serde::str")]
     pub capital: Decimal,
     /// Quote currency the capital is denominated in.
+    #[serde(deserialize_with = "current_code")]
     pub currency: String,
     pub mode: WorkspaceMode,
-    #[serde(with = "rust_decimal::serde::str")]
-    pub fee_rate: Decimal,
+    /// 0.5.x wrote one `fee_rate`, read as both rates.
+    #[serde(flatten)]
+    pub fees: FeeRates,
     #[serde(with = "rust_decimal::serde::str")]
     pub slippage_rate: Decimal,
     /// Account permission policy: `None` = unrestricted, empty = deny-all
     /// (the paper analogue of live API-key pair permissions).
+    #[serde(default, deserialize_with = "current_pairs")]
     pub allowed_pairs: Option<Vec<String>>,
     /// Instant the account was created and funded.
     pub created_at: DateTime<Utc>,
+}
+
+impl WorkspaceManifest {
+    /// The honest refusal for a command this workspace's mode cannot run.
+    pub fn unsupported(&self, what: impl Into<String>) -> crate::WorkspaceError {
+        let (what, workspace) = (what.into(), self.name.clone());
+        match self.mode {
+            WorkspaceMode::Paper => crate::WorkspaceError::NoPaperEquivalent { what, workspace },
+            WorkspaceMode::Live => crate::WorkspaceError::NotInLiveWorkspace { what, workspace },
+        }
+    }
 }
 
 fn default_workspace_version() -> String {
@@ -84,5 +117,45 @@ mod tests {
         assert!(is_compatible("1.0"));
         assert!(is_compatible("1.7"));
         assert!(!is_compatible("2.0"));
+    }
+
+    fn manifest(mode: WorkspaceMode) -> WorkspaceManifest {
+        WorkspaceManifest {
+            workspace_version: WORKSPACE_VERSION.to_string(),
+            cli_version: "0.0.0".into(),
+            name: "w1".into(),
+            capital: Decimal::ONE_HUNDRED,
+            currency: "USD".into(),
+            mode,
+            fees: FeeRates::flat(kraken_paper::Rate::ZERO),
+            slippage_rate: Decimal::ZERO,
+            allowed_pairs: None,
+            created_at: Utc::now(),
+        }
+    }
+
+    /// Regression: a workspace created with `--currency XDG` before `XDG` read
+    /// as `DOGE` named a currency its journal no longer books.
+    #[test]
+    fn a_stored_currency_reads_under_todays_code() {
+        let mut stored = serde_json::to_value(manifest(WorkspaceMode::Paper)).unwrap();
+        stored["currency"] = "XDG".into();
+        let read: WorkspaceManifest = serde_json::from_value(stored).unwrap();
+        assert_eq!(read.currency, "DOGE");
+    }
+
+    /// Regression: a live workspace was told to promote itself.
+    #[test]
+    fn a_live_workspace_refuses_without_offering_promotion() {
+        let refusal = manifest(WorkspaceMode::Live).unsupported("wallet-transfer");
+        assert!(
+            matches!(refusal, crate::WorkspaceError::NotInLiveWorkspace { .. }),
+            "{refusal}"
+        );
+        let refusal = manifest(WorkspaceMode::Paper).unsupported("wallet-transfer");
+        assert!(
+            matches!(refusal, crate::WorkspaceError::NoPaperEquivalent { .. }),
+            "{refusal}"
+        );
     }
 }

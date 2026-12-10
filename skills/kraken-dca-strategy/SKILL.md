@@ -3,6 +3,7 @@ name: kraken-dca-strategy
 version: 1.0.0
 description: "Dollar cost averaging with scheduled buys and performance tracking."
 metadata:
+  kraken_cli_version: "0.6.0"
   openclaw:
     category: "finance"
   requires:
@@ -10,6 +11,8 @@ metadata:
 ---
 
 # kraken-dca-strategy
+
+Once per session for each distinct `metadata.kraken_cli_version`, pass this skill's stamp to `kraken whats-new --skill-cli-version <version>` or to `kraken_whats_new` as `skill_cli_version`. If the option is unavailable, compare the stamp with `kraken --version` or MCP `serverInfo.version`.
 
 Use this skill for:
 - implementing a recurring buy strategy at fixed intervals
@@ -25,25 +28,21 @@ Dollar cost averaging buys a fixed dollar amount of an asset at regular interval
 
 Always validate the strategy in paper mode before going live.
 
-The `paper buy` command takes base-asset volume, not dollar amount. Calculate volume first:
+Set `PAPER_FEE_RATE` to your chosen fee as a decimal fraction and start with a new paper workspace named `sandbox`. Each interval quotes a $100 buy using that workspace's fees. The fill price can change after the quote.
 
 ```bash
-kraken workspace create sandbox --capital 10000 --mode paper --currency USD -o json 2>/dev/null
-export KRAKEN_WORKSPACE=sandbox
+(
+  set -euo pipefail
+  kraken workspace create sandbox --capital 10000 --mode paper --currency USD \
+    --fee-rate "${PAPER_FEE_RATE:?Set PAPER_FEE_RATE to your chosen fee fraction}" -o json
 
-# Calculate BTC volume for a $100 buy at current price
-PRICE=$(kraken ticker BTCUSD -o json 2>/dev/null | jq -r '.[].last_price')
-VOLUME=$(echo "scale=8; 100 / $PRICE" | bc)
-
-# Simulate weekly buys
-kraken paper buy BTCUSD $VOLUME -o json 2>/dev/null
-kraken workspace status -o json 2>/dev/null
-
-# Repeat buy, check status each iteration
-kraken paper buy BTCUSD $VOLUME -o json 2>/dev/null
-kraken workspace status -o json 2>/dev/null
-
-kraken paper history -o json 2>/dev/null
+  for interval in 1 2; do
+    volume=$(kraken --workspace sandbox fees BTCUSD --spend 100 -o json | jq -er '.volume')
+    kraken --workspace sandbox paper buy BTCUSD "$volume" -o json
+    kraken workspace status sandbox -o json
+  done
+  kraken --workspace sandbox paper history -o json
+)
 ```
 
 ## Live DCA Single Buy
@@ -52,26 +51,29 @@ Live orders run outside the paper workspace, so run `unset KRAKEN_WORKSPACE`
 first. Inside it, the buy fills on paper and `trades-history --consolidate-taker`
 is refused.
 
+Read the account's taker rate, in percent, before each interval's buy: it holds until the fee tier or a fee promotion changes, and promotions are not reported. Stop if `TAKER_PCT` is empty: the pair has no fee entry.
+
+```bash
+TAKER_PCT=$(kraken fees BTCUSD -o json 2>/dev/null | jq -r '.pairs[0].taker_pct // empty')
+```
+
 Each interval, the agent executes one market buy for the fixed amount:
 
-1. Check current price:
+1. Read the price and size the buy so that cost plus fee is about the amount (e.g., $100):
    ```bash
-   kraken ticker BTCUSD -o json 2>/dev/null
+   PRICE=$(kraken ticker BTCUSD -o json 2>/dev/null | jq -r '.[].ask_price')
+   VOLUME=$(LC_ALL=C printf '%.8f' "$(echo "scale=8; 100 / ($PRICE * (1 + $TAKER_PCT / 100))" | bc)")
    ```
-2. Calculate volume from dollar amount (e.g., $100 at current price):
-   ```bash
-   PRICE=$(kraken ticker BTCUSD -o json 2>/dev/null | jq -r '.[].last_price')
-   VOLUME=$(echo "scale=8; 100 / $PRICE" | bc)
-   ```
-3. Validate the order:
+   The amount holds at this ask. A market order can fill higher; the limit variant below caps the cost.
+2. Validate the order:
    ```bash
    kraken order buy BTCUSD $VOLUME --type market --validate -o json 2>/dev/null
    ```
-4. Execute (requires human approval):
+3. Execute (requires human approval):
    ```bash
    kraken order buy BTCUSD $VOLUME --type market -o json 2>/dev/null
    ```
-5. Log the trade for cost basis tracking.
+4. Log the trade for cost basis tracking.
 
 ## Cost Basis Tracking
 
@@ -82,7 +84,7 @@ kraken trades-history --consolidate-taker -o json 2>/dev/null
 ```
 
 The agent should maintain a running total:
-- Total invested (sum of all dollar amounts)
+- Total invested (sum of each trade's `cost` plus its `fee`)
 - Total units acquired (sum of all volumes)
 - Average cost = total invested / total units
 - Current value = total units * current price
@@ -94,8 +96,10 @@ Instead of market buys, place limit orders slightly below the current price for 
 
 ```bash
 PRICE=$(kraken ticker BTCUSD -o json 2>/dev/null | jq -r '.[].bid_price')
-LIMIT=$(echo "scale=2; $PRICE * 0.998" | bc)
-VOLUME=$(echo "scale=8; 100 / $LIMIT" | bc)
+LIMIT=$(LC_ALL=C printf '%.2f' "$(echo "scale=2; $PRICE * 0.998" | bc)")
+# Size with TAKER_PCT from above: a resting order pays the lower maker rate, so
+# the total stays within budget either way.
+VOLUME=$(LC_ALL=C printf '%.8f' "$(echo "scale=8; 100 / ($LIMIT * (1 + $TAKER_PCT / 100))" | bc)")
 kraken order buy BTCUSD $VOLUME --type limit --price $LIMIT -o json 2>/dev/null
 ```
 
@@ -112,7 +116,11 @@ Split a fixed budget across multiple assets (e.g., 60% BTC, 30% ETH, 10% SOL):
 
 ```bash
 # $100 total: $60 BTC, $30 ETH, $10 SOL
-# Calculate volumes for each, then place orders sequentially
+# One call reads every rate, each pair under the name you gave:
+kraken fees BTCUSD ETHUSD SOLUSD -o json 2>/dev/null
+# One call prices all three:
+kraken ticker BTCUSD ETHUSD SOLUSD -o json 2>/dev/null
+# Size each buy with its own rate and ask, then place orders sequentially
 ```
 
 ## Scheduling

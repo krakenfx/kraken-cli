@@ -14,7 +14,8 @@
 
 #![allow(clippy::unwrap_used, clippy::panic)]
 
-use insta::{assert_json_snapshot, assert_snapshot};
+use insta::assert_snapshot;
+use kraken_attribution::McpClient;
 use kraken_contract::{
     command::Command,
     tool::{Service, Surface},
@@ -26,6 +27,12 @@ use kraken_mcp::{
 use rmcp::{handler::server::ServerHandler, model::CallToolRequestParams};
 use serde_json::{Value, json};
 use std::sync::{Arc, Mutex};
+
+/// serde_json's own text: insta's JSON writer cannot print the exact numbers
+/// `arbitrary_precision` keeps.
+fn json_text(value: impl serde::Serialize) -> String {
+    serde_json::to_string_pretty(&value).unwrap()
+}
 
 /// Three groups, covering the three postures the gate distinguishes: read-only
 /// (`market`), the mode-routed paper-safe relaxation (`trade`), and
@@ -58,22 +65,34 @@ fn pinned_definitions(registry: &ToolRegistry) -> Vec<rmcp::model::Tool> {
 /// answers with a canned payload.
 #[derive(Clone)]
 struct RecordingHost {
-    mode: GateMode,
-    reply: Value,
+    mode: Arc<Mutex<GateMode>>,
+    /// Every command it runs promotes the workspace, as `workspace promote`
+    /// would.
+    promotes: bool,
+    reply: Result<Value, Value>,
     calls: Arc<Mutex<Vec<Value>>>,
-    /// The group the seam filed each command under, so a test can pin that the
-    /// host is told — it decides on this whether to serialize the call.
-    groups: Arc<Mutex<Vec<Service>>>,
+    clients: Arc<Mutex<Vec<Option<McpClient>>>>,
 }
 
 impl RecordingHost {
     fn new(mode: GateMode, reply: Value) -> Self {
         Self {
-            mode,
-            reply,
+            mode: Arc::new(Mutex::new(mode)),
+            promotes: false,
+            reply: Ok(reply),
             calls: Arc::new(Mutex::new(Vec::new())),
-            groups: Arc::new(Mutex::new(Vec::new())),
+            clients: Arc::new(Mutex::new(Vec::new())),
         }
+    }
+
+    fn promoting(mut self) -> Self {
+        self.promotes = true;
+        self
+    }
+
+    /// The client the seam named beside each command.
+    fn clients(&self) -> Vec<Option<McpClient>> {
+        self.clients.lock().unwrap().clone()
     }
 
     /// The commands that crossed the seam, as their wire form — the shape a
@@ -81,25 +100,28 @@ impl RecordingHost {
     fn recorded(&self) -> Vec<Value> {
         self.calls.lock().unwrap().clone()
     }
-
-    /// The groups the seam declared alongside them.
-    fn groups(&self) -> Vec<Service> {
-        self.groups.lock().unwrap().clone()
-    }
 }
 
 impl ToolHost for RecordingHost {
-    async fn execute(&self, command: Command, group: Service) -> ToolOutcome {
+    async fn execute(&self, command: Command, client: Option<McpClient>) -> ToolOutcome {
+        if self.promotes {
+            // Yield first, so the call behind this one is gated and queues.
+            tokio::task::yield_now().await;
+            *self.mode.lock().unwrap() = GateMode::Master;
+        }
         self.calls
             .lock()
             .unwrap()
             .push(serde_json::to_value(&command).unwrap());
-        self.groups.lock().unwrap().push(group);
-        ToolOutcome::Success(self.reply.clone())
+        self.clients.lock().unwrap().push(client);
+        match self.reply.clone() {
+            Ok(data) => ToolOutcome::Success(data),
+            Err(envelope) => ToolOutcome::Failure(envelope),
+        }
     }
 
     fn gate_mode(&self) -> GateMode {
-        self.mode
+        *self.mode.lock().unwrap()
     }
 }
 
@@ -114,6 +136,7 @@ fn server(
         host,
         ServerConfig {
             allow_dangerous,
+            allow_local_files: false,
             active_services: SERVICES.to_vec(),
             workspace,
             server_version: "0.0.0-test".into(),
@@ -150,12 +173,18 @@ fn call(name: &'static str, arguments: Value) -> CallToolRequestParams {
 
 #[test]
 fn discovery_pins_the_advertised_tool_contract() {
-    assert_json_snapshot!(pinned_definitions(&registry(false, GateMode::Master)));
+    assert_snapshot!(json_text(pinned_definitions(&registry(
+        false,
+        GateMode::Master
+    ))));
 }
 
 #[test]
 fn discovery_relaxes_paper_safe_tools_inside_a_paper_workspace() {
-    assert_json_snapshot!(pinned_definitions(&registry(false, GateMode::Paper)));
+    assert_snapshot!(json_text(pinned_definitions(&registry(
+        false,
+        GateMode::Paper
+    ))));
 }
 
 #[test]
@@ -185,14 +214,34 @@ async fn dispatch_hands_a_typed_command_across_the_seam() {
                 json!({"pairs": ["BTC/USD", "ETH/USD"], "asset_class": "forex"}),
             ),
             &NO_OPERATOR,
+            None,
         )
         .await
         .expect("read-only tool dispatches ungated");
 
-    assert_json_snapshot!(json!({
+    assert_snapshot!(json_text(json!({
         "command": host.recorded(),
         "result": result,
-    }));
+    })));
+}
+
+/// The client crosses beside the command, so the host's requests can name it.
+#[tokio::test]
+async fn dispatch_hands_the_calling_client_across_the_seam() {
+    let host = RecordingHost::new(GateMode::Master, Value::Null);
+    let server = server(false, None, host.clone());
+    let client = McpClient::try_from("claude-code").unwrap();
+
+    server
+        .dispatch(
+            call("kraken_ticker", json!({"pairs": ["BTC/USD"]})),
+            &NO_OPERATOR,
+            Some(client.clone()),
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(host.clients(), [Some(client)]);
 }
 
 #[tokio::test]
@@ -207,6 +256,7 @@ async fn dispatch_refuses_a_dangerous_tool_before_the_seam() {
                 json!({"asset": "BTC", "key": "cold-storage", "amount": "0.1"}),
             ),
             &NO_OPERATOR,
+            None,
         )
         .await
         .expect_err("unacknowledged withdraw is refused");
@@ -215,7 +265,7 @@ async fn dispatch_refuses_a_dangerous_tool_before_the_seam() {
         host.recorded().is_empty(),
         "a gate refusal must never cross the seam"
     );
-    assert_json_snapshot!(refusal);
+    assert_snapshot!(json_text(refusal));
 }
 
 /// The whole reason the operator seam exists: a client that can reach a person
@@ -232,13 +282,13 @@ async fn an_approved_dangerous_call_crosses_the_seam() {
     };
 
     server
-        .dispatch(withdraw(), &Answering(Approval::Granted))
+        .dispatch(withdraw(), &Answering(Approval::Granted), None)
         .await
         .expect("an approved withdrawal executes");
     assert_eq!(host.recorded().len(), 1, "the approved call crossed");
 
     server
-        .dispatch(withdraw(), &Answering(Approval::Refused))
+        .dispatch(withdraw(), &Answering(Approval::Refused), None)
         .await
         .expect_err("a refused withdrawal does not");
     assert_eq!(
@@ -260,6 +310,7 @@ async fn dispatch_refuses_unknown_arguments_before_the_seam() {
                 json!({"pairs": ["BTC/USD"], "api_key": "injected"}),
             ),
             &NO_OPERATOR,
+            None,
         )
         .await
         .expect_err("arguments outside the schema are refused, not dropped");
@@ -268,7 +319,7 @@ async fn dispatch_refuses_unknown_arguments_before_the_seam() {
         host.recorded().is_empty(),
         "an argument refusal must never cross the seam"
     );
-    assert_json_snapshot!(refusal);
+    assert_snapshot!(json_text(refusal));
 }
 
 /// A shape the command line refuses is refused here too, before the seam: both
@@ -283,6 +334,7 @@ async fn dispatch_refuses_a_contradictory_shape_before_the_seam() {
         .dispatch(
             call("kraken_ticker", json!({"pairs": ["BTC/USD"], "all": true})),
             &NO_OPERATOR,
+            None,
         )
         .await
         .expect_err("`pairs` and `all` are mutually exclusive");
@@ -291,36 +343,69 @@ async fn dispatch_refuses_a_contradictory_shape_before_the_seam() {
         host.recorded().is_empty(),
         "a shape refusal must never cross the seam"
     );
-    assert_json_snapshot!(refusal);
+    assert_snapshot!(json_text(refusal));
 }
 
-/// The host is told which group a command belongs to, because that is what lets
-/// it serialize only the calls that open local state: a market read must not
-/// queue behind a paper fill.
+/// An order let through as a paper fill must not run once a call ahead of it in
+/// the queue has promoted the workspace: it would place a real order nobody
+/// approved.
 #[tokio::test]
-async fn the_seam_declares_the_group_of_each_command() {
-    let host = RecordingHost::new(GateMode::Paper, json!({}));
+async fn a_paper_order_queued_behind_a_promote_is_refused() {
+    let host = RecordingHost::new(GateMode::Paper, json!({})).promoting();
     let server = server(false, None, host.clone());
-
-    server
-        .dispatch(
-            call("kraken_ticker", json!({"pairs": ["BTC/USD"]})),
-            &NO_OPERATOR,
+    let order = || {
+        call(
+            "kraken_order_buy",
+            json!({"pair": "BTC/USD", "volume": "0.01"}),
         )
-        .await
-        .expect("a read-only tool dispatches ungated");
-    server
-        .dispatch(
-            call(
-                "kraken_order_buy",
-                json!({"pair": "BTC/USD", "volume": "0.01"}),
-            ),
-            &NO_OPERATOR,
-        )
-        .await
-        .expect("paper-safe inside a paper workspace needs no acknowledgment");
+    };
 
-    assert_eq!(host.groups(), vec![Service::Market, Service::Trade]);
+    // Biased, so the call ahead takes the turn before the one behind is gated.
+    let (ahead, behind) = tokio::join!(
+        biased;
+        server.dispatch(order(), &NO_OPERATOR, None),
+        server.dispatch(order(), &NO_OPERATOR, None),
+    );
+
+    ahead.expect("the call ahead fills on paper");
+    let refusal = behind.expect_err("the call behind would now reach the real account");
+    assert_eq!(
+        host.recorded().len(),
+        1,
+        "a refusal must never cross the seam"
+    );
+    assert_snapshot!(json_text(refusal));
+}
+
+#[tokio::test]
+async fn tool_errors_keep_recovery_details_outside_success_schemas() {
+    let envelope = json!({"error": "parse", "message": "check the order", "verify_first": true});
+    let host = RecordingHost {
+        reply: Err(envelope.clone()),
+        ..RecordingHost::new(GateMode::Paper, Value::Null)
+    };
+    let server = server(false, None, host);
+
+    for (name, args, has_output_schema) in [
+        (
+            "kraken_order_buy",
+            json!({"pair":"BTC/USD","volume":"1"}),
+            true,
+        ),
+        ("kraken_ticker", json!({"all": true}), false),
+    ] {
+        let result = server
+            .dispatch(call(name, args), &NO_OPERATOR, None)
+            .await
+            .unwrap();
+        assert_eq!(result.is_error, Some(true));
+        let text = result.content[0].as_text().unwrap();
+        assert_eq!(serde_json::from_str::<Value>(&text.text).unwrap(), envelope);
+        assert_eq!(
+            result.structured_content.as_ref(),
+            (!has_output_schema).then_some(&envelope)
+        );
+    }
 }
 
 /// A result too large to hand a model is refused with the arguments that narrow
@@ -335,9 +420,30 @@ async fn an_oversized_result_is_refused_with_the_way_to_narrow_it() {
     let server = server(false, None, RecordingHost::new(GateMode::Master, bulky));
 
     let result = server
-        .dispatch(call("kraken_ticker", json!({"all": true})), &NO_OPERATOR)
+        .dispatch(
+            call("kraken_ticker", json!({"all": true})),
+            &NO_OPERATOR,
+            None,
+        )
         .await
         .expect("an oversized result is a tool error, not a protocol error");
+
+    let typed = server
+        .dispatch(
+            call(
+                "kraken_order_buy",
+                json!({"pair": "BTC/USD", "volume": "1", "acknowledged": true}),
+            ),
+            &NO_OPERATOR,
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(typed.is_error, Some(true));
+    assert!(typed.structured_content.is_none());
+    let refusal: Value = serde_json::from_str(&typed.content[0].as_text().unwrap().text).unwrap();
+    assert_eq!(refusal["error"], "validation");
+    assert!(refusal["bytes"].as_u64().unwrap() > refusal["limit_bytes"].as_u64().unwrap());
 
     assert_eq!(result.is_error, Some(true));
     let envelope = result.structured_content.expect("a structured refusal");
@@ -361,7 +467,11 @@ async fn a_large_result_is_not_mirrored_as_text() {
     let server = server(false, None, RecordingHost::new(GateMode::Master, sizeable));
 
     let result = server
-        .dispatch(call("kraken_ticker", json!({"all": true})), &NO_OPERATOR)
+        .dispatch(
+            call("kraken_ticker", json!({"all": true})),
+            &NO_OPERATOR,
+            None,
+        )
         .await
         .expect("a large but permitted result is returned");
 
@@ -386,6 +496,7 @@ async fn a_small_result_keeps_its_text_copy() {
         .dispatch(
             call("kraken_ticker", json!({"pairs": ["BTC/USD"]})),
             &NO_OPERATOR,
+            None,
         )
         .await
         .expect("a small result is returned");
@@ -406,7 +517,7 @@ async fn an_array_result_is_wrapped_in_structured_content_but_not_in_text() {
     );
 
     let result = server
-        .dispatch(call("kraken_deposit_status", json!({})), &NO_OPERATOR)
+        .dispatch(call("kraken_deposit_status", json!({})), &NO_OPERATOR, None)
         .await
         .expect("an array result is returned");
 

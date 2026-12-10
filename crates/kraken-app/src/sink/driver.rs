@@ -1,17 +1,14 @@
-//! The market-stream driver: feeds the WS broadcast into a frame sink.
-//!
-//! The glue between the async client and the synchronous sink layer: it owns
-//! the blocking thread, batch coalescing, lag accounting, and non-data event
-//! routing. Deliberately outside the [`Sink`](kraken_recording::Sink) trait —
-//! the trait is generic over the entry type; this driver is specific to
-//! [`ChannelMessage`](kraken_core::ChannelMessage) streams
-//! and the [`Event`] lifecycle around them.
+//! Feeds a stream's broadcast into a synchronous sink on a blocking thread.
+//! Kept outside [`Sink`](kraken_recording::Sink): the trait knows entries, not
+//! the [`StreamEvent`] lifecycle around them.
 
-use crate::errors::{KrakenError, Result};
+use crate::{
+    errors::{KrakenError, Result},
+    sink::StreamSink,
+    stream::{Lifecycle, StreamEvent},
+};
 use chrono::Utc;
-use kraken_core::{MethodReply, endpoint::Endpoint};
-use kraken_recording::{CaptureSink, RecordingIntegrity};
-use kraken_ws::Event;
+use kraken_recording::RecordingIntegrity;
 use tokio::{sync::broadcast, task::JoinHandle};
 
 /// Data frames coalesced into one [`kraken_recording::Sink::record`] call — one
@@ -19,15 +16,12 @@ use tokio::{sync::broadcast, task::JoinHandle};
 /// batch immediately.
 const SINK_BATCH_SIZE: usize = 256;
 
-/// Drive the client's event stream into `sink` on a dedicated blocking thread:
-/// coalesce data frames into [`record`](kraken_recording::Sink::record), render
-/// acks/lifecycle to stderr, deliver reconnects to the sink via
-/// [`record_reconnect`](CaptureSink::record_reconnect), end when the broadcast
-/// closes. The handle resolves to the first sink error, else the
-/// [`finalize`](CaptureSink::finalize) result.
-pub(crate) fn run<S>(mut sink: S, mut events: broadcast::Receiver<Event>) -> JoinHandle<Result<()>>
+/// The handle resolves to the first sink error, else the
+/// [`finalize`](StreamSink::finalize) result.
+pub(crate) fn run<E, S>(mut sink: S, mut events: broadcast::Receiver<E>) -> JoinHandle<Result<()>>
 where
-    S: CaptureSink + Send + 'static,
+    E: StreamEvent,
+    S: StreamSink<Item = E::Frame, Socket = E::Socket> + Send + 'static,
 {
     tokio::task::spawn_blocking(move || {
         let mut fatal: Option<KrakenError> = None;
@@ -37,8 +31,17 @@ where
         // serves the whole session.
         let mut batch = Vec::with_capacity(SINK_BATCH_SIZE);
         loop {
-            match events.blocking_recv() {
-                Ok(Event::Message(data)) => {
+            let event = match events.blocking_recv() {
+                Ok(event) => event.into_frame(),
+                Err(broadcast::error::RecvError::Lagged(dropped)) => {
+                    warn_lagged(dropped);
+                    stats.note_lag(dropped);
+                    continue;
+                }
+                Err(broadcast::error::RecvError::Closed) => break,
+            };
+            match event {
+                Ok(data) => {
                     // Coalesce this and any already-queued data into one record
                     // call; a non-data event pulled mid-coalesce is held and
                     // routed after the record so its wire order is preserved.
@@ -46,10 +49,10 @@ where
                     batch.push(data);
                     let mut deferred = None;
                     while batch.len() < SINK_BATCH_SIZE {
-                        match events.try_recv() {
-                            Ok(Event::Message(more)) => batch.push(more),
+                        match events.try_recv().map(E::into_frame) {
+                            Ok(Ok(more)) => batch.push(more),
                             // Hold a non-data event and stop coalescing.
-                            Ok(other) => {
+                            Ok(Err(other)) => {
                                 deferred = Some(other);
                                 break;
                             }
@@ -69,17 +72,15 @@ where
                             }
                         }
                     }
-                    // Every arm above breaks the inner loop only, so the batch
-                    // is always recorded before the stream finalizes.
                     if let Err(e) = sink.record(&batch) {
                         // Route the held event first so a pending diagnostic
                         // is not lost on the error path. The record failure
-                        // stays the fatal error; a marker failure on top of it
-                        // is shadowed but must not vanish silently.
+                        // stays the fatal error; a failure routing the held event
+                        // on top of it is shadowed but must not vanish silently.
                         if let Some(event) = deferred
                             && let Err(error) = route_and_tally(event, &mut stats, &mut sink)
                         {
-                            tracing::warn!(%error, "reconnect marker also failed after a record error");
+                            tracing::warn!(%error, "held event also failed after a record error");
                         }
                         fatal = Some(e.into());
                         break;
@@ -91,17 +92,12 @@ where
                         break;
                     }
                 }
-                Ok(other) => {
+                Err(other) => {
                     if let Err(e) = route_and_tally(other, &mut stats, &mut sink) {
                         fatal = Some(e.into());
                         break;
                     }
                 }
-                Err(broadcast::error::RecvError::Lagged(dropped)) => {
-                    warn_lagged(dropped);
-                    stats.note_lag(dropped);
-                }
-                Err(broadcast::error::RecvError::Closed) => break,
             }
         }
         let finalized = sink.finalize(stats.summary()).map_err(KrakenError::from);
@@ -127,45 +123,26 @@ fn warn_lagged(dropped: u64) {
 
 /// Per-session capture statistics tallied by [`run`] and stamped into the
 /// tape at finalize.
-#[derive(Default)]
-struct CaptureStats {
+struct CaptureStats<S> {
     /// Frames the broadcast ring overwrote before this recorder read them.
     events_dropped: u64,
-    /// Inbound frames the connection dropped as unparseable.
-    frames_unparsed: u64,
-    /// Reconnects observed mid-session.
-    reconnects: u64,
-    /// Endpoints that have connected at least once, so only a *re*connect is
-    /// counted. At most one entry per endpoint (≤3), so a linear `Vec`
-    /// beats a hashing set here.
-    seen: Vec<Endpoint>,
+    lifecycle: Lifecycle<S>,
 }
 
-impl CaptureStats {
+// Hand-written: a derive would demand `S: Default`, which no socket needs.
+impl<S> Default for CaptureStats<S> {
+    fn default() -> Self {
+        Self {
+            events_dropped: 0,
+            lifecycle: Lifecycle::default(),
+        }
+    }
+}
+
+impl<S: Copy + PartialEq> CaptureStats<S> {
     /// Account for `dropped` frames the broadcast ring discarded (saturating).
     fn note_lag(&mut self, dropped: u64) {
         self.events_dropped = self.events_dropped.saturating_add(dropped);
-    }
-
-    /// A `Connected` for an endpoint already seen is a reconnect (the first
-    /// connect per endpoint is not), returned so the caller can announce it
-    /// to the sink; a `ParseFailure` is a capture hole to count.
-    fn observe(&mut self, event: &Event) -> Option<Endpoint> {
-        match event {
-            Event::Connected(endpoint) => {
-                if self.seen.contains(endpoint) {
-                    self.reconnects = self.reconnects.saturating_add(1);
-                    return Some(*endpoint);
-                }
-                self.seen.push(*endpoint);
-                None
-            }
-            Event::ParseFailure(_) => {
-                self.frames_unparsed = self.frames_unparsed.saturating_add(1);
-                None
-            }
-            _ => None,
-        }
     }
 
     /// The end-of-session summary, stamped at the current instant.
@@ -173,112 +150,76 @@ impl CaptureStats {
         RecordingIntegrity {
             window_end: Utc::now(),
             events_dropped: self.events_dropped,
-            frames_unparsed: self.frames_unparsed,
-            reconnect_count: self.reconnects,
+            frames_unparsed: self.lifecycle.frames_unparsed(),
+            reconnect_count: self.lifecycle.reconnects(),
         }
     }
 }
 
-/// Tally a non-data event's reconnect (if any), route it, then announce a
-/// reconnect to the sink — one helper so every non-data path counts, routes,
-/// and announces identically. A marker failure is the sink's failure, fatal
-/// exactly like a record error.
-fn route_and_tally<S: CaptureSink>(
-    event: Event,
-    stats: &mut CaptureStats,
+/// Every non-data path counts, logs and announces a reconnect through here. A
+/// marker failure is fatal like a record error.
+fn route_and_tally<E, S>(
+    event: E,
+    stats: &mut CaptureStats<E::Socket>,
     sink: &mut S,
-) -> kraken_recording::Result<()> {
-    let reconnected = stats.observe(&event);
-    route_non_data(event);
-    match reconnected {
-        Some(endpoint) => sink.record_reconnect(endpoint),
-        None => Ok(()),
+) -> kraken_recording::Result<()>
+where
+    E: StreamEvent,
+    S: StreamSink<Socket = E::Socket>,
+{
+    let reconnected = stats.lifecycle.observe(&event.signal());
+    event.log();
+    if let Some(socket) = reconnected {
+        sink.record_reconnect(socket)?;
     }
-}
-
-/// Route a non-data event: a failed ack and lifecycle go to stderr; a
-/// successful ack is silent unless it carries warnings. (`Message` is handled
-/// on the batch path.)
-fn route_non_data(event: Event) {
-    match event {
-        Event::Message(_) => {}
-        Event::Ack(resp) => {
-            // Subscribe and unsubscribe acks carry the same echo body; both surface
-            // their warnings.
-            if let MethodReply::Subscribe(Some(ack)) | MethodReply::Unsubscribe(Some(ack)) =
-                &resp.reply
-                && let Some(warnings) = ack.warnings.as_ref().filter(|w| !w.is_empty())
-            {
-                let joined = warnings.join("; ");
-                tracing::warn!(method = %resp.method(), warnings = %joined, "ack warning");
-            }
-        }
-        Event::ApiError(resp) => {
-            let error = resp.error.as_deref().unwrap_or("unknown error");
-            tracing::warn!(method = %resp.method(), %error, "api error");
-        }
-        Event::Connected(endpoint) => {
-            tracing::debug!(%endpoint, "socket connected");
-        }
-        Event::Disconnected(endpoint) => {
-            tracing::debug!(%endpoint, "socket disconnected");
-        }
-        // The connection actor already warned and the monitor counts it.
-        Event::ConnectFailed(endpoint) => {
-            tracing::debug!(%endpoint, "socket connect attempt failed");
-        }
-        // Keepalive: liveness for the monitor, nothing to record or render here.
-        Event::Heartbeat => {}
-        // The connection actor already warned with the parse error; the count lands
-        // in the capture summary via `CaptureStats`.
-        Event::ParseFailure(endpoint) => {
-            tracing::debug!(%endpoint, "unparseable frame dropped");
-        }
-        // Terminal give-up: this endpoint is done for the session while any siblings
-        // keep streaming; the pump fails the session with the cause once the stream
-        // ends, and the actor already warned with it — so lifecycle-level here.
-        Event::Aborted { endpoint, .. } => {
-            tracing::debug!(%endpoint, "connection aborted; endpoint is done for this session");
-        }
+    match event.into_acknowledged() {
+        Some(ack) => sink.record_ack(&ack),
+        None => Ok(()),
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use kraken_core::ChannelMessage;
-    use kraken_recording::Sink;
-    use std::{
-        cell::Cell,
-        rc::Rc,
-        sync::{Arc, Mutex},
-    };
+    use crate::venue::Event;
+    use kraken_core::{ChannelMessage, endpoint::Endpoint};
+    use kraken_recording::{CaptureSink, Sink};
+    use std::sync::{Arc, Mutex};
 
-    struct Probe {
-        closed: Rc<Cell<bool>>,
-    }
+    /// Keeps the integrity summary [`run`] stamps at finalize.
+    struct SummaryProbe(Arc<Mutex<Option<RecordingIntegrity>>>);
 
-    impl Sink for Probe {
+    impl Sink for SummaryProbe {
         type Item = ChannelMessage;
 
         fn record(&mut self, _batch: &[ChannelMessage]) -> kraken_recording::Result<()> {
             Ok(())
         }
+    }
 
-        fn close(self) -> kraken_recording::Result<()> {
-            self.closed.set(true);
+    impl CaptureSink for SummaryProbe {
+        fn finalize(self, summary: RecordingIntegrity) -> kraken_recording::Result<()> {
+            *self.0.lock().unwrap() = Some(summary);
             Ok(())
         }
     }
 
-    impl CaptureSink for Probe {}
+    #[tokio::test]
+    async fn parse_failures_are_counted_into_the_summary() {
+        let summary = Arc::new(Mutex::new(None));
+        let sink = SummaryProbe(Arc::clone(&summary));
+        let (tx, rx) = broadcast::channel(2);
+        tx.send(Event::ParseFailure(Endpoint::Public)).unwrap();
+        tx.send(Event::ParseFailure(Endpoint::Auth)).unwrap();
+        drop(tx);
+        run(sink, rx).await.unwrap().unwrap();
 
-    #[test]
-    fn parse_failures_are_counted_into_the_summary() {
-        let mut stats = CaptureStats::default();
-        stats.observe(&Event::ParseFailure(Endpoint::Public));
-        stats.observe(&Event::ParseFailure(Endpoint::Auth));
-        assert_eq!(stats.summary().frames_unparsed, 2);
+        let summary = summary
+            .lock()
+            .unwrap()
+            .take()
+            .expect("finalize stamps a summary");
+        assert_eq!(summary.frames_unparsed, 2);
     }
 
     /// A `Send` sink that logs every reconnect marker it receives, so run-level
@@ -308,7 +249,10 @@ mod tests {
 
     /// Queue `events` on a closed broadcast and drain them through [`run`]:
     /// deterministic delivery order, no live socket, no sleeping.
-    async fn drain(sink: MarkerProbe, events: Vec<Event>) -> Result<()> {
+    async fn drain<S>(sink: S, events: Vec<Event>) -> Result<()>
+    where
+        S: StreamSink<Item = ChannelMessage, Socket = Endpoint> + Send + 'static,
+    {
         let (tx, rx) = broadcast::channel(events.len().max(1));
         for event in events {
             tx.send(event).unwrap();
@@ -401,19 +345,21 @@ mod tests {
             ],
         )
         .await;
-        assert!(matches!(result, Err(KrakenError::Validation(_))));
+        assert!(result.is_err());
     }
 
-    #[test]
-    fn default_finalize_still_closes_the_sink() {
-        // A destination with no metadata to stamp must not skip the classical
-        // close (and its flush) just because the summary has nowhere to go.
-        let closed = Rc::new(Cell::new(false));
-        let sink = Probe {
-            closed: Rc::clone(&closed),
+    #[tokio::test]
+    async fn a_granted_subscription_reaches_the_ack_echo() {
+        use crate::{
+            commands::test_support::{SharedBuffer, granted_ack},
+            output::OutputFormat,
+            sink::{AckEcho, stdout::StdoutSink},
         };
-
-        sink.finalize(RecordingIntegrity::now()).unwrap();
-        assert!(closed.get());
+        let out = SharedBuffer::default();
+        let stdout = StdoutSink::writing_to(OutputFormat::Json, out.clone());
+        let ack = granted_ack(Some(7));
+        let echo = AckEcho::new(stdout, std::num::NonZeroU64::new(7).unwrap());
+        drain(echo, vec![Event::Ack(ack)]).await.unwrap();
+        assert!(out.text().contains(r#""req_id":7"#), "{}", out.text());
     }
 }

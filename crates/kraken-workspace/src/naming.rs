@@ -1,6 +1,7 @@
 //! The workspace name contract.
 
 use crate::{Result, WorkspaceError};
+use serde::Serialize;
 use std::{fmt, str::FromStr};
 
 /// The reserved implicit workspace: the flat layout under the config dir.
@@ -9,7 +10,7 @@ use std::{fmt, str::FromStr};
 pub const DEFAULT_WORKSPACE: &str = "default";
 
 /// One validated path segment using the shared artifact-name grammar.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize)]
 pub struct WorkspaceName(String);
 
 impl FromStr for WorkspaceName {

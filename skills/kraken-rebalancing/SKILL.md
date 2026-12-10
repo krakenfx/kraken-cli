@@ -3,6 +3,7 @@ name: kraken-rebalancing
 version: 1.0.0
 description: "Portfolio rebalancing to maintain target allocations across assets."
 metadata:
+  kraken_cli_version: "0.6.0"
   openclaw:
     category: "finance"
   requires:
@@ -10,6 +11,8 @@ metadata:
 ---
 
 # kraken-rebalancing
+
+Once per session for each distinct `metadata.kraken_cli_version`, pass this skill's stamp to `kraken whats-new --skill-cli-version <version>` or to `kraken_whats_new` as `skill_cli_version`. If the option is unavailable, compare the stamp with `kraken --version` or MCP `serverInfo.version`.
 
 Use this skill for:
 - checking current portfolio allocation vs target weights
@@ -49,24 +52,36 @@ Set a minimum trade threshold (e.g., $50) to avoid placing tiny orders that wast
 
 ## Paper Rebalance Test
 
+Create `sandbox` once in a separate Bash call. Stop if setup fails. Skip setup on later runs in this workspace.
+
 ```bash
-kraken workspace create sandbox --capital 10000 --mode paper -o json 2>/dev/null
-export KRAKEN_WORKSPACE=sandbox
-
-# Initial buys to establish positions
-kraken paper buy BTCUSD 0.05 -o json 2>/dev/null
-kraken paper buy ETHUSD 1.0 -o json 2>/dev/null
-kraken paper buy SOLUSD 10 -o json 2>/dev/null
-
-kraken workspace status -o json 2>/dev/null
-
-# After price drift, rebalance
-# Sell overweight asset, buy underweight asset
-kraken paper sell BTCUSD 0.005 -o json 2>/dev/null
-kraken paper buy SOLUSD 2 -o json 2>/dev/null
-
-kraken workspace status -o json 2>/dev/null
+set -e
+kraken workspace create sandbox --capital 10000 --mode paper \
+  --fee-rate "${PAPER_FEE_RATE:?Set PAPER_FEE_RATE to your chosen fee fraction}" -o json
 ```
+
+After setup succeeds, run the rebalance block.
+
+```bash
+(
+  set -euo pipefail
+  # Initial buys to establish positions
+  kraken --workspace sandbox paper buy BTCUSD 0.05 -o json
+  kraken --workspace sandbox paper buy ETHUSD 1.0 -o json
+  kraken --workspace sandbox paper buy SOLUSD 10 -o json
+
+  kraken workspace status sandbox -o json
+
+  # After price drift, rebalance
+  # Sell overweight asset, buy underweight asset
+  kraken --workspace sandbox paper sell BTCUSD 0.005 -o json
+  kraken --workspace sandbox paper buy SOLUSD 2 -o json
+
+  kraken workspace status sandbox -o json
+)
+```
+
+After the user confirms a reset, run `kraken workspace reset sandbox --yes -o json`. Once it succeeds, repeat the rebalance block to compare runs from the same starting capital.
 
 ## Live Rebalance Execution
 

@@ -3,6 +3,7 @@ name: kraken-setup
 version: 1.1.0
 description: "Install kraken-cli, create API credentials, and go from paper trading to live in under five minutes."
 metadata:
+  kraken_cli_version: "0.6.0"
   openclaw:
     category: "finance"
   requires:
@@ -10,6 +11,8 @@ metadata:
 ---
 
 # kraken-setup
+
+Once per session for each distinct `metadata.kraken_cli_version`, pass this skill's stamp to `kraken whats-new --skill-cli-version <version>` or to `kraken_whats_new` as `skill_cli_version`. If the option is unavailable, compare the stamp with `kraken --version` or MCP `serverInfo.version`.
 
 First-run setup for `kraken-cli`. Covers install, credentials, paper trading, and handing off to an MCP client.
 
@@ -44,23 +47,31 @@ kraken --version && kraken-mcp --version
 
 ## 2. Start with paper trading
 
-Paper trading uses live prices with a simulated balance. No API keys required. Start here.
+Paper trading uses live prices with a simulated balance. For keyless setup, set `PAPER_FEE_RATE` to the flat Spot fee fraction the user wants to simulate.
 
 ```bash
-kraken workspace create sandbox --capital 10000 --mode paper -o json
-export KRAKEN_WORKSPACE=sandbox
-kraken paper buy BTCUSD 0.01 -o json
-kraken workspace status -o json
+(
+  set -euo pipefail
+  kraken workspace create sandbox --capital 10000 --mode paper \
+    --fee-rate "${PAPER_FEE_RATE:?Set PAPER_FEE_RATE to your chosen fee fraction}" -o json
+  kraken --workspace sandbox paper buy BTCUSD 0.01 -o json
+  kraken workspace status sandbox -o json
+)
 ```
 
 Futures paper trading has one account that no workspace scopes, and it refuses
-changes while a workspace is selected, so clear it first:
+changes while a workspace is selected. Set `FUTURES_PAPER_FEE_RATE` to the
+Futures fee fraction to simulate and clear the workspace selection:
 
 ```bash
-unset KRAKEN_WORKSPACE
-kraken futures paper init --balance 10000 -o json
-kraken futures paper buy PF_XBTUSD 1 --leverage 10 --type market -o json
-kraken futures paper positions -o json
+(
+  set -euo pipefail
+  unset KRAKEN_WORKSPACE
+  kraken futures paper init --balance 10000 \
+    --fee-rate "${FUTURES_PAPER_FEE_RATE:?Set FUTURES_PAPER_FEE_RATE to the Futures fee fraction to simulate}" -o json
+  kraken futures paper buy PF_XBTUSD 1 --leverage 10 --type market -o json
+  kraken futures paper positions -o json
+)
 ```
 
 Public market data also needs no credentials:
@@ -82,7 +93,7 @@ Generate the narrowest key you can live with. An AI agent should never be able t
 
 - **Never enable `Withdraw Funds`.** Without this permission, even a prompt-injection or credential-exfiltration attack cannot remove assets from your Kraken account.
 - **Start read-only.** `Query Funds`, `Query Open Orders & Trades`, and `Query Closed Orders & Trades` are safe for a first session.
-- **Add trading scopes only when you need them.** `Create & Modify Orders` and `Cancel/Close Orders` unlock live trading; no other scope is required for spot.
+- **Add trading scopes only when you need them.** `Create & Modify Orders` and `Cancel/Close Orders` unlock live trading. Add `Query Funds` for account fee rates. With this permission missing, a base-volume validate receipt carries `cost_unavailable: "auth"`. A live `order buy --spend` (including `--validate`) and a live `fees --spend` return `auth` because sizing needs the rates.
 - **Enable IP allowlisting if the agent runs from a static IP.** Kraken's API settings page lets you lock a key to one or more source IPs.
 - **Rotate on host change.** If you switch machines or re-install the plugin, revoke the old key and generate a new one.
 
@@ -94,7 +105,7 @@ The CLI resolves credentials from three tiers, in order: command-line flags (`--
 
 #### Claude Code plugin
 
-The `kraken-cli` plugin starts `kraken-mcp -s market,paper,feedback` and asks for no API key: none of those tools needs one. `kraken-mcp` still reads the active stored key from the CLI's local config, so a key saved earlier with `kraken auth set` or `kraken auth login` on the same machine is available to it. To keep the plugin credential-less, run `kraken auth reset` before starting Claude.
+The `kraken-cli` plugin starts `kraken-mcp -s market,paper,feedback` without asking for a key. Passing `fee_rates_from` to `kraken_paper_init` or `kraken_paper_reset` requires a Spot key with Query Funds. The plugin can use the active key saved with `kraken auth set` or `kraken auth login`. After `kraken auth reset`, those fee-copy calls return `auth` unless the plugin inherits credentials from the environment.
 
 #### Cursor, Codex, Gemini CLI
 
@@ -132,8 +143,8 @@ The default MCP config in every `kraken-cli` marketplace listing (Claude, Cursor
 | Service | Auth | Why it's in the default |
 |---------|------|-------------------------|
 | `market` | None | Public price data, orderbooks, OHLC. |
-| `paper`  | None | Simulated trading with live prices. |
-| `feedback` | None | Lets the agent report friction or bugs. It uploads the text it writes, or a local file it names, to Kraken with no approval step; drop it from `-s` for an agent that reads untrusted input. |
+| `paper`  | Spot key with Query Funds for `fee_rates_from` on init or reset. `status` and `balance` use a Spot key to read the real account (`default`) or verify a live workspace's backing. | Simulated trading with live prices. |
+| `feedback` | None | Lets the agent report friction or bugs; the text it writes is sent to Kraken. Drop it from `-s` for an agent that reads untrusted input. |
 
 A fresh install can never place a real order. Live trading is an explicit
 opt-in: widen the service list in your MCP client's config to `-s market,trade,paper`

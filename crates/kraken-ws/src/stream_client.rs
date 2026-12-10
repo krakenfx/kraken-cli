@@ -74,14 +74,14 @@ impl StreamClient {
     /// and the [`EventStream`]. Private endpoints are skipped (with a
     /// warning) when no credentials are configured; each surviving private
     /// endpoint's token is minted up front so a bad key fails now rather
-    /// than in a forever-reconnecting actor. `req_id` is the caller's
-    /// `--req-id`, echoed on the subscribe ack.
+    /// than after a reconnecting actor spends its budget. `req_id` is the
+    /// caller's `--req-id`, echoed on the subscribe ack.
     ///
     /// # Errors
     /// - [`Error::NoTokenSource`]: every requested channel is private and no
     ///   credentials are configured (fail closed).
-    /// - [`Error::TokenRejected`] / [`Error::MintFailed`]: the up-front token
-    ///   mint failed.
+    /// - [`Error::TokenRejected`] / [`Error::MintFailed`] /
+    ///   [`Error::MintThrottled`]: the up-front token mint failed.
     pub async fn connect(
         subs: Vec<WsSubscription>,
         req_id: Option<NonZeroU64>,
@@ -108,7 +108,7 @@ impl StreamClient {
         let skipped_for_credentials = plan.skipped.len();
 
         // Up-front mint (the cache bounds it): a bad key or wedged REST endpoint fails
-        // the command now rather than in a forever-reconnecting actor.
+        // the command now rather than after a reconnecting actor spends its budget.
         if let Some(cache) = token_cache
             .as_ref()
             .filter(|_| plan.open.iter().any(|(e, _)| e.requires_token()))

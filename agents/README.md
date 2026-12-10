@@ -6,11 +6,13 @@ Machine-readable contracts for building AI agents on top of `kraken-cli`.
 
 `tool-catalog.json` is the canonical command contract.
 
-- Coverage: **188 commands**, each callable one carrying a JSON Schema generated
+- Coverage: **191 commands**, each callable one carrying a JSON Schema generated
   from its own Rust type
 - Every command includes: group, description, auth requirement, `dangerous`
   flag, and parameter schemas
-- 43 commands are marked `dangerous: true` (orders, withdrawals, transfers,
+- `kraken_whats_new` also publishes its result schema as `output_schema` in the
+  catalog and `outputSchema` in MCP discovery.
+- 46 commands are marked `dangerous: true` (orders, withdrawals, transfers,
   cancel-all, staking, account and margin settings)
 
 `error-catalog.json` is the error routing contract.
@@ -21,7 +23,7 @@ Machine-readable contracts for building AI agents on top of `kraken-cli`.
 
 | File                 | Purpose                                             |
 | -------------------- | --------------------------------------------------- |
-| `tool-catalog.json`  | Canonical command catalog (188 commands), generated |
+| `tool-catalog.json`  | Canonical command catalog (191 commands), generated |
 | `error-catalog.json` | Error categories with retry guidance                |
 | `examples/`          | Runnable shell examples                             |
 
@@ -51,7 +53,7 @@ Anthropic, MCP, LangChain, or any other framework. Each command entry includes:
   "name": "order-buy",
   "group": "trade",
   "command": "kraken order buy",
-  "usage": "kraken order buy <PAIR> <VOLUME>",
+  "usage": "kraken order buy <PAIR> [VOLUME]",
   "tool": "kraken_order_buy",
   "reach": "tool",
   "description": "Place a buy order.\n\nRouted by workspace mode: …",

@@ -9,9 +9,9 @@ use crate::{
     timeline::{SessionTimeline, event::TimelineEvent},
 };
 use chrono::{DateTime, Utc};
-use kraken_paper::{
+use kraken_paper::spot::{
     AccountEvent, PaperState, VenueSnapshot, WindowAnchor,
-    account::{AccountRecord, RECORD_VERSION},
+    account::{AccountRecord, Origin},
 };
 use kraken_recording::{JsonlSource, line_seq};
 use serde::{Deserialize, Serialize};
@@ -275,14 +275,14 @@ fn read_windowed_account_track(
     // the opening balances, so it refuses like the account's own projection.
     let mut opening = PaperState::default();
     for (line, record) in &records[..=start] {
-        if record.v > RECORD_VERSION {
+        if record.is_newer() {
             return Err(SessionError::Rejected(format!(
                 "journal line {line} was written by a newer kraken (v{}); upgrade to read this \
                  session's opening state",
                 record.v
             )));
         }
-        opening.apply(record.ts, &record.event);
+        opening.apply(&record.event);
     }
     let marker_seq = line_seq(records[start].0);
     events.push(synthesized_epoch(run, opening, marker_seq));
@@ -293,7 +293,7 @@ fn read_windowed_account_track(
     let end = stop.map_or(records.len(), |s| s + 1);
     let mut newer_skipped = 0usize;
     for (line, record) in &records[start + 1..end] {
-        if record.v > RECORD_VERSION {
+        if record.is_newer() {
             tracing::warn!(journal = %journal.display(), line, v = record.v, "skipping newer-version journal record");
             newer_skipped += 1;
             continue;
@@ -325,24 +325,23 @@ fn is_marker(record: &AccountRecord, name: &str, session_id: &str) -> bool {
 /// sliced event (their journal lines are all later) and never reaches disk.
 fn synthesized_epoch(run: &SessionManifest, opening: PaperState, seq: i64) -> TimelineEvent {
     let snapshot = VenueSnapshot {
-        balances: opening.balances.into_iter().collect(),
+        balances: opening.balances().clone(),
         complete: run.window.opening_complete,
         anchor: Some(WindowAnchor {
             equity: run.window.opening_equity,
             currency: run.paper.currency.clone(),
-            fee_rate: opening.fee_rate,
-            slippage_rate: opening.slippage_rate,
+            fees: opening.fees(),
+            slippage_rate: opening.slippage_rate(),
         }),
     };
     TimelineEvent::account(
         run.window.started_at,
         seq,
-        AccountRecord {
-            v: RECORD_VERSION,
-            ts: run.window.started_at,
-            origin: kraken_paper::account::Origin::Cli,
-            event: AccountEvent::Attached(snapshot),
-        },
+        AccountRecord::new(
+            run.window.started_at,
+            Origin::Cli,
+            AccountEvent::Attached(snapshot),
+        ),
     )
 }
 

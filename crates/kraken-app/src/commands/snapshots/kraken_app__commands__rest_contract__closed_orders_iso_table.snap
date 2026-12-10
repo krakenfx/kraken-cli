@@ -1,0 +1,47 @@
+---
+source: crates/kraken-app/src/commands/rest_contract.rs
+expression: "json_text(json!({\"headers\": iso.headers, \"rows\": iso.rows}))"
+---
+{
+  "headers": [
+    "TXID",
+    "Status",
+    "Side",
+    "Pair",
+    "Price",
+    "Volume",
+    "Type",
+    "Opened (UTC)",
+    "Closed (UTC)",
+    "Start (UTC)",
+    "Expiry (UTC)"
+  ],
+  "rows": [
+    [
+      "O37652-RJWRT-IMO74O",
+      "canceled",
+      "buy",
+      "XBTGBP",
+      "23667.0",
+      "0.00100000",
+      "stop-loss-limit",
+      "2023-06-30T18:08:13.7708Z",
+      "2023-06-30T18:10:10.0482Z",
+      "-",
+      "-"
+    ],
+    [
+      "O6YDQ5-LOMWU-37YKEE",
+      "canceled",
+      "buy",
+      "XBTEUR",
+      "27743.0",
+      "0.00100000",
+      "take-profit-limit",
+      "2023-06-30T18:08:13.7708Z",
+      "2023-06-30T18:10:10.0477Z",
+      "-",
+      "-"
+    ]
+  ]
+}

@@ -18,3 +18,9 @@ impl InvalidRequest {
         Self(explanation.into())
     }
 }
+
+impl From<kraken_types::trade::TradeError> for InvalidRequest {
+    fn from(err: kraken_types::trade::TradeError) -> Self {
+        Self::new(err.to_string())
+    }
+}

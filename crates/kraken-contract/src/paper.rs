@@ -1,7 +1,8 @@
 //! `kraken paper`.
 
+use crate::tool::{Classified, CommandPath};
 use clap::Subcommand;
-use rust_decimal::Decimal;
+use kraken_types::Amount;
 
 /// The `paper` family: the spot simulator. `init`/`reset`/`status`/`balance`
 /// are aliases of the `workspace` verbs; only `trade` simulates fills.
@@ -14,7 +15,8 @@ pub enum PaperCommand {
     /// One implementation, two spellings. Takes the workspace name positionally
     /// or from `KRAKEN_WORKSPACE`; with neither it funds the global paper
     /// account and says so on stderr. `--balance` is an alias for
-    /// `--capital`.
+    /// `--capital`. Give a flat fee rate, both maker and taker rates, or
+    /// a Spot pair to copy the account's fee rates from.
     Init(Init),
     /// Return the workspace to its starting capital — `kraken workspace
     /// reset` under another name.
@@ -53,6 +55,20 @@ pub enum PaperTradeCommand {
     History(History),
 }
 
+impl PaperTradeCommand {
+    /// The verb that does this against the real account.
+    pub fn live_twin(&self) -> CommandPath {
+        match self {
+            Self::Buy(_) => crate::order::Buy::PATH,
+            Self::Sell(_) => crate::order::Sell::PATH,
+            Self::Orders(_) => crate::account::OpenOrders::PATH,
+            Self::Cancel(_) => crate::order::Cancel::PATH,
+            Self::CancelAll(_) => crate::order::CancelAll::PATH,
+            Self::History(_) => crate::account::TradesHistory::PATH,
+        }
+    }
+}
+
 #[derive(Debug, clap::Args, serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
 pub struct Init {
     /// Workspace name to create (defaults to the active workspace, else
@@ -61,17 +77,17 @@ pub struct Init {
     /// Starting capital (default: 10000).
     #[arg(long, alias = "balance", default_value = "10000")]
     #[serde(default = "starting_capital")]
-    pub capital: Decimal,
+    pub capital: Amount,
     /// Capital currency.
     #[arg(long, default_value = "USD")]
     #[serde(default = "crate::value_types::usd")]
     pub currency: String,
-    /// Fee rate as a decimal (default: 0.0026 = 0.26% Kraken Starter tier).
-    #[arg(long)]
-    pub fee_rate: Option<Decimal>,
+    #[command(flatten)]
+    #[serde(flatten)]
+    pub fees: crate::workspace::PaperFees,
     /// Slippage rate as a decimal (default: 0.0 = no slippage simulation).
     #[arg(long, alias = "slippage")]
-    pub slippage_rate: Option<Decimal>,
+    pub slippage_rate: Option<Amount>,
 }
 
 #[derive(Debug, clap::Args, serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
@@ -82,16 +98,16 @@ pub struct Reset {
     /// Re-parameterize on reset: new starting capital (public-compatible
     /// alias: --balance).
     #[arg(long, alias = "balance")]
-    pub capital: Option<Decimal>,
+    pub capital: Option<Amount>,
     /// New capital currency.
     #[arg(long)]
     pub currency: Option<String>,
-    /// New fee rate as a decimal.
-    #[arg(long)]
-    pub fee_rate: Option<Decimal>,
+    #[command(flatten)]
+    #[serde(flatten)]
+    pub fees: crate::workspace::PaperFees,
     /// New slippage rate as a decimal.
     #[arg(long, alias = "slippage")]
-    pub slippage_rate: Option<Decimal>,
+    pub slippage_rate: Option<Amount>,
 }
 
 #[derive(Debug, clap::Args, serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
@@ -99,6 +115,10 @@ pub struct Balance {
     /// Workspace name (defaults to the active workspace, else the global
     /// paper account).
     pub name: Option<String>,
+    /// Omit assets whose balances are exactly zero.
+    #[arg(long)]
+    #[serde(default)]
+    pub hide_zero: bool,
 }
 
 #[derive(Debug, clap::Args, serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
@@ -120,14 +140,14 @@ pub struct OrderRequest {
     /// Trading pair (e.g., BTCUSD).
     pub pair: String,
     /// Order volume.
-    pub volume: String,
+    pub volume: Amount,
     /// Order type: market (default) or limit.
     #[arg(long, default_value = "market")]
     #[serde(default = "market_order")]
     pub r#type: String,
     /// Limit price (required for limit orders).
     #[arg(long)]
-    pub price: Option<String>,
+    pub price: Option<Amount>,
     /// Rationale to record in the decision log: the active session's when one
     /// is recording, else the workspace's.
     #[arg(long)]
@@ -164,8 +184,8 @@ pub struct CancelAll {}
 pub struct History {}
 
 /// The capital a paper workspace starts with.
-fn starting_capital() -> Decimal {
-    Decimal::from(10_000)
+fn starting_capital() -> Amount {
+    Amount::from(10_000)
 }
 
 /// The order type a paper trade assumes when the caller names none. Unlike the
@@ -177,13 +197,17 @@ fn market_order() -> String {
 crate::tools! {
     /// The `kraken paper` commands.
     fn paper in ["paper"] of PaperCommand {
-        Init    as "init"    => Paper, Local,     None, Tool
-            example "kraken paper init sandbox --capital 10000 -o json";
-        Reset   as "reset"   => Paper, Dangerous, None, Tool
+        Init    as "init"    => Paper, Local,     SpotWhenLive, Tool
+            where Excludes(crate::workspace::FEE_RATE, crate::workspace::ROLE_FEE_RATES),
+                  Excludes(crate::workspace::FEE_RATES_FROM, crate::workspace::MANUAL_FEE_RATES)
+            example "kraken paper init sandbox --capital 10000 --fee-rates-from BTC/USD -o json";
+        Reset   as "reset"   => Paper, Dangerous, SpotWhenLive, Tool
+            where Excludes(crate::workspace::FEE_RATE, crate::workspace::ROLE_FEE_RATES),
+                  Excludes(crate::workspace::FEE_RATES_FROM, crate::workspace::MANUAL_FEE_RATES)
             example "kraken paper reset sandbox -o json";
-        Balance as "balance" => Paper, ReadOnly,  None, Tool
+        Balance as "balance" => Paper, ReadOnly,  SpotWhenLive, Tool
             example "kraken paper balance sandbox -o json";
-        Status  as "status"  => Paper, ReadOnly,  None, Tool
+        Status  as "status"  => Paper, ReadOnly,  SpotWhenLive, Tool
             example "kraken paper status sandbox -o json";
     }
 }
@@ -192,12 +216,16 @@ crate::tools! {
     /// The `kraken paper trade` commands.
     fn paper_trade in ["paper", "trade"] of PaperTradeCommand {
         Buy       as "buy"        => Paper, Local,    None, Tool
+            returns(crate::order::output::IdentifiedOrder)
             example "kraken paper buy BTC/USD 0.01 --type limit --price 50000";
         Sell      as "sell"       => Paper, Local,    None, Tool
+            returns(crate::order::output::IdentifiedOrder)
             example "kraken paper sell BTC/USD 0.01 --type market";
         Orders    as "orders"     => Paper, ReadOnly, None, Tool
+            returns(crate::order::output::SpotPaperOrders)
             example "kraken paper orders";
         Cancel    as "cancel"     => Paper, Local,    None, Tool
+            returns(crate::order::output::IdentifiedOrder)
             example "kraken paper cancel abc123";
         CancelAll as "cancel-all" => Paper, Local,    None, Tool
             example "kraken paper cancel-all";

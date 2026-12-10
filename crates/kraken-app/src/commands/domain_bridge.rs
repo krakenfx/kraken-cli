@@ -1,4 +1,5 @@
-//! Argument values → domain values.
+//! Argument values → domain values, and domain values → the vocabulary of the
+//! crates that take them.
 //!
 //! The command surface declares its own vocabulary in
 //! [`kraken_contract::domain_values`]. These conversions bridge the argument
@@ -9,12 +10,23 @@
 //! purpose — a variant added to either side without the other stops compiling
 //! here, which is the only thing keeping the two spellings in step.
 
-use kraken_contract::domain_values as arg;
+use crate::errors::{KrakenError, Result};
+use kraken_contract::{domain_values as arg, workspace::PaperFees};
+use kraken_paper::Rate;
+use kraken_workspace::FeeRateOverrides;
+use rust_decimal::Decimal;
 
 pub(crate) fn workspace_mode(mode: arg::WorkspaceMode) -> kraken_workspace::WorkspaceMode {
     match mode {
         arg::WorkspaceMode::Paper => kraken_workspace::WorkspaceMode::Paper,
         arg::WorkspaceMode::Live => kraken_workspace::WorkspaceMode::Live,
+    }
+}
+
+pub(crate) fn attribution_mode(mode: kraken_workspace::WorkspaceMode) -> kraken_attribution::Mode {
+    match mode {
+        kraken_workspace::WorkspaceMode::Paper => kraken_attribution::Mode::Paper,
+        kraken_workspace::WorkspaceMode::Live => kraken_attribution::Mode::Live,
     }
 }
 
@@ -36,6 +48,30 @@ pub(crate) fn decision_kind(kind: arg::DecisionKind) -> kraken_session::decision
         arg::DecisionKind::Skip => Domain::Skip,
         arg::DecisionKind::Alert => Domain::Alert,
     }
+}
+
+/// `fee_rate` sets both roles; clap and the `Excludes` rule keep it apart
+/// from the role rates.
+pub(crate) fn fee_overrides(fees: PaperFees) -> Result<FeeRateOverrides> {
+    let rate = |value: Decimal, what: &str| {
+        Rate::try_from(value).map_err(|err| KrakenError::Validation(format!("{what} {err}")))
+    };
+    let role = |value: Option<kraken_types::Amount>, what| {
+        value.map(|value| rate(value.into(), what)).transpose()
+    };
+    Ok(match fees.fee_rate {
+        Some(both) => {
+            let both = rate(both.into(), "fee rate")?;
+            FeeRateOverrides {
+                maker: Some(both),
+                taker: Some(both),
+            }
+        }
+        None => FeeRateOverrides {
+            maker: role(fees.maker_fee_rate, "maker fee rate")?,
+            taker: role(fees.taker_fee_rate, "taker fee rate")?,
+        },
+    })
 }
 
 #[cfg(test)]

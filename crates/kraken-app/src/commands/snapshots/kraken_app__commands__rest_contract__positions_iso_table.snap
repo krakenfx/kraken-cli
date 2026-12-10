@@ -1,0 +1,32 @@
+---
+source: crates/kraken-app/src/commands/rest_contract.rs
+expression: "json_text(json!({\"headers\": iso.headers, \"rows\": iso.rows}))"
+---
+{
+  "headers": [
+    "Field",
+    "Value"
+  ],
+  "rows": [
+    [
+      "TF5GVO-T7ZZ2-6NBKBI",
+      "{\"ordertxid\":\"OLWNFG-LLH4R-D6SFFP\",\"posstatus\":\"open\",\"pair\":\"XXBTZUSD\",\"time\":\"1605280097.8294\",\"side\":\"buy\",\"ordertype\":\"limit\",\"cost\":104610.52842,\"fee\":289.06565,\"vol\":8.82412861,\"vol_closed\":0.20200000,\"margin\":20922.10568,\"terms\":\"0.0100% per 4 hours\",\"rollovertm\":\"1616672637\",\"misc\":\"\",\"oflags\":\"\",\"value\":258797.5,\"net\":154186.9728,\"time_iso\":\"2020-11-13T15:08:17.8294Z\",\"rollovertm_iso\":\"2021-03-25T11:43:57Z\"}"
+    ],
+    [
+      "T24DOR-TAFLM-ID3NYP",
+      "{\"ordertxid\":\"OIVYGZ-M5EHU-ZRUQXX\",\"posstatus\":\"open\",\"pair\":\"XXBTZUSD\",\"time\":\"1607943827.3172\",\"side\":\"buy\",\"ordertype\":\"limit\",\"cost\":145756.76856,\"fee\":335.24057,\"vol\":8.00000000,\"vol_closed\":0.00000000,\"margin\":29151.35371,\"terms\":\"0.0100% per 4 hours\",\"rollovertm\":\"1616672637\",\"misc\":\"\",\"oflags\":\"\",\"value\":240124.0,\"net\":94367.2314,\"time_iso\":\"2020-12-14T11:03:47.3172Z\",\"rollovertm_iso\":\"2021-03-25T11:43:57Z\"}"
+    ],
+    [
+      "TYMRFG-URRG5-2ZTQSD",
+      "{\"ordertxid\":\"OF5WFH-V57DP-QANDAC\",\"posstatus\":\"open\",\"pair\":\"XXBTZUSD\",\"time\":\"1610448039.8374\",\"side\":\"buy\",\"ordertype\":\"limit\",\"cost\":0.00240,\"fee\":0.00000,\"vol\":0.00000010,\"vol_closed\":0.00000000,\"margin\":0.00048,\"terms\":\"0.0100% per 4 hours\",\"rollovertm\":\"1616672637\",\"misc\":\"\",\"oflags\":\"\",\"value\":0,\"net\":0.0006,\"time_iso\":\"2021-01-12T10:40:39.8374Z\",\"rollovertm_iso\":\"2021-03-25T11:43:57Z\"}"
+    ],
+    [
+      "TAFGBN-TZNFC-7CCYIM",
+      "{\"ordertxid\":\"OF5WFH-V57DP-QANDAC\",\"posstatus\":\"open\",\"pair\":\"XXBTZUSD\",\"time\":\"1610448039.8448\",\"side\":\"buy\",\"ordertype\":\"limit\",\"cost\":2.40000,\"fee\":0.00264,\"vol\":0.00010000,\"vol_closed\":0.00000000,\"margin\":0.48000,\"terms\":\"0.0100% per 4 hours\",\"rollovertm\":\"1616672637\",\"misc\":\"\",\"oflags\":\"\",\"value\":3.0,\"net\":0.6015,\"time_iso\":\"2021-01-12T10:40:39.8448Z\",\"rollovertm_iso\":\"2021-03-25T11:43:57Z\"}"
+    ],
+    [
+      "T4O5L3-4VGS4-IRU2UL",
+      "{\"ordertxid\":\"OF5WFH-V57DP-QANDAC\",\"posstatus\":\"open\",\"pair\":\"XXBTZUSD\",\"time\":\"1610448040.7722\",\"side\":\"buy\",\"ordertype\":\"limit\",\"cost\":21.59760,\"fee\":0.02376,\"vol\":0.00089990,\"vol_closed\":0.00000000,\"margin\":4.31952,\"terms\":\"0.0100% per 4 hours\",\"rollovertm\":\"1616672637\",\"misc\":\"\",\"oflags\":\"\",\"value\":27.0,\"net\":5.4133,\"time_iso\":\"2021-01-12T10:40:40.7722Z\",\"rollovertm_iso\":\"2021-03-25T11:43:57Z\"}"
+    ]
+  ]
+}

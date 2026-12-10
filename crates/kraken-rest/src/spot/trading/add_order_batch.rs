@@ -1,4 +1,4 @@
-use super::{OrderPrice, PlacementTimeInForce, SelfTradePrevention};
+use super::{CloseOrderKind, OrderPrice, PlacementTimeInForce, SelfTradePrevention};
 use crate::{
     CommaList, Delivery, Id, Pair,
     spot::{
@@ -24,23 +24,17 @@ pub struct AddOrderBatch {
     pub validate: bool,
 }
 
-/// One order of a batch, in Kraken's own field names: the shape of a batch
-/// file the caller writes. Unknown fields are refused, so a misspelt field
-/// fails here instead of being dropped from a real order.
+/// One order of a batch, in Kraken's own field names. The pair is the batch's,
+/// sent once at the top level.
 #[skip_serializing_none]
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct BatchOrder {
-    /// The batch's pair, when the file names it per order. Sent once, at the
-    /// top level.
-    #[serde(skip_serializing)]
-    pub pair: Option<Pair>,
     pub ordertype: OrderType,
     #[serde(rename = "type")]
     pub side: OrderSide,
     #[serde(with = "crate::decimal::string")]
     pub volume: Decimal,
-    #[serde(default, with = "crate::decimal::string::option")]
+    #[serde(with = "crate::decimal::string::option")]
     pub displayvol: Option<Decimal>,
     pub price: Option<OrderPrice>,
     pub price2: Option<OrderPrice>,
@@ -58,17 +52,17 @@ pub struct BatchOrder {
 }
 
 #[skip_serializing_none]
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct BatchClose {
-    pub ordertype: OrderType,
+    pub ordertype: CloseOrderKind,
     pub price: Option<OrderPrice>,
     pub price2: Option<OrderPrice>,
 }
 
-/// Published as sent.
+/// One receipt per batch entry, including individually rejected entries.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BatchPlaced {
+    #[serde(serialize_with = "serialize_results")]
     pub orders: Vec<BatchOrderResult>,
 }
 
@@ -78,6 +72,16 @@ pub struct BatchOrderResult {
     pub txid: Option<Id<Order>>,
     pub descr: Option<super::PlacedDescription>,
     pub error: Option<String>,
+}
+
+fn serialize_results<S: serde::Serializer>(
+    orders: &[BatchOrderResult],
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    serializer.collect_seq(orders.iter().map(|order| kraken_types::OrderReply {
+        order_id: order.txid.as_ref(),
+        details: order,
+    }))
 }
 
 impl Sealed for AddOrderBatch {}
@@ -96,26 +100,6 @@ impl Endpoint for AddOrderBatch {
 mod tests {
     use super::*;
     use crate::spot::envelope::decode_fixture;
-
-    #[test]
-    fn a_misspelt_batch_field_is_refused() {
-        let err = serde_json::from_str::<BatchOrder>(
-            r#"{"ordertype":"limit","type":"buy","volume":"1","pirce":"5"}"#,
-        )
-        .unwrap_err();
-        assert!(err.to_string().contains("unknown field `pirce`"), "{err}");
-    }
-
-    #[test]
-    fn the_per_order_pair_stays_out_of_the_order() {
-        let order: BatchOrder = serde_json::from_str(
-            r#"{"pair":"XBTUSD","ordertype":"market","type":"sell","volume":0.5}"#,
-        )
-        .unwrap();
-        let body = serde_json::to_value(&order).unwrap();
-        assert!(body.get("pair").is_none());
-        assert_eq!(body["volume"], "0.5");
-    }
 
     #[test]
     fn decodes_the_batch_acknowledgement() {

@@ -1,17 +1,19 @@
 ---
 source: crates/kraken-app/src/commands/rest_contract.rs
-expression: "json!({\n    \"data\": output.data, \"headers\": output.headers, \"rows\": output.rows,\n    \"footer\": output.footer,\n})"
+expression: json_text(published)
 ---
 {
   "data": {
     "closed": {
       "O37652-RJWRT-IMO74O": {
+        "order_id": "O37652-RJWRT-IMO74O",
+        "order_type": "stop-loss-limit",
         "descr": {
           "pair": "XBTGBP",
           "side": "buy",
           "ordertype": "stop-loss-limit",
           "price": 23667.0,
-          "price2": 0.0,
+          "price2": 0,
           "leverage": "none",
           "order": "buy 0.00100000 XBTGBP @ limit 23667.0",
           "close": ""
@@ -23,13 +25,13 @@ expression: "json!({\n    \"data\": output.data, \"headers\": output.headers, \"
         "closetm": "1688148610.0482",
         "starttm": "0",
         "expiretm": "0",
-        "volume": 0.001,
-        "volume_executed": 0.0,
-        "cost": 0.0,
-        "fee": 0.0,
-        "price": 0.0,
-        "stopprice": 0.0,
-        "limitprice": 0.0,
+        "volume": 0.00100000,
+        "volume_executed": 0.00000000,
+        "cost": 0.00000,
+        "fee": 0.00000,
+        "price": 0.00000,
+        "stopprice": 0.00000,
+        "limitprice": 0.00000,
         "misc": "",
         "oflags": "fciq",
         "reason": "User requested",
@@ -37,12 +39,14 @@ expression: "json!({\n    \"data\": output.data, \"headers\": output.headers, \"
         "time_in_force": "gtc"
       },
       "O6YDQ5-LOMWU-37YKEE": {
+        "order_id": "O6YDQ5-LOMWU-37YKEE",
+        "order_type": "take-profit-limit",
         "descr": {
           "pair": "XBTEUR",
           "side": "buy",
           "ordertype": "take-profit-limit",
           "price": 27743.0,
-          "price2": 0.0,
+          "price2": 0,
           "leverage": "none",
           "order": "buy 0.00100000 XBTEUR @ limit 27743.0",
           "close": ""
@@ -54,13 +58,13 @@ expression: "json!({\n    \"data\": output.data, \"headers\": output.headers, \"
         "closetm": "1688148610.0477",
         "starttm": "0",
         "expiretm": "0",
-        "volume": 0.001,
-        "volume_executed": 0.0,
-        "cost": 0.0,
-        "fee": 0.0,
-        "price": 0.0,
-        "stopprice": 0.0,
-        "limitprice": 0.0,
+        "volume": 0.00100000,
+        "volume_executed": 0.00000000,
+        "cost": 0.00000,
+        "fee": 0.00000,
+        "price": 0.00000,
+        "stopprice": 0.00000,
+        "limitprice": 0.00000,
         "misc": "",
         "oflags": "fciq",
         "reason": "User requested",
@@ -76,7 +80,8 @@ expression: "json!({\n    \"data\": output.data, \"headers\": output.headers, \"
     "Side",
     "Pair",
     "Price",
-    "Volume"
+    "Volume",
+    "Type"
   ],
   "rows": [
     [
@@ -85,7 +90,8 @@ expression: "json!({\n    \"data\": output.data, \"headers\": output.headers, \"
       "buy",
       "XBTGBP",
       "23667.0",
-      "0.001"
+      "0.00100000",
+      "stop-loss-limit"
     ],
     [
       "O6YDQ5-LOMWU-37YKEE",
@@ -93,7 +99,8 @@ expression: "json!({\n    \"data\": output.data, \"headers\": output.headers, \"
       "buy",
       "XBTEUR",
       "27743.0",
-      "0.001"
+      "0.00100000",
+      "take-profit-limit"
     ]
   ],
   "footer": []

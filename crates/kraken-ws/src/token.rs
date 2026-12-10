@@ -68,8 +68,8 @@ impl From<&str> for Minted {
 pub trait TokenSource: Send + Sync {
     /// Fetch a fresh token: on first private use and on every reconnect. A
     /// rejected mint (a credentials problem) must map to
-    /// `Error::TokenRejected`; any other failure to `Error::MintFailed`,
-    /// carrying the original error whole.
+    /// `Error::TokenRejected`, a throttle to `Error::MintThrottled`, and any
+    /// other failure to `Error::MintFailed`, carrying the original error whole.
     fn fetch(&self) -> BoxFuture<Result<Minted>>;
 }
 

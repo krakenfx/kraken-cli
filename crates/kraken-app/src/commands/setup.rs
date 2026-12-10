@@ -5,18 +5,18 @@ use crate::{
     errors::Result,
     output::CommandOutput,
 };
-use kraken_auth::{KeyPair, KeySlot, StoredAuth};
+use kraken_auth::{Engine, EnvNames, KeyPair, KeySlot, StoredAuth};
 use std::io::IsTerminal;
 
 pub(crate) async fn run() -> Result<CommandOutput> {
+    let EnvNames { key, secret } = Engine::Spot.env_names();
     // dialoguer reads stdin and draws on stderr, so an agent or pipe gets the fix
     // here instead of its raw "IO error: not a terminal".
     if !(std::io::stdin().is_terminal() && std::io::stderr().is_terminal()) {
-        return Err(crate::errors::KrakenError::Validation(
+        return Err(crate::errors::KrakenError::Validation(format!(
             "kraken setup needs a terminal to read your API keys — run it in a terminal window, \
-             or set KRAKEN_API_KEY and KRAKEN_API_SECRET instead"
-                .into(),
-        ));
+             or set {key} and {secret} instead"
+        )));
     }
     tracing::info!("setup wizard started");
     // Read before the prompts, so a broken file fails before anything is typed.
@@ -34,7 +34,7 @@ pub(crate) async fn run() -> Result<CommandOutput> {
     eprintln!("Your API secret will be stored in {config_path_display} (mode 0600).");
     eprintln!();
     eprintln!("SECURITY NOTE: Never share your API secret. For automation, consider using");
-    eprintln!("environment variables (KRAKEN_API_KEY, KRAKEN_API_SECRET) instead of storing");
+    eprintln!("environment variables ({key}, {secret}) instead of storing");
     eprintln!("credentials on disk.");
     eprintln!();
 
@@ -49,6 +49,14 @@ pub(crate) async fn run() -> Result<CommandOutput> {
         .interact()
         .map_err(|e| crate::errors::KrakenError::Config(format!("Input error: {e}")))?;
 
+    eprintln!();
+    eprintln!("Futures commands need their own key, separate from the Spot key. Sign in at");
+    eprintln!("https://www.kraken.com/login-futures and go to Settings > Create Key. Kraken");
+    eprintln!("Futures shows that page only once your account is eligible for futures, which");
+    eprintln!("depends on your country or US state. Guide:");
+    eprintln!(
+        "https://support.kraken.com/articles/360022839451-how-to-create-an-api-key-for-kraken-derivatives"
+    );
     let setup_futures = dialoguer::Confirm::new()
         .with_prompt("Configure Futures API credentials?")
         .default(false)
@@ -86,14 +94,16 @@ pub(crate) async fn run() -> Result<CommandOutput> {
     config::save_settings(&SettingsConfig {
         default_pair: Some(default_pair),
         output: Some("table".to_string()),
+        ..SettingsConfig::default()
     })?;
     crate::commands::auth::offer_new_key(&store, stored, KeySlot::ApiKey);
     if let Ok(path) = config::config_path() {
         tracing::debug!(path = %path.display(), "credentials saved");
     }
-    let msg = config::config_path()
-        .map(|p| format!("Setup complete! Credentials saved to {}", p.display()))
+    let saved = config::config_path()
+        .map(|p| format!("Setup complete! Credentials saved to {}.", p.display()))
         .unwrap_or_else(|_| "Setup complete! Credentials saved.".into());
+    let msg = format!("{saved} Run `kraken auth test` to check your keys.");
     Ok(CommandOutput::message(&msg))
 }
 
@@ -112,7 +122,7 @@ const NOT_A_SECRET: &str =
 
 /// A prompt validator: dialoguer shows the error and asks again.
 fn check_secret(secret: &str) -> std::result::Result<(), &'static str> {
-    if crate::commands::auth::is_decodable_secret(secret) {
+    if kraken_auth::is_usable_secret(secret) {
         Ok(())
     } else {
         Err(NOT_A_SECRET)

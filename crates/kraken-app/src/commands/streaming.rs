@@ -14,6 +14,7 @@ use kraken_contract::{
     replay::ReplayCommand,
     streamd::StreamdCommand,
     streaming::{Setup, StreamingCommand, Ws},
+    ws::{MethodCommand, WsCommand},
 };
 
 /// Every leaf here streams or prompts and writes its own stdout, so each
@@ -27,6 +28,22 @@ impl Execute for Ws {
 
     fn renders_inline(&self) -> bool {
         true
+    }
+
+    fn validates_only(&self) -> bool {
+        match &self.cmd {
+            WsCommand::Method(MethodCommand::AddOrder(order)) => order.validate,
+            WsCommand::Method(MethodCommand::BatchAdd(batch)) => batch.validate,
+            WsCommand::Method(
+                MethodCommand::AmendOrder(_)
+                | MethodCommand::CancelOrder(_)
+                | MethodCommand::CancelAll(_)
+                | MethodCommand::CancelAfter(_)
+                | MethodCommand::BatchCancel(_)
+                | MethodCommand::Ping(_),
+            )
+            | WsCommand::Channel(_) => false,
+        }
     }
 }
 

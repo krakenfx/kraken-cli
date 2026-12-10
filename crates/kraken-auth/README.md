@@ -1,7 +1,8 @@
 # kraken-auth
 
 The credentials of kraken-cli: browser sign-in, the stored API keys, which key
-is active, and the precedence of flags, env vars and stored keys.
+is active, and the precedence of flags, env vars, a session's key and stored
+keys.
 
 ## Browser sign-in
 
@@ -49,8 +50,9 @@ if stored.is_shadowed(KeySlot::ApiKey) {     // ask the user, then:
     store.update(|stored| stored.activate(KeySlot::ApiKey))?;
 }
 
-let credentials = resolve_supplied(Engine::Spot, flag, env)    // flag > env
-    .or_else(|| resolve_stored(Engine::Spot, &stored));       // > the active key
+let tiers = KeyTiers { flag, env, session: None };
+let credentials = tiers.resolve(Engine::Spot, &StoredKeys::new(store));
+// flag > env > the session's flag or env key > the active key, read only if needed
 ```
 
 Every write runs under a lock on `config.toml.lock`, so two commands at once

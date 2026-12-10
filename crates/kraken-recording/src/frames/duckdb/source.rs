@@ -524,6 +524,38 @@ mod tests {
         );
     }
 
+    /// `DECIMAL(38,18)` keeps a value, not its scale: a number replays in a
+    /// float's form, as Kraken writes it.
+    #[test]
+    fn a_number_replays_in_its_float_form() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("market.duckdb");
+        let written = ChannelMessage::parse(
+            r#"{"channel":"ohlc","type":"update","data":[{"symbol":"BTC/USD",
+               "open":1.00,"high":2,"low":0.50,"close":1.5,"vwap":1.2,"trades":7,"volume":123.0,
+               "interval_begin":"2026-01-01T00:00:00.000000000Z","interval":1}]}"#,
+        )
+        .unwrap();
+
+        let mut sink = DuckdbSink::open(&path, &meta()).unwrap();
+        sink.record(std::slice::from_ref(&written)).unwrap();
+        sink.finalize(RecordingIntegrity::now()).unwrap();
+
+        let read = market_payloads(
+            &DuckdbSource::open(&path)
+                .unwrap()
+                .read()
+                .unwrap()
+                .collect::<Vec<_>>(),
+        );
+        assert_eq!(read[0], written);
+        assert!(
+            serde_json::to_string(&read[0])
+                .unwrap()
+                .contains(r#""open":1.0,"high":2.0,"low":0.5,"#)
+        );
+    }
+
     #[test]
     fn multi_symbol_book_frame_regroups_per_symbol_run() {
         let dir = tempfile::tempdir().unwrap();
@@ -608,9 +640,8 @@ mod tests {
     #[test]
     fn read_back_frames_serialize_byte_identical_to_the_written_ones() {
         // The replay NDJSON contract. DuckDB renders DECIMAL(38,18) at full
-        // scale on read ("13588.200000000000000000"); un-normalized, that
-        // scale-18 Decimal double-rounds through serde-float and 13588.2
-        // replays as 13588.199999999999 — numerically equal (so frame
+        // scale on read ("13588.200000000000000000"); un-normalized, 13588.2
+        // would replay with eighteen places — numerically equal (so frame
         // equality can't catch it), byte-different on every consumer surface.
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("market.duckdb");

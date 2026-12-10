@@ -38,6 +38,11 @@ pub struct TapeSink {
     gate: RecordingFilter,
 }
 
+/// Whether the JSONL log at `path` holds a committed frame.
+pub(crate) fn holds_frames(path: &Path) -> Result<bool> {
+    Ok(std::fs::metadata(path)?.len() > 0)
+}
+
 impl TapeSink {
     pub fn open(path: &Path, meta: &RecordingDeclaration) -> Result<Self> {
         // `open` takes the single-writer lock up front, so a second recorder
@@ -55,7 +60,7 @@ impl TapeSink {
         // adopted by a new capture. (JSONL-only hazard: the sidecar and log
         // are separable files; DuckDB's `_meta` shares the data's file and
         // cannot be orphaned, so its structural is-new probe needs no twin.)
-        let is_new = std::fs::metadata(path)?.len() == 0;
+        let is_new = !holds_frames(path)?;
         let meta_path = sidecar_path(path);
         // Reopen mirrors the DuckDB `_meta` contract: keep the first session's
         // version stamp, absorb this session's identity.

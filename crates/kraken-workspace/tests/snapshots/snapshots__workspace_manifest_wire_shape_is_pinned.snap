@@ -9,7 +9,8 @@ expression: manifest()
   "capital": "10000",
   "currency": "USD",
   "mode": "paper",
-  "fee_rate": "0.0026",
+  "maker_fee_rate": "0.0040",
+  "taker_fee_rate": "0.0080",
   "slippage_rate": "0",
   "allowed_pairs": [
     "BTC/USD",

@@ -219,7 +219,7 @@ mod tests {
     fn unknown_recipe_is_not_found_with_the_list_hint() {
         let base = tempfile::tempdir().expect("tempdir");
         let err = load(base.path(), "ghost").expect_err("must refuse");
-        assert_eq!(err.category(), "validation");
+        assert_eq!(err.category(), kraken_core::ErrorCategory::Validation);
         assert!(err.to_string().contains("kraken recipe list"), "{err}");
     }
 
@@ -236,7 +236,7 @@ mod tests {
         std::fs::create_dir_all(recipe_dir(base.path(), "broken")).expect("mkdir");
         std::fs::write(recipe_path(base.path(), "broken"), "not json").expect("write");
         let err = load(base.path(), "broken").expect_err("must refuse");
-        assert_eq!(err.category(), "parse");
+        assert_eq!(err.category(), kraken_core::ErrorCategory::Parse);
     }
 
     #[test]
@@ -248,7 +248,7 @@ mod tests {
         kraken_recording::write_json_atomic(&recipe_path(base.path(), "future"), &raw)
             .expect("rewrite");
         let err = load(base.path(), "future").expect_err("must refuse");
-        assert_eq!(err.category(), "config");
+        assert_eq!(err.category(), kraken_core::ErrorCategory::Config);
     }
 
     #[test]
@@ -265,7 +265,7 @@ mod tests {
         kraken_recording::write_json_atomic(&recipe_path(base.path(), "future"), &raw)
             .expect("write");
         let err = load(base.path(), "future").expect_err("must refuse");
-        assert_eq!(err.category(), "config");
+        assert_eq!(err.category(), kraken_core::ErrorCategory::Config);
     }
 
     #[test]
@@ -279,7 +279,7 @@ mod tests {
         )
         .expect("copy");
         let err = load(base.path(), "copied").expect_err("must refuse");
-        assert_eq!(err.category(), "parse");
+        assert_eq!(err.category(), kraken_core::ErrorCategory::Parse);
     }
 
     #[test]

@@ -7,5 +7,5 @@
 mod envelope;
 mod result;
 
-pub use envelope::MethodResponse;
-pub use result::{Method, MethodReply};
+pub use envelope::{Correlated, Correlation, MethodResponse};
+pub use result::{Method, MethodReply, SubscribeAck};

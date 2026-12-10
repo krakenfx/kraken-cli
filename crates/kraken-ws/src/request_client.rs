@@ -15,7 +15,7 @@ use super::{
     transport::ConnEvent,
 };
 use kraken_core::{
-    Inbound, MethodResponse, Request,
+    Correlated, Inbound, MethodResponse, Request,
     endpoint::Endpoint,
     error::{Error, Result},
 };
@@ -55,7 +55,8 @@ impl RequestClient {
     /// once per id, and each reply projects into [`Request::Response`]
     /// individually, so a half-completed batch still reports per-id
     /// outcomes — with [`ReplyBatch::stopped_short`] carrying the
-    /// typed reason the batch is incomplete.
+    /// typed reason the batch is incomplete. A rejected write with an uncertain
+    /// outcome carries [`Error::is_verify_first`] on the individual reply.
     ///
     /// # Errors
     /// An `Err` means no reply arrived at all. The modes a caller must tell
@@ -65,17 +66,19 @@ impl RequestClient {
     /// - [`Error::SendTimeout`] / [`Error::Unacknowledged`] /
     ///   [`Error::ReplyLost`]: the frame may have reached the exchange — verify
     ///   before retrying.
-    /// - [`Error::NoTokenSource`] / [`Error::MintFailed`]: no token source, or
-    ///   the mint failed — pre-send, nothing reached the exchange.
+    /// - [`Error::NoTokenSource`] / [`Error::MintFailed`] /
+    ///   [`Error::MintThrottled`]: no token source, or the mint failed —
+    ///   pre-send, nothing reached the exchange.
     /// - [`Error::Transport`]: the dial failed — nothing was sent.
     pub async fn send<P: Request + Send + Sync + 'static>(
         &self,
         params: P,
         req_id: std::num::NonZeroU64,
-    ) -> Result<ReplyBatch<P::Response>> {
+    ) -> Result<ReplyBatch<Correlated<P::Response>>> {
         let req_id = req_id.get();
         let endpoint = params.endpoint();
         let expected = params.expected_replies().get();
+        let effect = params.effect();
 
         // Fail closed before dialing: a token-requiring method with no source is a
         // configuration error, not a session outcome. The connection then holds a
@@ -104,9 +107,9 @@ impl RequestClient {
 
         let (replies, stopped_short) =
             collect_replies(&mut events, endpoint, req_id, expected).await?;
-        let outcomes: Vec<Result<P::Response>> = replies
+        let outcomes: Vec<Result<Correlated<P::Response>>> = replies
             .into_iter()
-            .map(MethodResponse::into_result::<P>)
+            .map(|reply| reply.into_correlated::<P>(effect))
             .collect();
         // A rejected session token is dead whatever its cache age; drop it so the
         // next send re-mints instead of failing identically until the TTL lapses.
@@ -146,8 +149,10 @@ fn saw_token_rejection<T>(outcomes: &[Result<T>]) -> bool {
 /// ours.
 fn correlated(frame: Inbound, req_id: u64) -> Option<MethodResponse> {
     match frame {
-        Inbound::Method(resp) if resp.req_id == Some(req_id) => Some(resp),
-        Inbound::Method(resp) if resp.req_id.is_none() && !resp.is_success() => Some(resp),
+        Inbound::Method(resp) if resp.correlation.req_id == Some(req_id) => Some(resp),
+        Inbound::Method(resp) if resp.correlation.req_id.is_none() && !resp.is_success() => {
+            Some(resp)
+        }
         // Listed out (not `_`) so a new `Inbound` variant forces a decision here.
         Inbound::Method(_) | Inbound::Channel(_) | Inbound::Heartbeat => None,
     }
@@ -193,7 +198,7 @@ async fn gather(
                     if let Some(resp) = correlated(frame, req_id) {
                         // An id-less failure answers the whole frame: no further
                         // replies are owed, however many ids the request carried.
-                        let whole_frame = resp.req_id.is_none() && !resp.is_success();
+                        let whole_frame = resp.correlation.req_id.is_none() && !resp.is_success();
                         batch.push(resp);
                         if batch.len() >= expected || whole_frame {
                             break GatherEnd::Complete;
@@ -300,10 +305,13 @@ mod tests {
 
     #[test]
     fn only_a_token_rejection_triggers_invalidation() {
-        let dead: Vec<Result<()>> = vec![Err(Error::FrameRejected("EAPI:Invalid token".into()))];
+        let dead: Vec<Result<()>> = vec![Err(Error::FrameRejected(
+            kraken_core::SpotRejection::Reported("EAPI:Invalid token".into()),
+        ))];
         assert!(saw_token_rejection(&dead));
-        let ordinary: Vec<Result<()>> =
-            vec![Err(Error::ServerRejected("EOrder:Unknown order".into()))];
+        let ordinary: Vec<Result<()>> = vec![Err(Error::ServerRejected(
+            kraken_core::SpotRejection::Reported("EOrder:Unknown order".into()),
+        ))];
         assert!(
             !saw_token_rejection(&ordinary),
             "an order rejection keeps the token"
@@ -317,7 +325,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(batch.len(), 1);
-        assert_eq!(batch[0].req_id, Some(5));
+        assert_eq!(batch[0].correlation.req_id, Some(5));
         assert!(stopped_short.is_none(), "a complete batch stopped nothing");
     }
 
@@ -363,7 +371,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(batch.len(), 3);
-        assert!(batch.iter().all(|resp| resp.req_id == Some(7)));
+        assert!(batch.iter().all(|resp| resp.correlation.req_id == Some(7)));
     }
 
     #[tokio::test]
@@ -378,7 +386,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(batch.len(), 1);
-        assert_eq!(batch[0].req_id, Some(5));
+        assert_eq!(batch[0].correlation.req_id, Some(5));
     }
 
     #[tokio::test]

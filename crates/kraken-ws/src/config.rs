@@ -52,9 +52,11 @@ pub struct WsConfig {
     /// Disables TLS verification (`--danger-accept-invalid-certs`), for test
     /// hosts only.
     pub accept_invalid_certs: bool,
-    /// Handshake headers (client identity/telemetry), injected by the
-    /// application — this crate carries no telemetry knowledge of its own.
-    pub headers: Vec<(String, String)>,
+    /// The public endpoint's handshake headers, injected by the application:
+    /// this crate knows no telemetry.
+    pub public_headers: Vec<(String, String)>,
+    /// The handshake headers of the endpoints that authenticate with a token.
+    pub auth_headers: Vec<(String, String)>,
 }
 
 /// Hand-written: `token_source` is a credential fetcher (`dyn` and deliberately
@@ -69,26 +71,29 @@ impl std::fmt::Debug for WsConfig {
             )
             .field("urls", &self.urls)
             .field("accept_invalid_certs", &self.accept_invalid_certs)
-            .field(
-                "headers",
-                &self
-                    .headers
-                    .iter()
-                    .map(|(k, _)| k.as_str())
-                    .collect::<Vec<_>>(),
-            )
+            .field("public_headers", &header_names(&self.public_headers))
+            .field("auth_headers", &header_names(&self.auth_headers))
             .finish()
     }
 }
 
+pub(crate) fn header_names(headers: &[(String, String)]) -> Vec<&str> {
+    headers.iter().map(|(name, _)| name.as_str()).collect()
+}
+
 impl WsConfig {
-    /// A transport for `endpoint`, resolving its URL override and the TLS
-    /// switch.
+    /// A transport for `endpoint`, resolving its URL override, the TLS switch
+    /// and the headers of its access.
     pub(crate) fn transport(&self, endpoint: Endpoint) -> TungsteniteTransport {
+        let headers = if endpoint.requires_token() {
+            &self.auth_headers
+        } else {
+            &self.public_headers
+        };
         TungsteniteTransport::new(
             self.urls.resolve(endpoint),
             self.accept_invalid_certs,
-            self.headers.clone(),
+            headers.clone(),
         )
     }
 
@@ -118,5 +123,18 @@ mod tests {
             Endpoint::Public.default_url()
         );
         assert_eq!(urls.resolve(Endpoint::L3), Endpoint::L3.default_url());
+    }
+
+    #[test]
+    fn every_token_endpoint_dials_with_the_auth_headers() {
+        let cfg = WsConfig {
+            public_headers: vec![("X-Kraken-Mode".into(), "paper".into())],
+            auth_headers: vec![("X-Kraken-Mode".into(), "live".into())],
+            ..WsConfig::default()
+        };
+        for endpoint in [Endpoint::Auth, Endpoint::L3] {
+            assert_eq!(cfg.transport(endpoint).headers, cfg.auth_headers);
+        }
+        assert_eq!(cfg.transport(Endpoint::Public).headers, cfg.public_headers);
     }
 }

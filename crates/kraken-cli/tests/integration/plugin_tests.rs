@@ -68,6 +68,12 @@ fn plugin_init_scaffolds_the_four_artifacts() {
     let skill = std::fs::read_to_string(dir.join("SKILL.md")).unwrap();
     assert!(skill.contains("name: volume-profile"), "{skill}");
     assert!(skill.contains("bins: [\"kraken\"]"), "{skill}");
+    // Its body once read "A indicator extension"; the frontmatter was right.
+    assert!(
+        skill.contains("A kraken-cli indicator extension over the CLI's JSON contract."),
+        "{skill}"
+    );
+    assert!(!skill.contains("A indicator extension"), "{skill}");
 }
 
 #[test]

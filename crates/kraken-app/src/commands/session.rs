@@ -3,11 +3,10 @@
 //! Start and stop markers delimit evidence while trading continues through the
 //! same journal; live stops reconcile venue history before closing.
 
-use super::{Execute, rest_bridge, workspace_guard};
+use super::{Execute, workspace_guard};
 use crate::{
     cli::AppContext,
     commands::{paper::value_account, subscription::plan_subscriptions},
-    config,
     errors::{KrakenError, Result},
     output::{CommandOutput, rounded},
     process,
@@ -22,6 +21,7 @@ use crate::{
     sink::fanout::Fanout,
     stream,
     telemetry::CLIENT_VERSION,
+    url_policy::AccountEndpoint,
 };
 use chrono::{DateTime, Utc};
 use itertools::Itertools;
@@ -29,7 +29,7 @@ use kraken_contract::session::{
     Decisions, List, Note, SessionCommand, SessionRequestCommand, Show, Start, StateCommand,
     StateGet, StateSet, Stop,
 };
-use kraken_paper::{
+use kraken_paper::spot::{
     AccountEvent, CommandEntry, PaperState, VenueSnapshot,
     account::{Origin, PaperAccount},
 };
@@ -38,11 +38,14 @@ use kraken_session::session::{
     START_MARKER, STOP_MARKER, session_decisions_path, session_dir, session_file_path, tape_file,
 };
 use kraken_workspace::{
-    WorkspaceManifest,
-    session::{SessionId, SessionRecord, SessionRefSpec, SessionStatus, VenueFill},
+    Ledger,
+    ledger::{Heal, MoneySource, Opening, ReplayAct},
+    session::{
+        FillWindow, SessionId, SessionRecord, SessionRefSpec, SessionStatus, VenueFill,
+        predates_live,
+    },
 };
 use rust_decimal::Decimal;
-use rust_decimal_macros::dec;
 use std::{
     io::{self, Write},
     path::{Path, PathBuf},
@@ -152,35 +155,32 @@ impl Execute for StateSet {
 /// feed. The mode row is the only thing that says whether the funds are real.
 const MARKET_DATA_HEADER: &str = "Market data";
 
-/// How a session in this scope learns what happened inside its window.
-///
-/// The distinction that matters is between the two real-money scopes. The whole
-/// account owns every venue trade in the window, so it heals from trade history
-/// wholesale. A live workspace owns only the orders it recorded, so healing it
-/// the same way would attribute another strategy's fills to it — it reconciles
-/// by transaction ID instead.
-#[derive(Debug, Clone)]
-pub(crate) enum SessionLedger {
-    /// The simulator: fills come from folding market data.
-    Simulated,
-    /// The whole real account.
-    Account,
-    /// A live workspace's slice of the real account. Carries the manifest that
-    /// proved the mode, so reconciliation at session close cannot silently skip
-    /// on a second read of it.
-    Allocation(Box<WorkspaceManifest>),
-}
-
-/// Where this context's journal — and therefore its sessions — live.
-pub(crate) fn scope_dir(ctx: &AppContext) -> Result<(PathBuf, SessionLedger)> {
-    match workspace_guard::active_mode(ctx)? {
-        workspace_guard::ActiveMode::Paper(_) => Ok((ctx.scoped_base()?, SessionLedger::Simulated)),
-        workspace_guard::ActiveMode::Master => Ok((config::config_dir()?, SessionLedger::Account)),
-        workspace_guard::ActiveMode::Live(manifest) => Ok((
-            ctx.scoped_base()?,
-            SessionLedger::Allocation(manifest.into()),
-        )),
+/// Stamps whose money a session window's fills were, announcing live mode on
+/// stderr. `window_anchor` is the window's end, or its start when never sealed.
+/// The real account is left unlabelled: `stamp_live_scope` would claim an
+/// allocation it lacks.
+pub(crate) fn stamp_session_money(
+    out: &mut CommandOutput,
+    ledger: &Ledger,
+    account: &AccountEndpoint,
+    window_anchor: Option<DateTime<Utc>>,
+) -> Result<()> {
+    let Some(workspace) = ledger.workspace() else {
+        return Ok(());
+    };
+    let name = workspace.name().as_ref();
+    match workspace.money_source(window_anchor)? {
+        MoneySource::Simulated => out.stamp_workspace(name),
+        MoneySource::Venue => {
+            workspace_guard::warn_live_workspace(workspace, account);
+            out.stamp_live_scope(name);
+        }
+        MoneySource::PaperEra => {
+            workspace_guard::warn_live_workspace(workspace, account);
+            out.stamp_paper_era_scope(name);
+        }
     }
+    Ok(())
 }
 
 /// Resolve a session ref in the current scope and read its window as a
@@ -190,11 +190,12 @@ pub(crate) fn read_session_window(
     session_ref: &str,
 ) -> Result<(SessionId, kraken_session::timeline::SessionTimeline)> {
     let spec: SessionRefSpec = session_ref.parse().unwrap_or(SessionRefSpec::Latest);
-    let (scope, _) = scope_dir(ctx)?;
-    let (session_id, manifest) = kraken_workspace::session::resolve(&scope, &spec)?;
+    let ledger = ctx.ledger()?;
+    let scope = ledger.scope();
+    let (session_id, manifest) = kraken_workspace::session::resolve(scope, &spec)?;
     let timeline = kraken_session::session::read_window(kraken_session::session::SessionTracks {
-        journal: scope.join(kraken_workspace::JOURNAL_FILE),
-        session_dir: session_dir(&scope, session_id.ordinal()),
+        journal: ledger.journal(),
+        session_dir: session_dir(scope, session_id.ordinal()),
         manifest,
     })
     .map_err(kraken_workspace::WorkspaceError::from)?;
@@ -208,11 +209,16 @@ pub(crate) fn read_session_window(
 /// cue); an aborted one never will, so telling the caller to stop it is
 /// impossible advice. A stopped session passes through.
 pub(crate) fn ensure_session_stopped(ctx: &AppContext, session_ref: &str) -> Result<()> {
-    let (status, session_id) = session_status(ctx, session_ref)?;
-    match readback_block(status, &session_id.to_string()) {
+    match readback_refusal(ctx, session_ref)? {
         None => Ok(()),
         Some(message) => Err(KrakenError::Validation(message)),
     }
+}
+
+/// Why a read-back verb refuses `session_ref`; `None` for a stopped session.
+pub(crate) fn readback_refusal(ctx: &AppContext, session_ref: &str) -> Result<Option<String>> {
+    let (status, session_id) = session_status(ctx, session_ref)?;
+    Ok(readback_block(status, &session_id.to_string()))
 }
 
 /// Guard `replay` against a still-recording session, whose tape the live
@@ -235,9 +241,9 @@ pub(crate) fn ensure_session_replayable(ctx: &AppContext, session_ref: &str) -> 
 /// read-back guards, so they agree on what "recording" means.
 fn session_status(ctx: &AppContext, session_ref: &str) -> Result<(SessionStatus, SessionId)> {
     let spec: SessionRefSpec = session_ref.parse().unwrap_or(SessionRefSpec::Latest);
-    let (scope, _) = scope_dir(ctx)?;
-    let (session_id, manifest) = kraken_workspace::session::resolve(&scope, &spec)?;
-    let dir = session_dir(&scope, session_id.ordinal());
+    let scope = ctx.ledger()?.scope();
+    let (session_id, manifest) = kraken_workspace::session::resolve(scope, &spec)?;
+    let dir = session_dir(scope, session_id.ordinal());
     Ok((derived_status(&dir, &manifest), session_id))
 }
 
@@ -306,7 +312,7 @@ fn resolve_strategy(
 }
 
 /// The journal marker that cuts a session window; the only [`CommandEntry`]
-/// values that ever carry a `run` stamp.
+/// values that ever carry a `session` stamp.
 fn marker(name: &str, run: &SessionId) -> CommandEntry {
     CommandEntry {
         name: name.to_string(),
@@ -318,7 +324,7 @@ fn marker(name: &str, run: &SessionId) -> CommandEntry {
 /// Open a session window and record its market tape in the foreground; the
 /// caller backgrounds the process so an agent gets the printed session id
 /// immediately.
-pub(crate) async fn start(args: &Start, ctx: &AppContext) -> Result<()> {
+async fn start(args: &Start, ctx: &AppContext) -> Result<()> {
     let Start {
         symbols,
         channels,
@@ -362,20 +368,8 @@ pub(crate) async fn start(args: &Start, ctx: &AppContext) -> Result<()> {
         None => plan_subscriptions(symbols, channels, options)?,
     };
 
-    let (scope, ledger) = scope_dir(ctx)?;
-
-    // A replay source settles fills from recorded prices, and the real
-    // account's journal mirrors real venue orders — folding simulated fills
-    // onto them would fabricate executions. Refuse before
-    // anything is allocated; live workspaces refuse in the workspace guard.
-    if source_ref.is_some() && matches!(ledger, SessionLedger::Account) {
-        return Err(KrakenError::Validation(
-            "session start --from settles fills from recorded prices, which cannot be folded into \
-             the real account's journal — run the replay inside a paper workspace (--workspace or \
-             KRAKEN_WORKSPACE)"
-                .to_string(),
-        ));
-    }
+    let ledger = ctx.ledger()?;
+    let scope = ledger.scope();
 
     // A replay leg of a frozen plan must run the exact sealed bytes. `lab next`
     // checks this when it proposes the start; enforce it here too so a manual
@@ -384,7 +378,7 @@ pub(crate) async fn start(args: &Start, ctx: &AppContext) -> Result<()> {
     // alone. No-op for an unfrozen experiment or an unplanned source. When it
     // does hash, keep the digest: `load_replay_source` stamps session.json with
     // the same value, so the tape is hashed once, not twice.
-    let lab = kraken_lab::Lab::new(&scope).with_library(config::config_dir()?);
+    let lab = kraken_lab::Lab::new(scope).with_library(ledger.root());
     let sealed_hash = if let (Some(exp), Some(tape)) = (experiment.as_deref(), source_ref.as_ref())
         && let Ok(loaded) = lab.show(exp)
     {
@@ -396,7 +390,7 @@ pub(crate) async fn start(args: &Start, ctx: &AppContext) -> Result<()> {
     // Load the whole replay source up front: a bad ref, an unfinalized
     // tape, or an empty tape must fail before any sink opens.
     let replay = source_ref
-        .map(|tape| load_replay_source(&scope, tape, *speed, sealed_hash))
+        .map(|tape| load_replay_source(ledger, tape, *speed, sealed_hash))
         .transpose()?;
 
     let (declared_symbols, declared_channels) = match &replay {
@@ -417,50 +411,29 @@ pub(crate) async fn start(args: &Start, ctx: &AppContext) -> Result<()> {
         ),
     };
 
-    // Fold stale venue verdicts BEFORE the start marker cuts the window open:
-    // window membership is positional, so a terminal order left over from an
-    // earlier session that reconciliation folds later — after the marker —
-    // would attribute its fill to this session's evidence. Heals before the
-    // journal opens, like `finalize_session`: never hold the writer lock
-    // across a network await. Fails closed on an unconfirmed fold: opening
-    // the window anyway would let the next mid-session sync land the stale
-    // fill inside it, the very misattribution this reconcile exists to stop.
-    if let SessionLedger::Allocation(workspace) = &ledger {
-        let (confirmed, _) =
-            super::journal_mirror::reconcile_live_workspace(ctx, workspace).await?;
-        if !confirmed {
-            return Err(KrakenError::Validation(
-                "the venue could not confirm this workspace's open orders; a session window \
-                 opened now could absorb an earlier order's fill into its evidence — retry when \
-                 the venue is reachable"
-                    .to_string(),
-            ));
-        }
-    }
-
     // Open the journal BEFORE allocating: the writer lock is what serializes
     // two concurrent `session start`s onto distinct ordinals. On the real
     // account the first open anchors the journal with a venue snapshot.
-    let account = match &ledger {
-        SessionLedger::Account => super::journal_mirror::open_attached(ctx).await?,
-        // A workspace journal is already seeded by `workspace create`, so this
-        // never re-anchors; it takes the same path for one lock discipline.
-        SessionLedger::Allocation(_) => {
-            super::journal_mirror::open_attached_at(scope.join(kraken_workspace::JOURNAL_FILE), ctx)
-                .await?
-        }
-        SessionLedger::Simulated => {
-            PaperAccount::open_at(scope.join(kraken_workspace::JOURNAL_FILE), Origin::Cli)?
-        }
+    let account = match ledger.opening() {
+        Opening::Sync => open_confirmed(ctx, ledger).await?,
+        Opening::Attach => super::journal_mirror::open_mirror(ledger, ctx).await?,
+        Opening::AsRecorded => PaperAccount::open_at(ledger.journal(), Origin::Cli)?,
     };
-    let session_id = kraken_workspace::session::allocate(&scope, label.as_deref())?;
-    let dir = session_dir(&scope, session_id.ordinal());
+    let session_id = kraken_workspace::session::allocate(scope, label.as_deref())?;
+    let dir = session_dir(scope, session_id.ordinal());
 
     // Freeze the opening anchor: the account's equity now, best-effort
-    // valuation (an unpriceable position is disclosed, never guessed).
+    // valuation (an unpriceable position is disclosed, never guessed). A replay
+    // closes on tape marks, so it opens on them too.
     let state = account.state()?;
-    let (opening_equity, opening_complete) = value_account(ctx.spot(), state).await;
-    let currency = state.starting_currency.clone();
+    let opening = match &replay {
+        Some(replay) => {
+            kraken_replay::opening_valuation(&replay.frames, replay.source.anchor, state)
+        }
+        None => value_account(ctx, state).await,
+    };
+    let (opening_equity, opening_complete) = (opening.value, opening.is_complete());
+    let currency = state.starting_currency().to_owned();
 
     let started_at = Utc::now();
     let meta = RecordingDeclaration {
@@ -511,7 +484,7 @@ pub(crate) async fn start(args: &Start, ctx: &AppContext) -> Result<()> {
     // Write session.json before opening any sink — tape.* must never exist
     // without its contract — then cut the window open with the durable
     // start marker.
-    let run_file = session_file_path(&scope, session_id.ordinal());
+    let run_file = session_file_path(scope, session_id.ordinal());
     manifest.save(&run_file)?;
     let mut account = account;
     account.append(&account.stamp_at(
@@ -527,14 +500,9 @@ pub(crate) async fn start(args: &Start, ctx: &AppContext) -> Result<()> {
         dir.join(tape_file(backend.into()))
     })?;
 
-    // Announce only after the stream is live: both pumps signal `ready` on the
-    // first (real or synthetic) subscribe ack, so a `start` that never comes up
-    // prints no `session_started` and just returns the streaming error. The
-    // announce effect and its failure policy live here, at the call site: an
-    // announcement that cannot be delivered (stdout gone) returns at once,
-    // dropping the streaming future — the drop-triggered teardown the WS stack
-    // is built on — since streaming on for a caller that never received its
-    // handle helps nobody.
+    // Announce only once the stream is live, so a `start` that never comes up
+    // prints no `session_started`. An undeliverable announcement drops the
+    // streaming future (tearing down the WS stack): nobody holds the handle.
     let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
     let announce = || emit_line(&session_started_line(&dir, &manifest));
     let streamed = match replay {
@@ -555,12 +523,13 @@ pub(crate) async fn start(args: &Start, ctx: &AppContext) -> Result<()> {
             .await
         }
         None => {
-            stream_and_announce(
-                stream::run(subs, None, Some(ready_tx), fanout, duration, ctx),
-                ready_rx,
-                announce,
-            )
-            .await
+            let plan = stream::StreamPlan {
+                subscriptions: subs,
+                ready: Some(ready_tx),
+                duration,
+                ..stream::StreamPlan::default()
+            };
+            stream_and_announce(stream::run(plan, fanout, ctx), ready_rx, announce).await
         }
     };
 
@@ -574,11 +543,28 @@ pub(crate) async fn start(args: &Start, ctx: &AppContext) -> Result<()> {
     if streamed.is_ok() {
         // The pump has drained; stamp the end now, before finalize's work.
         let end = Utc::now();
-        let manifest = finalize_session(&scope, session_id, manifest, ctx, end, ledger).await?;
+        let manifest = finalize_session(ledger, session_id, manifest, ctx, end).await?;
         emit_line(&session_stopped_line(&manifest))
     } else {
         streamed
     }
+}
+
+/// The journal with the venue's verdicts folded in, still locked. Window
+/// membership is positional: a stale verdict folded after the start marker
+/// would count as this session's fill. Fails closed when the venue cannot
+/// confirm, as a later sync would land the fill inside the window.
+async fn open_confirmed(ctx: &AppContext, ledger: &Ledger) -> Result<PaperAccount> {
+    let reconciled = super::journal_mirror::open_reconciled(ctx, ledger.journal()).await?;
+    if reconciled.fold.complete {
+        return Ok(reconciled.account);
+    }
+    Err(KrakenError::Validation(
+        "the venue could not confirm this workspace's open orders; a session window opened now \
+         could absorb an earlier order's fill into its evidence — retry when the venue is \
+         reachable"
+            .to_string(),
+    ))
 }
 
 async fn stream_and_announce(
@@ -625,7 +611,7 @@ fn ensure_speed(speed: f64) -> Result<()> {
 }
 
 fn load_replay_source(
-    base: &Path,
+    ledger: &Ledger,
     tape: kraken_recording::TapeRef,
     speed: f64,
     content_hash: Option<String>,
@@ -633,7 +619,7 @@ fn load_replay_source(
     use kraken_recording::{CaptureSource, Source};
     // JSONL-only, same as the fold's reader — the pump and every later paper
     // command must read the same file (kraken_replay owns the resolution).
-    let path = kraken_replay::resolve_source_path(&config::config_dir()?, base, &tape)?;
+    let path = kraken_replay::resolve_source_path(ledger.root(), ledger.scope(), &tape)?;
     let guard = kraken_recording::TapeSource::open(&path)?;
     let capture = guard.capture()?;
     let frames: Vec<_> = guard.read()?.collect();
@@ -675,10 +661,7 @@ fn load_replay_source(
     })
 }
 
-/// The one-line `session_started` JSON a backgrounding caller parses for the
-/// session handle. Printed when the readiness signal fires on the first
-/// subscribe ack — a `start` that never comes up prints nothing and exits
-/// non-zero.
+/// The line a backgrounding caller parses for the session handle.
 fn session_started_line(dir: &Path, manifest: &SessionManifest) -> String {
     serde_json::json!({
         "type": "session_started",
@@ -822,12 +805,14 @@ fn finalize(
     mut manifest: SessionManifest,
     final_value: Decimal,
     ended_at: DateTime<Utc>,
+    reconciled: Option<bool>,
 ) -> SessionManifest {
     manifest.status = SessionState::Stopped;
     manifest.summary = Some(SessionOutcome {
         ended_at,
         final_value,
         pnl: final_value - manifest.window.opening_equity,
+        reconciled,
     });
     manifest.window.ended_at = Some(ended_at);
     manifest
@@ -841,17 +826,19 @@ fn finalize(
 /// (the same graceful close a Ctrl-C takes), and reports that — no second
 /// finalize. It closes the window itself only as a fallback: the recorder was
 /// already dead (an aborted session), or it released its lock but died before
-/// sealing. A lock-release timeout leaves the window open.
+/// sealing. An aborted lab-experiment session on a paper ledger is refused,
+/// never sealed. A lock-release timeout leaves the window open.
 async fn stop(session_ref: &str, ctx: &AppContext) -> Result<CommandOutput> {
     let spec: SessionRefSpec = session_ref.parse().unwrap_or(SessionRefSpec::Latest);
-    let (scope, ledger) = scope_dir(ctx)?;
-    let (session_id, manifest) = kraken_workspace::session::resolve(&scope, &spec)?;
+    let ledger = ctx.ledger()?;
+    let scope = ledger.scope();
+    let (session_id, manifest) = kraken_workspace::session::resolve(scope, &spec)?;
 
     if manifest.window.ended_at.is_some() {
         return stopped_output(&manifest, "already stopped");
     }
 
-    let dir = session_dir(&scope, session_id.ordinal());
+    let dir = session_dir(scope, session_id.ordinal());
     // Signal only if the recording lock proves the recorder is still running —
     // gating on the lock, not the bare pid, avoids SIGTERM-ing an unrelated
     // process that inherited a recycled pid.
@@ -869,12 +856,25 @@ async fn stop(session_ref: &str, ctx: &AppContext) -> Result<CommandOutput> {
         // recorder still holds — and writes to — its tape, then for the
         // recorder's own seal. Report that seal rather than writing a second.
         await_recorder_exit(&dir, &manifest, STOP_SHUTDOWN_TIMEOUT, STOP_POLL_INTERVAL).await?;
-        let run_file = session_file_path(&scope, session_id.ordinal());
+        let run_file = session_file_path(scope, session_id.ordinal());
         if let Some(sealed) =
             await_session_sealed(&run_file, STOP_SHUTDOWN_TIMEOUT, STOP_POLL_INTERVAL).await
         {
             return stopped_output(&sealed, "stopped");
         }
+    } else if let Some(experiment) = manifest
+        .experiment
+        .as_ref()
+        .filter(|_| ledger.heal().is_none())
+    {
+        // Sealing a crashed lab run would count it toward the experiment's
+        // plan. A real-money ledger still stops: the stop is what reconciles
+        // the venue's fills into its journal.
+        return Err(KrakenError::Validation(format!(
+            "session '{session_id}' was aborted before it stopped, and it belongs to experiment \
+             '{experiment}': sealing it now would count a crashed run as evidence; start a fresh \
+             run (see 'kraken lab next {experiment}')"
+        )));
     }
 
     // Fallback: no live recorder (an aborted session), or it released its lock but
@@ -882,77 +882,77 @@ async fn stop(session_ref: &str, ctx: &AppContext) -> Result<CommandOutput> {
     // an aborted session this is later than the crash — the known limitation the
     // post-hoc abort-point seal will address.
     let end = Utc::now();
-    let manifest = finalize_session(&scope, session_id, manifest, ctx, end, ledger).await?;
+    let manifest = finalize_session(ledger, session_id, manifest, ctx, end).await?;
     stopped_output(&manifest, "stopped")
 }
 
-/// Close a session from durable state: reconcile (real account), settle and
-/// value, append the stop marker, stamp the window. Shared by `session stop`
-/// and a `--for`/replay self-stop.
+/// Closes a session from durable state, for `session stop` and a `--for`/replay
+/// self-stop alike.
 async fn finalize_session(
-    scope: &Path,
+    ledger: &Ledger,
     session_id: SessionId,
     manifest: SessionManifest,
     ctx: &AppContext,
     end: DateTime<Utc>,
-    ledger: SessionLedger,
 ) -> Result<SessionManifest> {
-    // Both heal BEFORE the journal opens: never hold the journal's writer lock
-    // across a network await. A live workspace heals by transaction ID rather
-    // than from trade history — only the orders it recorded are its own, so
-    // wholesale healing would credit it another strategy's fills.
-    let mut healing = None;
-    match &ledger {
-        SessionLedger::Account => {
-            healing = fetch_venue_window(ctx, manifest.window.started_at, end).await;
+    let scope = ledger.scope();
+    let window = FillWindow {
+        from: manifest.window.started_at,
+        to: end,
+    };
+    // Heal BEFORE the journal opens: never hold the journal's writer lock
+    // across a network await.
+    let healed = match ledger.heal() {
+        None => Healed::Nothing,
+        Some(Heal::TradeHistory) => fetch_venue_window(ctx, window).await,
+        Some(Heal::TxidFold) => {
+            // The handle is let go: the stop marker below is stamped
+            // `Origin::Cli` whichever front-end stopped the session.
+            let fold = super::journal_mirror::open_reconciled(ctx, ledger.journal())
+                .await?
+                .fold;
+            if !fold.complete {
+                tracing::warn!(
+                    "the venue could not confirm this workspace's open orders; closing the window \
+                     unreconciled"
+                );
+            }
+            Healed::Folded {
+                complete: fold.complete,
+            }
         }
-        SessionLedger::Allocation(workspace) => {
-            super::journal_mirror::reconcile_live_workspace(ctx, workspace).await?;
-        }
-        SessionLedger::Simulated => {}
-    }
+    };
+    let reconciled = healed.reconciled();
 
-    let journal = scope.join(kraken_workspace::JOURNAL_FILE);
-    let mut account = PaperAccount::open_at(journal, Origin::Cli)?;
+    let mut account = PaperAccount::open_at(ledger.journal(), Origin::Cli)?;
 
     let final_value = match &manifest.source {
         Some(source) => {
-            // A replay fold appends simulated fills, which only a simulated
-            // ledger can absorb. The real account is a bug-era
-            // start (refused above now); a live workspace is an aborted paper
-            // replay that survived promotion. Fail closed on both.
-            if !matches!(ledger, SessionLedger::Simulated) {
-                return Err(KrakenError::Validation(
-                    "this replay session sits on a ledger of real executions (the real account or \
-                     a live workspace); settling it would fabricate fills in that journal, so its \
-                     window cannot be closed"
-                        .to_string(),
-                ));
-            }
+            ledger.ensure_replay_settles(ReplayAct::Close)?;
             // Bound the closing fold to `end` — the instant the pump was told
             // to stop, captured BEFORE the shutdown drain. The pump is paced,
             // so at `end` it had emitted exactly the source frames with
             // `at <= tape_time(end)`; folding to a later `now()` (through the
             // SIGTERM wait) would settle fills on frames the session's tape never
             // recorded and the scorer never replays.
-            let mut venue = super::replay_venue::ReplayVenue::for_run(
-                &config::config_dir()?,
+            let venue = kraken_replay::ReplayQuotes::for_run(
+                ledger.root(),
                 scope,
                 &session_dir(scope, session_id.ordinal()),
                 source.clone(),
                 Some(end),
             )?;
             venue.fold_due(&mut account)?;
-            venue.value(account.state()?).0
+            venue.valuation(account.state()?).value
         }
         None => {
             // Heal the journal from venue truth first (real account): fills
             // the mirror missed enter under their venue txids — idempotent,
             // a second stop appends nothing — then the balance snapshot.
-            if let Some((fills, snapshot)) = healing {
-                reconcile(&mut account, fills, snapshot, end)?;
+            if let Healed::Window { fills, snapshot } = healed {
+                kraken_workspace::session::heal_window(&mut account, &fills, snapshot, window)?;
             }
-            value_account(ctx.spot(), account.state()?).await.0
+            value_account(ctx, account.state()?).await.value
         }
     };
 
@@ -967,138 +967,62 @@ async fn finalize_session(
 
     // Stamp the same `end` everywhere, so a post-stop fold and the window
     // agree on the closing instant.
-    let manifest = finalize(manifest, final_value, end);
+    let manifest = finalize(manifest, final_value, end, reconciled);
     manifest.save(&session_file_path(scope, session_id.ordinal()))?;
     Ok(manifest)
 }
 
-/// The venue's fills inside the window plus its balance snapshot —
-/// best-effort by design: an unreachable venue must not make a session
-/// unstoppable; what it misses is disclosed (`complete: false`) and the next
-/// reconciliation heals it.
-async fn fetch_venue_window(
-    ctx: &AppContext,
-    from: DateTime<Utc>,
-    to: DateTime<Utc>,
-) -> Option<(Vec<VenueFill>, VenueSnapshot)> {
-    match venue_window(ctx, from, to).await {
-        Ok(result) => Some(result),
+/// What a close learned from the venue before it opened the journal.
+enum Healed {
+    /// A simulated ledger holds every fill it made.
+    Nothing,
+    /// The whole account: its fills around the window, and its balances.
+    Window {
+        fills: Vec<VenueFill>,
+        snapshot: VenueSnapshot,
+    },
+    /// A live workspace: the venue's verdict on its own orders, folded.
+    Folded { complete: bool },
+}
+
+impl Healed {
+    /// Whether the venue confirmed the ledger; `None` with nothing to confirm.
+    fn reconciled(&self) -> Option<bool> {
+        match self {
+            Self::Nothing => None,
+            Self::Window { snapshot, .. } => Some(snapshot.complete),
+            Self::Folded { complete } => Some(*complete),
+        }
+    }
+}
+
+/// Best-effort: an unreachable venue must not make a session unstoppable, so
+/// what it misses is disclosed (`complete: false`) for the next reconciliation.
+async fn fetch_venue_window(ctx: &AppContext, window: FillWindow) -> Healed {
+    match venue_window(ctx, window).await {
+        Ok((fills, snapshot)) => Healed::Window { fills, snapshot },
         Err(err) => {
             tracing::warn!(%err, "venue history unavailable; closing the window unreconciled");
-            Some((
-                Vec::new(),
-                VenueSnapshot {
-                    balances: Default::default(),
-                    complete: false,
-                    anchor: None,
-                },
-            ))
+            Healed::Window {
+                fills: Vec::new(),
+                snapshot: VenueSnapshot::unread(),
+            }
         }
     }
 }
 
 async fn venue_window(
     ctx: &AppContext,
-    from: DateTime<Utc>,
-    to: DateTime<Utc>,
+    window: FillWindow,
 ) -> Result<(Vec<VenueFill>, VenueSnapshot)> {
-    use kraken_rest::spot::account::{Bound, TradesHistoryQuery, Window};
-    let query = TradesHistoryQuery {
-        window: Window {
-            start: Some(Bound::Time(from.timestamp())),
-            end: Some(Bound::Time(to.timestamp() + 1)),
-            ..Window::default()
-        },
-        ..TradesHistoryQuery::default()
-    };
-    let history = ctx.spot_account()?.sign(&query).await?;
-    let fills = venue_fills(history);
-
-    // Through the mirror's reader, not a second parse of the same payload: it
-    // normalizes the venue's legacy X/Z codes, and both writers land snapshots
-    // in the same journal, which must hold one spelling per asset.
-    let snapshot = VenueSnapshot {
-        balances: super::journal_mirror::venue_balances(ctx).await?,
-        complete: true,
-        anchor: None,
-    };
+    let fills = ctx
+        .venues
+        .spot()
+        .account()
+        .trades_between(window.from, window.to)
+        .await?;
+    let snapshot = super::journal_mirror::venue_snapshot(ctx).await?;
     Ok((fills, snapshot))
-}
-
-/// Venue fills into the reconciliation shape. A fill whose time is out of
-/// range is skipped with a warning — one odd entry must not lose the rest.
-fn venue_fills(history: kraken_rest::spot::account::TradesHistory) -> Vec<VenueFill> {
-    history
-        .trades
-        .into_iter()
-        .filter_map(|(txid, fill)| {
-            let Some(time) = rest_bridge::instant(&fill.time) else {
-                tracing::warn!(txid = %txid, "skipping a venue fill with an unreadable time");
-                return None;
-            };
-            Some(VenueFill {
-                txid: txid.to_string(),
-                order_txid: fill.ordertxid.to_string(),
-                pair: fill.pair.into(),
-                side: fill.side,
-                volume: fill.vol,
-                price: fill.price,
-                fee: fill.fee,
-                cost: fill.cost,
-                time,
-            })
-        })
-        .collect()
-}
-
-/// Append the venue fills the journal has not seen (keyed by venue txid) at
-/// their venue instants, then adopt the venue's balances as one `Reconciled`
-/// snapshot. One durable batch.
-fn reconcile(
-    account: &mut PaperAccount,
-    fills: Vec<VenueFill>,
-    snapshot: VenueSnapshot,
-    end: DateTime<Utc>,
-) -> Result<()> {
-    let known = account.state()?.filled_trades.clone();
-    let mut records = Vec::new();
-    for fill in kraken_workspace::session::missing_fills(&known, &fills) {
-        let Some(trade) = venue_fill_as_trade(fill) else {
-            tracing::warn!(txid = %fill.txid, pair = %fill.pair, "venue fill not mappable; left visible in drift");
-            continue;
-        };
-        records.extend(account.stamp_at(vec![AccountEvent::OrderFilled { trade }], fill.time));
-    }
-    // An incomplete snapshot (venue unreachable, or a partial balance fetch)
-    // must never be adopted: `Reconciled` takes the venue's balances wholesale,
-    // so an empty/partial one would durably overwrite the journal and close the
-    // window at near-zero equity — exactly what the "closing unreconciled" warn
-    // above says did NOT happen. Recovered fills stay (additive, idempotent);
-    // the balance truth waits for a reachable venue on the next stop.
-    if snapshot.complete {
-        records.extend(account.stamp_at(vec![AccountEvent::Reconciled(snapshot)], end));
-    }
-    Ok(account.append(&records)?)
-}
-
-/// A venue fill in the journal's trade shape, joined by txid like the
-/// mirror's submissions: `id` = venue trade txid, `order_id` = order txid.
-fn venue_fill_as_trade(fill: &VenueFill) -> Option<kraken_paper::PaperTrade> {
-    let (pair, base, quote) = kraken_paper::parse_pair(&fill.pair).ok()?;
-    Some(kraken_paper::PaperTrade {
-        id: fill.txid.clone(),
-        order_id: fill.order_txid.clone(),
-        pair,
-        base,
-        quote,
-        side: fill.side,
-        volume: fill.volume,
-        price: fill.price,
-        fee: fill.fee,
-        cost: fill.cost,
-        filled_at: fill.time,
-        reference_quote: None,
-    })
 }
 
 /// Build the `stop` result: the closed window as JSON plus a compact table.
@@ -1113,12 +1037,18 @@ fn stopped_output(manifest: &SessionManifest, note: &str) -> Result<CommandOutpu
             )
         },
     );
-    let pairs = vec![
+    let mut pairs = vec![
         ("Session".to_string(), manifest.window.session.clone()),
         ("Status".to_string(), manifest.status.to_string()),
         ("Final Value".to_string(), final_value),
         ("P&L".to_string(), pnl),
     ];
+    if manifest.summary.as_ref().and_then(|s| s.reconciled) == Some(false) {
+        pairs.push((
+            "Reconciled".to_string(),
+            "no — venue unconfirmed".to_string(),
+        ));
+    }
     Ok(CommandOutput::key_value(
         pairs,
         serde_json::json!({
@@ -1142,7 +1072,7 @@ fn windowed_state(events: &[kraken_session::timeline::event::TimelineEvent]) -> 
     let mut state = PaperState::default();
     for event in events {
         if let kraken_session::timeline::event::EventPayload::Account(record) = &event.payload {
-            state.apply(record.ts, &record.event);
+            state.apply(&record.event);
         }
     }
     state
@@ -1151,13 +1081,13 @@ fn windowed_state(events: &[kraken_session::timeline::event::TimelineEvent]) -> 
 /// Report one session: its contract, derived status, and a valuation — the
 /// stored summary for a closed window, a live valuation for an open one.
 async fn show(session_ref: &str, ctx: &AppContext) -> Result<CommandOutput> {
-    let (scope, ledger) = scope_dir(ctx)?;
-    let (mut out, window_anchor) = show_in(&scope, session_ref, ctx, &ledger).await?;
+    let ledger = ctx.ledger()?;
+    let (mut out, window_anchor) = show_in(ledger, session_ref, ctx).await?;
     // A session in a live workspace describes real money, and nothing else in
     // its table says so: `Market data: live` is about the feed, not the funds.
     // Pre-promotion history earned simulated money and is stamped as such.
-    if let SessionLedger::Allocation(workspace) = &ledger {
-        workspace_guard::stamp_session_money(&mut out, workspace, &scope, window_anchor)?;
+    if let Ledger::Allocation(_) = ledger {
+        stamp_session_money(&mut out, ledger, &ctx.venues.spot_account(), window_anchor)?;
     }
     Ok(out)
 }
@@ -1166,11 +1096,11 @@ async fn show(session_ref: &str, ctx: &AppContext) -> Result<CommandOutput> {
 /// its start when never sealed) — the caller stamps the money source, and
 /// re-resolving the ref there could race a concurrent stop.
 async fn show_in(
-    scope: &Path,
+    ledger: &Ledger,
     session_ref: &str,
     ctx: &AppContext,
-    ledger: &SessionLedger,
 ) -> Result<(CommandOutput, Option<DateTime<Utc>>)> {
+    let scope = ledger.scope();
     let spec: SessionRefSpec = session_ref.parse().unwrap_or(SessionRefSpec::Latest);
     let (session_id, manifest) = kraken_workspace::session::resolve(scope, &spec)?;
     let dir = session_dir(scope, session_id.ordinal());
@@ -1187,8 +1117,7 @@ async fn show_in(
     // the full timeline read would fail, but the counts are journal events.
     // Only the *valuation* differs: a stopped session marks at its sealed
     // summary, an open one live.
-    let journal = scope.join(kraken_workspace::JOURNAL_FILE);
-    let window_events = kraken_session::session::read_account_window(&journal, &manifest)
+    let window_events = kraken_session::session::read_account_window(&ledger.journal(), &manifest)
         .map_err(kraken_workspace::WorkspaceError::from)?;
     let window_state = windowed_state(&window_events);
 
@@ -1199,57 +1128,41 @@ async fn show_in(
         return Ok((out, window_anchor));
     }
 
-    let (current_value, valuation_complete) = match &manifest.source {
+    let current = match &manifest.source {
         // Replay: fold the tape to now and value the account from its marks.
         // The lock is held only across local file work — no network round-trip.
         Some(source) => {
-            // Even this read-only show folds durable fills first:
-            // on a ledger of real executions — the real account, or a live
-            // workspace whose aborted paper replay survived promotion — that
-            // would write simulated executions into the journal. Fail closed.
-            if !matches!(ledger, SessionLedger::Simulated) {
-                return Err(KrakenError::Validation(
-                    "this replay session sits on a ledger of real executions (the real account or \
-                     a live workspace); reading its open window would fold simulated fills into \
-                     that journal — see 'kraken session list' for its manifest instead"
-                        .to_string(),
-                ));
-            }
+            // Even this read-only show folds durable fills first.
+            ledger.ensure_replay_settles(ReplayAct::ReadOpenWindow)?;
             // A closed window values at its sealed end, never past it, so
             // `show` can't fold new fills into the journal.
             let ceiling = manifest.window.ended_at;
-            let mut venue = super::replay_venue::ReplayVenue::for_run(
-                &config::config_dir()?,
+            let venue = kraken_replay::ReplayQuotes::for_run(
+                ledger.root(),
                 scope,
                 &dir,
                 source.clone(),
                 ceiling,
             )?;
-            let mut account =
-                PaperAccount::open_at(scope.join(kraken_workspace::JOURNAL_FILE), Origin::Cli)?;
+            let mut account = PaperAccount::open_at(ledger.journal(), Origin::Cli)?;
             venue.fold_due(&mut account)?;
-            let account_state = account.state()?.clone();
-            drop(account);
-            venue.value(&account_state)
+            venue.valuation(&account.into_state()?)
         }
         None => {
-            // Clone-and-drop before the await: a read-only show must not hold
-            // the journal's exclusive lock across a network round-trip, or
+            // Released before the await: a read-only show must not hold the
+            // journal's exclusive lock across a network round-trip, or
             // concurrent commands fail "in use" for its whole duration.
-            let account_state = {
-                let account =
-                    PaperAccount::open_at(scope.join(kraken_workspace::JOURNAL_FILE), Origin::Cli)?;
-                account.state()?.clone()
-            };
-            value_account(ctx.spot(), &account_state).await
+            let account_state =
+                PaperAccount::open_at(ledger.journal(), Origin::Cli)?.into_state()?;
+            value_account(ctx, &account_state).await
         }
     };
     let out = show_output(
         &manifest,
         status,
         &window_state,
-        current_value,
-        valuation_complete,
+        current.value,
+        current.is_complete(),
     )?;
     Ok((out, window_anchor))
 }
@@ -1266,15 +1179,6 @@ fn derived_status(dir: &Path, manifest: &SessionManifest) -> SessionStatus {
     }
 }
 
-/// Percentage P&L against the opening equity (`0` when it is non-positive).
-fn pnl_percent(pnl: Decimal, opening: Decimal) -> Decimal {
-    if opening > Decimal::ZERO {
-        pnl / opening * dec!(100)
-    } else {
-        Decimal::ZERO
-    }
-}
-
 fn show_output(
     manifest: &SessionManifest,
     status: SessionStatus,
@@ -1282,8 +1186,10 @@ fn show_output(
     current_value: Decimal,
     valuation_complete: bool,
 ) -> Result<CommandOutput> {
-    let pnl = current_value - manifest.window.opening_equity;
-    let pnl_pct = pnl_percent(pnl, manifest.window.opening_equity);
+    let kraken_paper::Pnl {
+        amount: pnl,
+        pct: pnl_pct,
+    } = kraken_paper::Pnl::between(manifest.window.opening_equity, current_value);
     let pairs = vec![
         ("Session".to_string(), manifest.window.session.clone()),
         (
@@ -1340,7 +1246,10 @@ fn show_output(
                 crate::output::signed_or_sub_resolution(pnl_pct, 2)
             ),
         ),
-        ("Trades".to_string(), state.filled_trades.len().to_string()),
+        (
+            "Trades".to_string(),
+            state.filled_trades().len().to_string(),
+        ),
     ];
     let recordings = serde_json::to_value(&manifest.recordings)?;
     let summary = serde_json::to_value(&manifest.summary)?;
@@ -1362,8 +1271,8 @@ fn show_output(
                 "pnl": pnl,
                 "pnl_pct": pnl_pct,
                 "valuation_complete": valuation_complete,
-                "total_trades": state.filled_trades.len(),
-                "open_orders": state.open_orders.len(),
+                "total_trades": state.filled_trades().len(),
+                "open_orders": state.open_orders().len(),
             },
             "summary": summary,
         }),
@@ -1386,8 +1295,8 @@ fn warn_when_unscoped(ctx: &AppContext) {
 /// (no prices fetched). Damaged session.json files are described, not fatal.
 fn list(ctx: &AppContext) -> Result<CommandOutput> {
     warn_when_unscoped(ctx);
-    let (scope, ledger) = scope_dir(ctx)?;
-    let rows: Vec<SessionRecord> = kraken_workspace::session::list(&scope)?;
+    let ledger = ctx.ledger()?;
+    let rows: Vec<SessionRecord> = kraken_workspace::session::list(ledger.scope())?;
     let table: Vec<Vec<String>> = rows
         .iter()
         .map(|r| {
@@ -1416,24 +1325,23 @@ fn list(ctx: &AppContext) -> Result<CommandOutput> {
         "Ended".to_string(),
     ];
     let sessions = serde_json::to_value(&rows)?;
-    let mut out = CommandOutput::new(serde_json::json!({ "sessions": sessions }), headers, table);
-    if let SessionLedger::Allocation(workspace) = &ledger {
-        workspace_guard::warn_live_workspace(workspace);
-        out.stamp_live_scope(&workspace.name);
+    let mut out =
+        CommandOutput::records(serde_json::json!({ "sessions": sessions }), headers, table);
+    if let Ledger::Allocation(workspace) = ledger {
+        workspace_guard::warn_live_workspace(workspace, &ctx.venues.spot_account());
+        out.stamp_live_scope(workspace.name().as_ref());
         // The listing describes a live scope, but rows anchored before
         // promotion are paper history — name them, or the scope stamp
         // presents every past run as real-money evidence. Tolerant like the
         // rest of the listing: an unreadable journal costs the disclosure,
         // never the inventory (show/score on the session still fail loud).
-        let live_since = workspace_guard::live_since(&scope).unwrap_or_else(|err| {
+        let live_since = workspace.live_since().unwrap_or_else(|err| {
             tracing::warn!(%err, "could not read the journal for the paper-era disclosure");
             None
         });
         let paper_era: Vec<String> = rows
             .iter()
-            .filter(|row| {
-                workspace_guard::predates_live(row.ended_at.or(row.started_at), live_since)
-            })
+            .filter(|row| predates_live(row.ended_at.or(row.started_at), live_since))
             .map(|row| row.session.to_string())
             .collect();
         out.stamp_paper_era_sessions(&paper_era);
@@ -1447,9 +1355,9 @@ fn list(ctx: &AppContext) -> Result<CommandOutput> {
 /// error, so "no rounds yet" stays distinguishable from a missing session.
 fn decisions(session_ref: &str, ctx: &AppContext) -> Result<CommandOutput> {
     let spec: SessionRefSpec = session_ref.parse().unwrap_or(SessionRefSpec::Latest);
-    let (scope, _) = scope_dir(ctx)?;
-    let (session_id, _) = kraken_workspace::session::resolve(&scope, &spec)?;
-    let decisions = kraken_session::session::read_decisions(&scope, session_id.ordinal())
+    let scope = ctx.ledger()?.scope();
+    let (session_id, _) = kraken_workspace::session::resolve(scope, &spec)?;
+    let decisions = kraken_session::session::read_decisions(scope, session_id.ordinal())
         .map_err(kraken_workspace::WorkspaceError::from)?;
 
     let headers = ["Time", "Kind", "Symbol", "Reason", "Order"]
@@ -1467,7 +1375,7 @@ fn decisions(session_ref: &str, ctx: &AppContext) -> Result<CommandOutput> {
             ]
         })
         .collect();
-    let mut out = CommandOutput::new(
+    let mut out = CommandOutput::records(
         serde_json::json!({
             "group": "session",
             "session": session_id.to_string(),
@@ -1488,9 +1396,9 @@ fn decisions(session_ref: &str, ctx: &AppContext) -> Result<CommandOutput> {
 /// distinguishable from a missing session (a validation refusal).
 fn state_get(session_ref: &str, ctx: &AppContext) -> Result<CommandOutput> {
     let spec: SessionRefSpec = session_ref.parse().unwrap_or(SessionRefSpec::Latest);
-    let (scope, _) = scope_dir(ctx)?;
-    let (session_id, _) = kraken_workspace::session::resolve(&scope, &spec)?;
-    let state = kraken_session::session::read_state(&scope, session_id.ordinal())
+    let scope = ctx.ledger()?.scope();
+    let (session_id, _) = kraken_workspace::session::resolve(scope, &spec)?;
+    let state = kraken_session::session::read_state(scope, session_id.ordinal())
         .map_err(kraken_workspace::WorkspaceError::from)?;
     state_output(session_id, state, "state", ctx)
 }
@@ -1501,11 +1409,11 @@ fn state_set(
     cursor: kraken_session::session::SessionCursor,
     ctx: &AppContext,
 ) -> Result<CommandOutput> {
-    let (scope, _) = scope_dir(ctx)?;
-    let Some((session_id, _)) = kraken_workspace::session::active(&scope)? else {
+    let scope = ctx.ledger()?.scope();
+    let Some((session_id, _)) = kraken_workspace::session::active(scope)? else {
         return Err(kraken_workspace::WorkspaceError::NoActiveSession.into());
     };
-    let state = kraken_session::session::write_state(&scope, session_id.ordinal(), cursor)
+    let state = kraken_session::session::write_state(scope, session_id.ordinal(), cursor)
         .map_err(kraken_workspace::WorkspaceError::from)?;
     state_output(session_id, Some(state), "state_set", ctx)
 }
@@ -1556,12 +1464,12 @@ fn note(
     order_id: Option<String>,
     ctx: &AppContext,
 ) -> Result<CommandOutput> {
-    let (scope, _) = scope_dir(ctx)?;
-    let Some((session_id, _)) = kraken_workspace::session::active(&scope)? else {
+    let scope = ctx.ledger()?.scope();
+    let Some((session_id, _)) = kraken_workspace::session::active(scope)? else {
         return Err(kraken_workspace::WorkspaceError::NoActiveSession.into());
     };
     let decision = crate::session::decision::append(
-        &session_decisions_path(&scope, session_id.ordinal()),
+        &session_decisions_path(scope, session_id.ordinal()),
         kind,
         symbol,
         reason,
@@ -1613,6 +1521,7 @@ mod tests {
     use super::*;
     use kraken_contract::value_types::SinkTarget;
     use kraken_session::manifest::PaperRef;
+    use kraken_workspace::ledger::WorkspaceLedger;
     use rust_decimal_macros::dec;
 
     fn manifest(recordings: Vec<RecordingRef>) -> SessionManifest {
@@ -1646,46 +1555,147 @@ mod tests {
         }
     }
 
-    /// Regression: an unreachable venue yields an empty `complete: false`
-    /// snapshot. `reconcile` must not adopt it — doing so durably wipes the
-    /// master journal and closes `session stop` at near-zero equity.
-    #[test]
-    fn reconcile_keeps_balances_when_the_venue_snapshot_is_incomplete() {
-        let dir = tempfile::tempdir().unwrap();
-        let mut account =
-            PaperAccount::open_at(dir.path().join("journal.jsonl"), Origin::Cli).unwrap();
-        account
-            .commit(
-                vec![AccountEvent::Reset(kraken_paper::PaperConfig {
-                    balance: dec!(10_000),
-                    currency: "USD".to_string(),
-                    fee_rate: dec!(0),
+    /// A live workspace promoted after one stopped session, its journal held by
+    /// `writer` the way a running order or session holds it.
+    fn promoted_with_a_paper_era_session(root: &Path) -> (WorkspaceLedger, PaperAccount) {
+        let name: kraken_workspace::WorkspaceName = "prod".parse().unwrap();
+        let workspaces = kraken_workspace::Workspaces::new(root);
+        workspaces
+            .create(
+                kraken_workspace::CreateSpec {
+                    name: name.clone(),
+                    capital: dec!(1_000),
+                    currency: "USD".into(),
+                    mode: kraken_workspace::WorkspaceMode::Paper,
+                    fees: kraken_paper::spot::FeeRates::flat(kraken_paper::Rate::ZERO),
                     slippage_rate: dec!(0),
-                })],
-                CommandEntry {
-                    name: "seed".to_string(),
-                    ..CommandEntry::default()
+                    allowed_pairs: None,
                 },
+                Origin::Cli,
             )
             .unwrap();
-        let before = account.state().unwrap().balances.clone();
+        let scope = kraken_workspace::workspace_dir(root, &name);
+        let mut paper_era = manifest(Vec::new());
+        paper_era.window.ended_at = Some("2026-01-01T01:00:00Z".parse().unwrap());
+        paper_era.save(&session_file_path(&scope, 1)).unwrap();
 
-        reconcile(
-            &mut account,
-            Vec::new(),
-            VenueSnapshot {
-                balances: Default::default(),
-                complete: false,
-                anchor: None,
-            },
-            "2026-01-01T00:05:00Z".parse().unwrap(),
+        let mut writer =
+            PaperAccount::open_at(scope.join(kraken_workspace::JOURNAL_FILE), Origin::Cli).unwrap();
+        writer
+            .promote(
+                kraken_paper::spot::PaperConfig {
+                    balance: dec!(1_000),
+                    currency: "USD".into(),
+                    fees: kraken_paper::spot::FeeRates::DEFAULT,
+                    slippage_rate: kraken_paper::spot::DEFAULT_SLIPPAGE_RATE,
+                },
+                "workspace promote",
+            )
+            .unwrap();
+        let contract = kraken_workspace::manifest_path(root, &name);
+        let mut contract_json: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&contract).unwrap()).unwrap();
+        contract_json["mode"] = serde_json::json!("live");
+        std::fs::write(&contract, contract_json.to_string()).unwrap();
+        (WorkspaceLedger::open(root, &name).unwrap(), writer)
+    }
+
+    /// Regression: the paper-era disclosure read the journal under its writer
+    /// lock, so `session show`, `lab score`/`curve` and `explain pnl` failed
+    /// "in use" beside a running order or session.
+    #[test]
+    fn a_session_money_stamp_reads_beside_a_writer_holding_the_journal() {
+        let root = tempfile::tempdir().unwrap();
+        let (workspace, _writer) = promoted_with_a_paper_era_session(root.path());
+        let mut out = CommandOutput::key_value(Vec::new(), serde_json::json!({}));
+
+        stamp_session_money(
+            &mut out,
+            &workspace.into(),
+            &AccountEndpoint::Kraken,
+            Some("2026-01-01T01:00:00Z".parse().unwrap()),
         )
-        .unwrap();
+        .expect("the stamp takes no lock");
 
-        assert_eq!(
-            account.state().unwrap().balances,
-            before,
-            "an incomplete venue snapshot must never overwrite the journal balances"
+        assert_eq!(out.data["scope"], "paper_era");
+    }
+
+    /// Regression: beside a held journal the listing lost its paper-era note.
+    #[tokio::test]
+    async fn session_list_names_the_paper_era_beside_a_writer_holding_the_journal() {
+        use crate::commands::test_support::{admitted_at, offline_ctx, parse};
+        let root = tempfile::tempdir().unwrap();
+        let (_workspace, _writer) = promoted_with_a_paper_era_session(root.path());
+        let ctx = admitted_at(&offline_ctx(None, None), root.path(), Some("prod"));
+
+        let out = parse(&["session", "list"]).execute(&ctx).await.unwrap();
+
+        assert_eq!(out.data["paper_era"], serde_json::json!(["s1"]));
+    }
+
+    /// Regression: a live workspace's stop dropped the fold's verdict, so a
+    /// close the venue never confirmed read like one it did. A venue that
+    /// cannot answer must still not make the session unstoppable.
+    #[tokio::test]
+    async fn a_live_stop_the_venue_cannot_confirm_still_stops_and_says_so() {
+        use crate::commands::test_support::{admitted_at, parse, venue_ctx};
+        let root = tempfile::tempdir().unwrap();
+        let manifest_of_prod = kraken_workspace::Workspaces::new(root.path())
+            .create(
+                kraken_workspace::CreateSpec {
+                    name: "prod".parse().unwrap(),
+                    capital: dec!(1_000),
+                    currency: "USD".into(),
+                    mode: kraken_workspace::WorkspaceMode::Live,
+                    fees: kraken_paper::spot::FeeRates::flat(kraken_paper::Rate::ZERO),
+                    slippage_rate: dec!(0),
+                    allowed_pairs: None,
+                },
+                Origin::Cli,
+            )
+            .unwrap();
+        let workspace = WorkspaceLedger::new(root.path(), manifest_of_prod).unwrap();
+        let mut journal = PaperAccount::open_at(workspace.journal(), Origin::Cli).unwrap();
+        super::super::journal_mirror::mirror_submitted(
+            &mut journal,
+            &kraken_types::TxId::new("OOPEN0-00001-AAAAAA"),
+            &kraken_types::trade::OrderRequest::new(
+                "BTC/USD",
+                dec!(0.001),
+                kraken_core::OrderSide::Buy,
+            )
+            .order_type(kraken_types::trade::OrderType::Limit),
+            Some(dec!(50_000)),
+        );
+        drop(journal);
+        manifest(vec![jsonl_recording()])
+            .save(&session_file_path(workspace.scope(), 1))
+            .unwrap();
+        let venue = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::path("/0/private/QueryOrders"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({ "error": ["EGeneral:Internal error"] })),
+            )
+            .expect(1)
+            .mount(&venue)
+            .await;
+        let ctx = admitted_at(
+            &venue_ctx(venue.uri(), "test-api-key"),
+            root.path(),
+            Some("prod"),
+        );
+
+        let out = parse(&["session", "stop"]).execute(&ctx).await.unwrap();
+
+        assert_eq!(out.data["status"], "stopped");
+        assert_eq!(out.data["summary"]["reconciled"], false);
+        assert!(
+            out.rows
+                .iter()
+                .any(|row| row[0] == "Reconciled" && row[1] == "no — venue unconfirmed"),
+            "{:?}",
+            out.rows
         );
     }
 
@@ -1709,7 +1719,7 @@ mod tests {
     /// so explicitly — replay evidence can never masquerade as live.
     #[test]
     fn show_output_carries_the_sessions_provenance() {
-        use kraken_paper::PaperState;
+        use kraken_paper::spot::PaperState;
         use kraken_session::manifest::SessionSource;
 
         let mut replayed = manifest(vec![jsonl_recording()]);
@@ -1759,7 +1769,7 @@ mod tests {
     /// stays clean — null in JSON, placeholder rows in the table.
     #[test]
     fn show_output_carries_the_strategy_stamp() {
-        use kraken_paper::PaperState;
+        use kraken_paper::spot::PaperState;
         use kraken_session::manifest::StrategyRef;
 
         let mut driven = manifest(vec![jsonl_recording()]);
@@ -1813,7 +1823,7 @@ mod tests {
     #[test]
     fn windowed_state_folds_only_the_windows_account_events() {
         use kraken_core::OrderSide;
-        use kraken_paper::account::Origin;
+        use kraken_paper::spot::account::Origin;
         use kraken_session::timeline::{
             SessionTimeline,
             fixtures::{SessionBuilder, manifest},
@@ -1846,7 +1856,7 @@ mod tests {
 
         let state = windowed_state(&timeline.events);
         assert_eq!(
-            state.filled_trades.len(),
+            state.filled_trades().len(),
             2,
             "only the two fills inside the window are counted"
         );
@@ -1881,6 +1891,7 @@ mod tests {
             manifest(vec![]),
             dec!(10_150),
             "2026-01-01T01:00:00Z".parse().unwrap(),
+            None,
         );
         assert_eq!(closed.status, SessionState::Stopped);
         let summary = closed.summary.expect("summary stamped");
@@ -1901,7 +1912,7 @@ mod tests {
                 .unwrap();
         assert_eq!(derived_status(dir.path(), &open), SessionStatus::Recording);
         // A closed window is stopped regardless of locks.
-        let closed = finalize(open, dec!(10_000), Utc::now());
+        let closed = finalize(open, dec!(10_000), Utc::now(), None);
         assert_eq!(derived_status(dir.path(), &closed), SessionStatus::Stopped);
     }
 
@@ -2010,36 +2021,6 @@ mod tests {
         assert!(
             result.is_none(),
             "an unsealed session.json times out to None"
-        );
-    }
-
-    #[test]
-    fn a_venue_fill_keeps_its_txid_amounts_and_sub_second_time() {
-        let history = serde_json::from_value(serde_json::json!({
-            "trades": {
-                "TAAAAA-11111-000001": {
-                    "ordertxid": "OAAAAA-11111-000001",
-                    "pair": "XXBTZUSD",
-                    "time": 1767225600.5,
-                    "type": "buy",
-                    "ordertype": "limit",
-                    "price": "50000.0",
-                    "cost": "5000.0",
-                    "fee": "13.0",
-                    "vol": "0.1",
-                    "misc": ""
-                }
-            },
-            "count": 1
-        }))
-        .unwrap();
-        let fills = venue_fills(history);
-        assert_eq!(fills[0].txid, "TAAAAA-11111-000001");
-        assert_eq!(fills[0].volume, dec!(0.1));
-        assert_eq!(fills[0].side, kraken_core::OrderSide::Buy);
-        assert_eq!(
-            fills[0].time,
-            DateTime::from_timestamp(1767225600, 500_000_000).unwrap()
         );
     }
 }

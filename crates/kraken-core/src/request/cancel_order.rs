@@ -37,6 +37,7 @@ impl CancelOrderParams {
 
 impl Request for CancelOrderParams {
     const METHOD: &'static str = "cancel_order";
+    const WRITES_ORDERS: bool = true;
     type Response = CancelOrderResult;
 
     fn extract(reply: MethodReply) -> Option<CancelOrderResult> {

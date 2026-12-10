@@ -1,5 +1,5 @@
 //! Futures replies carry their outcome inline: `"result": "error"` with an
-//! `error` code, or a list of `errors`.
+//! `error` code, a list of `errors`, or an order entry's refusing status.
 
 use super::{Access as _, Endpoint};
 use crate::{
@@ -29,7 +29,11 @@ impl Outcome {
 }
 
 pub(super) fn decode<E: Endpoint>(reply: &Reply) -> Result<E::Response, RestError> {
-    decode_as(E::PATH, E::Access::BODY_LOG, reply)
+    let response = decode_as(E::PATH, E::Access::BODY_LOG, reply)?;
+    match E::refusal(&response) {
+        Some(status) => Err(RestError::Rejected(status)),
+        None => Ok(response),
+    }
 }
 
 fn decode_as<T: DeserializeOwned>(

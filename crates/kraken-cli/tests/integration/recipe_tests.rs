@@ -6,10 +6,10 @@
 //! validation envelopes, and a create leaves both `recipe.json` and the
 //! draft `SKILL.md` behind in the global library.
 
-use super::common::{config_dir_in, kraken_in};
-use kraken_paper::{
+use super::common::{config_dir_in, fund_paper, kraken_in, kraken_process_in, log_fields};
+use kraken_paper::spot::{
     AccountEvent, CommandEntry,
-    account::{AccountRecord, Origin, RECORD_VERSION},
+    account::{AccountRecord, Origin},
 };
 use kraken_session::{
     decision::{Decision, DecisionKind},
@@ -24,20 +24,7 @@ use std::path::Path;
 /// Creates the `w1` paper workspace through the binary and returns its scope
 /// dir, so planted sessions live where `--workspace w1` resolves them.
 fn provision_workspace(home: &tempfile::TempDir) -> std::path::PathBuf {
-    kraken_in(home)
-        .args([
-            "workspace",
-            "create",
-            "w1",
-            "--capital",
-            "10000",
-            "--mode",
-            "paper",
-            "-o",
-            "json",
-        ])
-        .assert()
-        .success();
+    fund_paper(home, "w1", "10000");
     config_dir_in(home).join("workspaces").join("w1")
 }
 
@@ -66,6 +53,7 @@ fn plant_session(scope: &Path, stopped: bool, strategy: bool) {
             ended_at: "2026-01-01T00:30:00Z".parse().unwrap(),
             final_value: dec!(10_000),
             pnl: dec!(0),
+            reconciled: None,
         });
     }
     manifest.window = SessionWindow {
@@ -130,16 +118,15 @@ fn plant_session(scope: &Path, stopped: bool, strategy: bool) {
 }
 
 fn marker_record(name: &str, run: &str, ts: &str) -> AccountRecord {
-    AccountRecord {
-        v: RECORD_VERSION,
-        ts: ts.parse().unwrap(),
-        origin: Origin::Cli,
-        event: AccountEvent::Command(CommandEntry {
+    AccountRecord::new(
+        ts.parse().unwrap(),
+        Origin::Cli,
+        AccountEvent::Command(CommandEntry {
             name: name.to_string(),
             session: Some(run.to_string()),
             ..CommandEntry::default()
         }),
-    }
+    )
 }
 
 #[test]
@@ -184,7 +171,7 @@ fn recipe_create_from_a_stopped_session_writes_both_artifacts() {
 
 #[test]
 fn recipe_create_refuses_the_reserved_default_name() {
-    // `recipe run` provisions a workspace named after the recipe, and the
+    // `recipe run` uses a workspace named after the recipe, and the
     // 'default' workspace is the real account scope — a recipe by that name
     // could be created but never run.
     let home = tempfile::tempdir().unwrap();
@@ -373,20 +360,22 @@ fn recipe_list_and_show_report_the_library() {
         .stdout(predicate::str::contains("kraken recipe list"));
 }
 
-/// Spawns `kraken` against a dead WS endpoint and reads stderr until every
-/// needle appears (or a generous deadline passes), then kills the child.
+/// Spawns `kraken` against dead venue endpoints, with no Spot key, and reads
+/// stderr until every needle appears (or a generous deadline passes), then
+/// kills the child.
 /// Waiting on the output itself instead of racing a fixed timeout keeps
 /// these tests honest under full-suite load — the earlier fixed windows
 /// flaked when a saturated box delayed the spawn past them.
 fn run_streaming_until_stderr(home: &tempfile::TempDir, args: &[&str], needles: &[&str]) -> String {
     use std::io::BufRead as _;
 
-    let mut child = std::process::Command::new(assert_cmd::cargo::cargo_bin("kraken"))
-        .env("HOME", home.path())
-        .env("XDG_CONFIG_HOME", home.path().join(".config"))
-        .env_remove("KRAKEN_SESSION")
-        .env_remove("KRAKEN_WORKSPACE")
+    let mut child = kraken_process_in(home)
+        .env_remove("KRAKEN_LOG_FORMAT")
+        .env_remove("RUST_LOG")
         .env("KRAKEN_WS_PUBLIC_URL", "wss://127.0.0.1:1")
+        .env("KRAKEN_SPOT_URL", "https://127.0.0.1:1")
+        .env_remove("KRAKEN_API_KEY")
+        .env_remove("KRAKEN_API_SECRET")
         .env("KRAKEN_DANGER_ALLOW_ANY_URL_HOST", "1")
         .env("KRAKEN_WS_RECONNECT_BASE_MS", "1000")
         .args(args)
@@ -425,11 +414,11 @@ fn run_streaming_until_stderr(home: &tempfile::TempDir, args: &[&str], needles: 
     buf
 }
 
-/// `recipe run` provisions the recipe's workspace exactly once
-/// (never re-funding it) and hands off on stderr. A dead WS endpoint keeps
-/// the test offline: everything asserted prints before the stream connects.
+/// `recipe run` hands off on stderr once its workspace has been funded. A dead
+/// WS endpoint keeps the test offline: everything asserted prints before the
+/// stream connects.
 #[test]
-fn recipe_run_provisions_the_workspace_once_and_reuses_it() {
+fn recipe_run_requires_a_funded_workspace_and_reuses_it() {
     let home = tempfile::tempdir().unwrap();
     let scope = provision_workspace(&home);
     plant_session(&scope, true, true);
@@ -446,46 +435,68 @@ fn recipe_run_provisions_the_workspace_once_and_reuses_it() {
         .assert()
         .success();
 
-    let first = run_streaming_until_stderr(
+    kraken_in(&home)
+        .args(["recipe", "run", "btc-levels", "-o", "json"])
+        .assert()
+        .failure()
+        .stdout(predicate::str::contains("kraken paper init btc-levels"))
+        .stdout(predicate::str::contains("--fee-rate <rate>"))
+        .stdout(predicate::str::contains("--maker-fee-rate <rate>"))
+        .stdout(predicate::str::contains("--taker-fee-rate <rate>"))
+        .stdout(predicate::str::contains("--fee-rates-from <PAIR>"));
+    let manifest = config_dir_in(&home).join("workspaces/btc-levels/workspace.json");
+    assert!(!manifest.exists());
+    fund_paper(&home, "btc-levels", "1234");
+    let original = std::fs::read(&manifest).unwrap();
+    let buf = run_streaming_until_stderr(
         &home,
         &["recipe", "run", "btc-levels", "-o", "json"],
-        &["btc-levels workspace created", "recipe:     btc-levels"],
+        &[r#""recipe":"btc-levels""#],
     );
-    assert!(first.contains("btc-levels workspace created"), "{first}");
-    assert!(first.contains("recipe:     btc-levels"), "{first}");
-    assert!(
-        config_dir_in(&home)
-            .join("workspaces")
-            .join("btc-levels")
-            .join("workspace.json")
-            .exists(),
-        "the run provisions a workspace named after the recipe"
+    assert_eq!(
+        handoff(&buf)["message"],
+        "recipe handoff: load the driver skill and /loop it"
     );
-
-    // The handoff line prints after the provisioning line would have, so
-    // seeing it proves the created-line's absence is real, not a race.
-    let second = run_streaming_until_stderr(
-        &home,
-        &["recipe", "run", "btc-levels", "-o", "json"],
-        &["recipe:     btc-levels"],
-    );
-    assert!(
-        !second.contains("workspace created"),
-        "reuse never re-funds: {second}"
-    );
+    assert_eq!(std::fs::read(manifest).unwrap(), original);
 }
 
-/// The shipped `playground` recipe runs like any stored one,
-/// provisioning the demo workspace.
+fn handoff(stderr: &str) -> serde_json::Value {
+    let handoffs = log_fields(stderr.as_bytes(), "kraken::handoff");
+    assert_eq!(handoffs.len(), 1, "{stderr}");
+    handoffs[0].clone()
+}
+
+/// The CLI never tells an agent to loop a driver that trades real money.
 #[test]
-fn recipe_run_of_the_builtin_provisions_the_demo_workspace() {
+fn a_real_account_recipe_handoff_does_not_ask_for_a_loop() {
     let home = tempfile::tempdir().unwrap();
     let buf = run_streaming_until_stderr(
         &home,
-        &["recipe", "run", "playground", "-o", "json"],
-        &["playground workspace created", "built-in"],
+        &[
+            "recipe",
+            "run",
+            "playground",
+            "--real-account",
+            "--yes",
+            "-o",
+            "json",
+        ],
+        &[r#""target":"kraken::handoff""#],
     );
-    assert!(buf.contains("playground workspace created"), "{buf}");
+    let handoff = handoff(&buf);
+    assert_eq!(handoff["message"], "recipe handoff", "{buf}");
+    assert_eq!(handoff["real_account"], true);
+}
+
+#[test]
+fn recipe_run_of_the_builtin_uses_the_funded_demo_workspace() {
+    let home = tempfile::tempdir().unwrap();
+    fund_paper(&home, "playground", "10000");
+    let buf = run_streaming_until_stderr(
+        &home,
+        &["recipe", "run", "playground", "-o", "json"],
+        &["built-in"],
+    );
     assert!(buf.contains("built-in"), "{buf}");
 }
 
@@ -519,7 +530,9 @@ fn recipe_run_real_account_conflicts_with_replay_and_needs_a_tty_or_yes() {
         .failure()
         .code(2);
 
-    kraken_in(&home)
+    let output = kraken_in(&home)
+        .env_remove("KRAKEN_LOG_FORMAT")
+        .env_remove("RUST_LOG")
         .args([
             "recipe",
             "run",
@@ -532,7 +545,57 @@ fn recipe_run_real_account_conflicts_with_replay_and_needs_a_tty_or_yes() {
         .failure()
         .code(1)
         .stdout(predicate::str::contains("\"error\":\"validation\""))
-        .stdout(predicate::str::contains("confirmation needed"));
+        .stdout(predicate::str::contains("confirmation needed"))
+        .get_output()
+        .stderr
+        .clone();
+    let logs: Vec<serde_json::Value> = String::from_utf8(output)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert!(logs.iter().any(|log| {
+        log["level"] == "WARN"
+            && log["fields"]["message"] == "live: this goes to the real Kraken account"
+            && log["fields"].get("real_money").is_none()
+    }));
+    assert!(logs.iter().any(|log| {
+        log["fields"]["recipe"] == "playground"
+            && log["fields"]["message"]
+                .as_str()
+                .is_some_and(|message| message.contains("whole portfolio"))
+    }));
+}
+
+/// Regression: a Spot URL override on another host was still offered as the
+/// REAL Kraken account.
+#[test]
+fn recipe_run_real_account_names_a_custom_spot_host() {
+    let home = tempfile::tempdir().unwrap();
+    let out = kraken_in(&home)
+        .env("KRAKEN_SPOT_URL", "https://127.0.0.1:1")
+        .env("KRAKEN_DANGER_ALLOW_ANY_URL_HOST", "1")
+        .env_remove("KRAKEN_LOG_FORMAT")
+        .env_remove("RUST_LOG")
+        .args([
+            "recipe",
+            "run",
+            "playground",
+            "--real-account",
+            "-o",
+            "json",
+        ])
+        .assert()
+        .failure()
+        .code(1)
+        .stdout(predicate::str::contains(
+            "for REAL against the account at 127.0.0.1 (custom endpoint; may be real money)?",
+        ))
+        .get_output()
+        .clone();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(!stderr.contains("real Kraken account"), "{stderr}");
+    assert!(stderr.contains(r#""custom_host":"127.0.0.1""#), "{stderr}");
 }
 
 /// The replay wiring reaches the tape resolver inside the paper
@@ -540,6 +603,7 @@ fn recipe_run_real_account_conflicts_with_replay_and_needs_a_tty_or_yes() {
 #[test]
 fn recipe_run_replay_resolves_the_tape_in_the_paper_workspace() {
     let home = tempfile::tempdir().unwrap();
+    fund_paper(&home, "playground", "10000");
     // No per-test timeout: the missing tape makes this exit on its own in ~3s,
     // so a harness deadline only ever fires when a saturated run makes the spawn
     // slow. Hangs are bounded globally by nextest's slow-timeout instead.
@@ -582,6 +646,7 @@ fn recipe_run_stamps_strategy_params_and_experiment() {
         .assert()
         .success();
 
+    fund_paper(&home, "btc-levels", "10000");
     let manifest_path = config_dir_in(&home)
         .join("workspaces")
         .join("btc-levels")
@@ -590,11 +655,7 @@ fn recipe_run_stamps_strategy_params_and_experiment() {
         .join("session.json");
     // session.json lands before the stream connects; the handoff line
     // precedes it, so wait for the file itself rather than a fixed window.
-    let mut child = std::process::Command::new(assert_cmd::cargo::cargo_bin("kraken"))
-        .env("HOME", home.path())
-        .env("XDG_CONFIG_HOME", home.path().join(".config"))
-        .env_remove("KRAKEN_SESSION")
-        .env_remove("KRAKEN_WORKSPACE")
+    let mut child = kraken_process_in(&home)
         .env("KRAKEN_WS_PUBLIC_URL", "wss://127.0.0.1:1")
         .env("KRAKEN_DANGER_ALLOW_ANY_URL_HOST", "1")
         .env("KRAKEN_WS_RECONNECT_BASE_MS", "1000")

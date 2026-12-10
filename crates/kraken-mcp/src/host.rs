@@ -12,24 +12,31 @@ use crate::{
     ToolRegistry,
 };
 use kraken_app::{
-    AppContext,
+    AppContext, LocalFiles,
     errors::{KrakenError, Result},
 };
+use kraken_attribution::McpClient;
 use kraken_contract::{
     command::Command,
-    tool::{Service, Surface},
+    tool::{Classification, Service, Surface},
 };
+use kraken_workspace::Ledger;
 use std::{future::Future, sync::Arc};
 
-pub async fn serve(ctx: &AppContext, services: &str, allow_dangerous: bool) -> Result<()> {
+pub async fn serve(
+    ctx: &AppContext,
+    services: &str,
+    allow_dangerous: bool,
+    local_files: LocalFiles,
+) -> Result<()> {
     let active_services = crate::parse_services(services)?;
 
     // Discovery-time snapshot only: it shapes the advertised schema, which a
     // client caches. Per-call gating re-resolves the same rule through
     // `CliHost::gate_mode` so a promotion mid-session cannot leave a stale
     // relaxation in place.
-    let workspace = kraken_app::active_manifest(ctx)?;
-    let gate_mode = resolve_gate_mode(ctx);
+    let ledger = kraken_app::active_ledger(ctx)?;
+    let gate_mode = gate_mode_of(Ok(&ledger));
     let registry = ToolRegistry::build(
         Surface::shared(),
         &active_services,
@@ -37,14 +44,14 @@ pub async fn serve(ctx: &AppContext, services: &str, allow_dangerous: bool) -> R
         gate_mode,
     )?;
 
-    let mcp_ctx = ctx.for_tool_server();
+    let mcp_ctx = ctx.for_tool_server(local_files);
 
-    let banner = workspace.as_ref().map(|m| match m.mode {
+    let banner = ledger.workspace().map(|workspace| match workspace.mode() {
         kraken_workspace::WorkspaceMode::Paper => ActiveWorkspace::Paper {
-            name: m.name.clone(),
+            name: workspace.name().to_string(),
         },
         mode => ActiveWorkspace::Live {
-            name: m.name.clone(),
+            name: workspace.name().to_string(),
             mode: mode.to_string(),
         },
     });
@@ -53,10 +60,10 @@ pub async fn serve(ctx: &AppContext, services: &str, allow_dangerous: bool) -> R
         registry,
         CliHost {
             ctx: Arc::new(mcp_ctx),
-            exec_lock: tokio::sync::Mutex::new(()),
         },
         ServerConfig {
             allow_dangerous,
+            allow_local_files: local_files == LocalFiles::RegularFiles,
             active_services,
             workspace: banner,
             server_version: env!("CARGO_PKG_VERSION").to_string(),
@@ -72,54 +79,25 @@ pub async fn serve(ctx: &AppContext, services: &str, allow_dangerous: bool) -> R
 /// command through the shared executor.
 struct CliHost {
     ctx: Arc<AppContext>,
-    /// Serializes command execution across concurrent tool calls. The account
-    /// journal and its state files are single-writer (an exclusive file lock),
-    /// and that lock is fail-fast, so two overlapping tool calls would
-    /// otherwise race it and the loser would fail "in use by another
-    /// process". A long-lived server handles requests concurrently, so they
-    /// queue here instead — the CLI's own process-per-command isolation has
-    /// no equivalent to reproduce.
-    exec_lock: tokio::sync::Mutex<()>,
 }
 
-/// Whether a command from `group` must queue behind the others.
-///
-/// Only a group that opens no local file at all can skip the queue, and the
-/// judgment is about files rather than about money: a `paper balance` is
-/// read-only on the account and still replays the journal under its exclusive
-/// lock. Market data is the one group with nothing local to open — it fetches
-/// every asset catalog it needs from the venue — and it is also the slowest, so
-/// exempting it is where the latency is.
-///
-/// Erring towards the queue is deliberate: a group wrongly exempted here fails
-/// a call, a group needlessly queued only waits.
-const fn queues(group: Service) -> bool {
-    !matches!(group, Service::Market)
-}
-
-/// Whether a group can sign a request, so its calls read the stored keys
-/// again. Only market data never signs: a paper verb such as `paper balance`
-/// signs for the real account when the workspace is live.
-const fn signs(group: Service) -> bool {
-    !matches!(group, Service::Market)
+/// Whether a call reads the API keys, so the stored keys are read again first:
+/// it can sign, as its leaf declares, or it reports which key is in use, as
+/// `auth show` does. A call that does neither must not pay for a file read.
+fn reads_the_keys(leaf: &Classification) -> bool {
+    leaf.credentials.may_sign() || leaf.service == Service::Auth
 }
 
 impl ToolHost for CliHost {
-    async fn execute(&self, command: Command, group: Service) -> ToolOutcome {
-        // The async guard is held across the command's `.await` deliberately —
-        // that is the window being serialized — and released the moment it
-        // returns.
-        let _exec = if queues(group) {
-            Some(self.exec_lock.lock().await)
-        } else {
-            None
-        };
+    async fn execute(&self, command: Command, client: Option<McpClient>) -> ToolOutcome {
         // Reading config.toml is blocking file I/O. An unreadable file already
         // resolves to no stored key; a refresh that panicked fails the call
         // too, never falling back to the startup keys, which can be stale.
-        let refreshed = if signs(group) {
+        let refreshed = if reads_the_keys(&command.classification()) {
             let shared = Arc::clone(&self.ctx);
-            match tokio::task::spawn_blocking(move || shared.with_current_stored_keys()).await {
+            let refresh =
+                move || shared.with_current_stored_keys(&kraken_app::config::stored_keys());
+            match tokio::task::spawn_blocking(refresh).await {
                 Ok(refreshed) => Some(refreshed),
                 Err(error) => {
                     tracing::warn!(%error, "the stored-key refresh failed");
@@ -134,7 +112,10 @@ impl ToolHost for CliHost {
         } else {
             None
         };
-        let ctx = refreshed.as_ref().unwrap_or(self.ctx.as_ref());
+        let ctx = refreshed
+            .as_ref()
+            .unwrap_or(self.ctx.as_ref())
+            .for_tool_call(client);
         // Type-erased deliberately: the executor's future spans every leaf of
         // the command tree, and naming it here would bloat this crate's own
         // future for no gain; the `dyn` boundary keeps the seam one pointer wide.
@@ -143,7 +124,7 @@ impl ToolHost for CliHost {
                 dyn Future<Output = kraken_app::errors::Result<kraken_app::output::CommandOutput>>
                     + Send,
             >,
-        > = Box::pin(kraken_app::execute_command(ctx, command));
+        > = Box::pin(kraken_app::execute_command(&ctx, command));
         match executing.await {
             Ok(output) => ToolOutcome::Success(output.data),
             Err(e) => ToolOutcome::Failure(e.to_json_envelope()),
@@ -151,17 +132,17 @@ impl ToolHost for CliHost {
     }
 
     fn gate_mode(&self) -> GateMode {
-        resolve_gate_mode(&self.ctx)
+        gate_mode_of(kraken_app::active_ledger(&self.ctx).as_ref())
     }
 }
 
-/// The active workspace's gate mode. Only a paper workspace relaxes the
+/// The gate a resolved ledger calls for. Only a paper workspace relaxes the
 /// mode-routed trading verbs; anything else — no workspace, a live workspace,
-/// or a manifest that cannot be read — gates like the real account.
-fn resolve_gate_mode(ctx: &AppContext) -> GateMode {
-    match kraken_app::active_manifest(ctx) {
-        Ok(Some(m)) if m.mode == kraken_workspace::WorkspaceMode::Paper => GateMode::Paper,
-        _ => GateMode::Master,
+/// or a workspace that cannot be read — gates like the real account.
+fn gate_mode_of(ledger: std::result::Result<&Ledger, &KrakenError>) -> GateMode {
+    match ledger {
+        Ok(Ledger::Simulated(_)) => GateMode::Paper,
+        Ok(Ledger::Account(_) | Ledger::Allocation(_)) | Err(_) => GateMode::Master,
     }
 }
 
@@ -180,21 +161,24 @@ impl From<McpError> for KrakenError {
 mod tests {
     use super::*;
 
-    /// The exemption list, from the other side: every group the contract
-    /// declares queues except the ones named here. A group added to the
-    /// exemption fails this test, which is the moment to check that it
-    /// really opens no local file.
-    #[test]
-    fn only_market_data_skips_the_queue() {
-        let exempt: Vec<Service> = Service::all().filter(|group| !queues(*group)).collect();
-        assert_eq!(exempt, vec![Service::Market]);
+    fn leaf(tool: &str) -> Classification {
+        Surface::shared()
+            .command(tool, serde_json::Map::new())
+            .expect("callable with no arguments")
+            .classification()
     }
 
-    /// A group exempted here signs with the keys of the server's first call,
-    /// which a later `auth switch` or `auth login` makes stale.
+    /// Signs only in a live workspace, yet a key rotated mid-session must
+    /// still be the one it signs with there.
     #[test]
-    fn only_market_data_skips_the_key_refresh() {
-        let exempt: Vec<Service> = Service::all().filter(|group| !signs(*group)).collect();
-        assert_eq!(exempt, vec![Service::Market]);
+    fn a_workspace_read_reads_the_keys_again() {
+        assert!(reads_the_keys(&leaf("kraken_workspace_status")));
+    }
+
+    /// It never signs, but it reports which key is in use, which must be the
+    /// one on disk now.
+    #[test]
+    fn auth_show_reads_the_keys_again() {
+        assert!(reads_the_keys(&leaf("kraken_auth_show")));
     }
 }

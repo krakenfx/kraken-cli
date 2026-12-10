@@ -1,5 +1,6 @@
 //! `kraken subaccount`.
 
+use crate::value_types::AssetClass;
 use clap::Subcommand;
 
 /// The `subaccount` family: creating subaccounts and moving funds between
@@ -26,7 +27,7 @@ pub struct Transfer {
     /// Asset to transfer.
     pub asset: String,
     /// Amount to transfer.
-    pub amount: String,
+    pub amount: kraken_types::Amount,
     /// IIBAN of the source account.
     #[arg(long)]
     pub from: String,
@@ -35,7 +36,7 @@ pub struct Transfer {
     pub to: String,
     /// Asset class (currency or tokenized_asset for xstocks).
     #[arg(long)]
-    pub asset_class: Option<String>,
+    pub asset_class: Option<AssetClass>,
 }
 
 crate::tools! {

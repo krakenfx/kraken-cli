@@ -7,10 +7,10 @@
 //! (cells byte-equal to `lab score`, failures as named error columns) over
 //! real fixture runs on disk.
 
-use super::common::{config_dir_in, kraken_in};
-use kraken_paper::{
+use super::common::{PAPER_FEE_ARGS, config_dir_in, kraken_in};
+use kraken_paper::spot::{
     AccountEvent, CommandEntry,
-    account::{AccountRecord, Origin, RECORD_VERSION},
+    account::{AccountRecord, Origin},
 };
 use kraken_session::{
     manifest::{SessionOutcome, SessionWindow},
@@ -251,13 +251,16 @@ fn lab_compare_cells_are_byte_equal_to_lab_score_and_failures_are_named_columns(
     assert_eq!(run["verdict"]["pass"], true);
 
     // Acceptance: an unscoreable run is a named error column, never an
-    // omission — and it never counts toward pass_count.
+    // omission — and it never counts toward pass_count. An aborted run can
+    // never be stopped, so its column must not say to stop it.
     let failed = &compare["sessions"][1];
     assert_eq!(failed["session"], "s2");
     assert!(
-        failed["error"].as_str().is_some_and(
-            |error| error.starts_with("validation:") && error.contains("no final summary")
-        ),
+        failed["error"]
+            .as_str()
+            .is_some_and(|error| error.starts_with("validation:")
+                && error.contains("was aborted")
+                && !error.contains("session stop")),
         "got: {failed}"
     );
     assert!(failed.get("verdict").is_none());
@@ -302,6 +305,7 @@ fn write_run(base: &Path, experiment: &str, ordinal: u32, stopped: bool) {
             ended_at: "2026-01-01T00:30:00Z".parse().unwrap(),
             final_value: dec!(9_999.9974),
             pnl: dec!(-0.0026),
+            reconciled: None,
         });
     }
     let mut run = manifest;
@@ -353,18 +357,17 @@ fn write_run(base: &Path, experiment: &str, ordinal: u32, stopped: bool) {
     file.write_all(lines.as_bytes()).unwrap();
 }
 
-/// The journal marker a `run start`/`run stop` appends.
+/// The journal marker a `session start`/`session stop` appends.
 fn marker_record(name: &str, run: &str, ts: &str) -> AccountRecord {
-    AccountRecord {
-        v: RECORD_VERSION,
-        ts: ts.parse().unwrap(),
-        origin: Origin::Cli,
-        event: AccountEvent::Command(CommandEntry {
+    AccountRecord::new(
+        ts.parse().unwrap(),
+        Origin::Cli,
+        AccountEvent::Command(CommandEntry {
             name: name.to_string(),
             session: Some(run.to_string()),
             ..CommandEntry::default()
         }),
-    }
+    )
 }
 
 #[test]
@@ -573,11 +576,11 @@ fn lab_curve_of_a_partial_journal_is_refused() {
         .unwrap()
         .lines()
         .map(|line| {
-            if line.contains("\"event\":\"order_filled\"") {
-                line.replacen("\"v\":1", "\"v\":99", 1)
-            } else {
-                line.to_string()
+            let mut record: serde_json::Value = serde_json::from_str(line).unwrap();
+            if record["event"] == "order_filled" {
+                record["v"] = 99.into();
             }
+            record.to_string()
         })
         .collect();
     std::fs::write(&journal, format!("{}\n", rewritten.join("\n"))).unwrap();
@@ -603,6 +606,128 @@ fn lab_curve_of_an_unstopped_session_is_refused() {
         .code(1)
         .stdout(predicate::str::contains("\"error\":\"validation\""))
         .stdout(predicate::str::contains("aborted"));
+}
+
+/// Regression: a recording session's column showed the tape reader's `io`
+/// error instead of the cue to stop it.
+#[test]
+fn lab_compare_tells_a_recording_session_to_stop() {
+    let home = tempfile::tempdir().unwrap();
+    let base = config_dir_in(&home);
+    freeze(&home, "cmp-live");
+    write_run(&base, "cmp-live", 1, false);
+    let _recorder = kraken_recording::FileLock::acquire(
+        &session_dir(&base, 1).join("tape.jsonl"),
+        "test recorder",
+    )
+    .unwrap();
+
+    let out = kraken_in(&home)
+        .args(["lab", "compare", "cmp-live", "-o", "json"])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    let compare: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    let error = compare["sessions"][0]["error"].as_str().unwrap();
+    assert!(error.starts_with("validation:"), "{error}");
+    assert!(error.contains("is still recording"), "{error}");
+}
+
+/// Regression: `session stop` sealed a crashed plan run, and `lab next` then
+/// counted it as the plan's completed session.
+#[test]
+fn an_aborted_plan_run_cannot_be_stopped_into_its_plan_slot() {
+    let home = tempfile::tempdir().unwrap();
+    kraken_in(&home)
+        .args([
+            "workspace",
+            "create",
+            "w",
+            "--capital",
+            "10000",
+            "--mode",
+            "paper",
+            "-o",
+            "json",
+        ])
+        .args(PAPER_FEE_ARGS)
+        .assert()
+        .success();
+    new_crash_plan(&home, &["--workspace", "w"]);
+    write_run(
+        &config_dir_in(&home).join("workspaces").join("w"),
+        "crash",
+        1,
+        false,
+    );
+
+    kraken_in(&home)
+        .args([
+            "--workspace",
+            "w",
+            "session",
+            "stop",
+            "--session",
+            "s1",
+            "-o",
+            "json",
+        ])
+        .assert()
+        .failure()
+        .code(1)
+        .stdout(predicate::str::contains("\"error\":\"validation\""))
+        .stdout(predicate::str::contains("was aborted"));
+
+    let out = kraken_in(&home)
+        .args(["--workspace", "w", "lab", "next", "crash", "-o", "json"])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    let next: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(next["state"], "start", "{next}");
+}
+
+/// Bob !173: on the real account the stop is what pulls the venue's fills into
+/// the journal, so a crashed plan run there still stops.
+#[test]
+fn an_aborted_plan_run_on_the_real_account_still_stops_and_heals() {
+    let home = tempfile::tempdir().unwrap();
+    new_crash_plan(&home, &[]);
+    write_run(&config_dir_in(&home), "crash", 1, false);
+
+    let out = kraken_in(&home)
+        .env_remove("KRAKEN_API_KEY")
+        .env_remove("KRAKEN_API_SECRET")
+        .args(["session", "stop", "--session", "s1", "-o", "json"])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    let stopped: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(stopped["status"], "stopped", "{stopped}");
+    // No key here, so the heal is attempted and reports why it could not run.
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("venue history unavailable"), "{stderr}");
+}
+
+/// `lab new crash` with a one-session live plan, in the scope `scope` names.
+fn new_crash_plan(home: &tempfile::TempDir, scope: &[&str]) {
+    kraken_in(home)
+        .args(scope)
+        .args([
+            "lab",
+            "new",
+            "crash",
+            "--hypothesis",
+            "a crashed run is no evidence",
+            "--min-fills",
+            "1",
+            "--session",
+            "live:1h",
+            "-o",
+            "json",
+        ])
+        .assert()
+        .success();
 }
 
 #[test]

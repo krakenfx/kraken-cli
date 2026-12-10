@@ -73,8 +73,14 @@ the environment.
 | websocket (public)  | None                                                                                        |
 | websocket (private) | Same as account + trade                                                                     |
 | futures             | Access Futures Markets, Create & Modify Orders, Cancel/Close Orders                         |
-| paper               | None (local simulation)                                                                     |
+| paper               | Spot Query Funds for `--fee-rates-from` on init/reset. Paper fills need no key.             |
 | futures paper       | None (local simulation)                                                                     |
+
+A live base-volume `order buy|sell --validate` reads the account's fee rates for
+its `cost` block. Without Query Funds, the receipt keeps Kraken's verdict and
+carries `cost_unavailable: "auth"`. A live `order buy --spend` needs those rates
+to size the order, including for validation. Both it and `fees --spend` outside
+a paper workspace return `auth` if the key lacks Query Funds.
 
 ## Invocation Pattern
 
@@ -89,8 +95,10 @@ Rules:
 - Always pass `-o json` for structured output.
 - Redirect stderr: `2>/dev/null` or `2>debug.log`. Diagnostics there are
   structured JSON (JSONL), off by default bar warnings/errors; enable detail
-  with `-v` or `RUST_LOG`. A few notes, such as the live-order banner, are plain
-  text, so do not parse stderr as strict JSONL.
+  with `-v` or `RUST_LOG`. The live-order warning is a `kraken::real_money` log
+  event in the configured format (JSON by default), but a few notes, such as the
+  live workspace briefing a prompt shows, are plain text, so do not parse stderr
+  as strict JSONL.
 - stdout contains only valid JSON (success) or a JSON error envelope (runtime
   failure).
 - Exit code 0 = success, 1 = runtime failure with a JSON envelope on stdout, 2 =
@@ -114,18 +122,27 @@ kraken open-orders -o json
 # Trading
 kraken order buy BTCUSD 0.001 --type limit --price 50000 -o json
 kraken order cancel TXID123 -o json
+```
 
-# Spot paper trading (no auth)
-kraken workspace create sandbox --capital 10000 --mode paper -o json
-export KRAKEN_WORKSPACE=sandbox
-kraken paper buy BTCUSD 0.01 -o json
-kraken workspace status sandbox -o json
+Spot paper trading with local fee rates (no auth):
 
-# Futures paper trading (no auth; runs outside a workspace)
+```bash
+kraken workspace create sandbox --capital 10000 --mode paper --fee-rate "$PAPER_FEE_RATE" -o json && {
+  export KRAKEN_WORKSPACE=sandbox
+  kraken paper buy BTCUSD 0.01 -o json
+  kraken workspace status sandbox -o json
+}
+```
+
+Futures paper trading runs outside a workspace. Set `FUTURES_PAPER_FEE_RATE` to
+the Futures fee fraction to simulate.
+
+```bash
 unset KRAKEN_WORKSPACE
-kraken futures paper init --balance 10000 -o json
-kraken futures paper buy PF_XBTUSD 1 --leverage 10 --type market -o json
-kraken futures paper positions -o json
+kraken futures paper init --fee-rate "$FUTURES_PAPER_FEE_RATE" --balance 10000 -o json && {
+  kraken futures paper buy PF_XBTUSD 1 --leverage 10 --type market -o json
+  kraken futures paper positions -o json
+}
 ```
 
 ## Asset Classes
@@ -258,18 +275,22 @@ tapes, which hold frames only. `futures ws` emits no marker.
 
 Route on the `error` field, not on message strings.
 
-| Category     | Retryable | Agent action                                                                                                                                                                                                                                                  |
-| ------------ | --------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `api`        | No        | Fix parameters. Do not retry same request.                                                                                                                                                                                                                    |
-| `auth`       | No        | Re-authenticate. Check KRAKEN_API_KEY and KRAKEN_API_SECRET.                                                                                                                                                                                                  |
-| `network`    | Yes       | Exponential backoff, max 5 retries, starting at 1s. If `verify_first` is `true`, the order or transfer may have executed: check its state before any retry.                                                                                                   |
-| `rate_limit` | Yes       | Error returned immediately (no CLI retry). Includes `suggestion` (tier-specific guidance), `docs_url` (Kraken documentation link), and `retryable` flag. Read `suggestion` and `docs_url` to understand the limit and adapt your strategy.                    |
-| `validation` | No        | Fix input. Check types, required fields, allowed values.                                                                                                                                                                                                      |
-| `config`     | No        | Check config file or environment variables.                                                                                                                                                                                                                   |
-| `websocket`  | Yes       | Spot streams reconnect (backoff capped at 30s, jittered) until interrupted and drop a twice-rejected subscription; `futures ws` stops after 12 consecutive failed reconnects. One-shot calls never retry: if `verify_first` is true, check order state first. |
-| `io`         | No        | Check file paths and permissions.                                                                                                                                                                                                                             |
-| `timeout`    | Yes       | A wait ran out: `session stop` on a recorder's lock, a WebSocket token request, or an unfinished browser sign-in. Re-run; if `session stop` repeats it, check `kraken session show`.                                                                          |
-| `parse`      | No        | Log raw response. Possible API maintenance.                                                                                                                                                                                                                   |
+| Category     | Retryable | Agent action                                                                                                                                                                                                                                                                                                                                                                                                                           |
+| ------------ | --------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `api`        | If marked | If `verify_first` is true, check the write before retrying. For a read with `retryable: true`, use backoff. For `non_ecp`, stop and show the message. Do not retry or change the pair. For `margin_pool_unavailable`, wait and resend unchanged. For other known codes, follow `kraken-error-recovery`. For an unclassified refusal, correct the request before resending.                                                             |
+| `auth`       | No        | Re-authenticate. Check KRAKEN_API_KEY and KRAKEN_API_SECRET. If `verify_first` is `true`, an order or cancel may have executed: check its state before any retry.                                                                                                                                                                                                                                                                      |
+| `network`    | Yes       | Exponential backoff, max 5 retries, starting at 1s. If `verify_first` is `true`, the order or transfer may have executed: check its state before any retry.                                                                                                                                                                                                                                                                            |
+| `rate_limit` | If marked | The CLI returns the error immediately. If `verify_first` is true, the write may have executed. The `suggestion` asks you to check its state and `retryable` is false. Otherwise use `suggestion` and `docs_url` for tier-specific guidance.                                                                                                                                                                                            |
+| `validation` | No        | Fix input. Check types, required fields, allowed values.                                                                                                                                                                                                                                                                                                                                                                               |
+| `config`     | No        | Check config file or environment variables.                                                                                                                                                                                                                                                                                                                                                                                            |
+| `websocket`  | Yes       | Spot streams reconnect (backoff capped at 30s, jittered) up to 12 times in a row without a stable 60s session, then stop with this error (`auth` if the key was rejected or the sign-in key expired, `rate_limit` if the token mint was throttled), and drop a twice-rejected subscription; `futures ws` stops after 12 consecutive failed reconnects. One-shot calls never retry: if `verify_first` is true, check order state first. |
+| `io`         | No        | Check file paths and permissions.                                                                                                                                                                                                                                                                                                                                                                                                      |
+| `timeout`    | Yes       | A wait ran out: `session stop` on a recorder's lock, a WebSocket token request, or an unfinished browser sign-in. Re-run; if `session stop` repeats it, check `kraken session show`.                                                                                                                                                                                                                                                   |
+| `parse`      | No        | Log raw response. Possible API maintenance.                                                                                                                                                                                                                                                                                                                                                                                            |
+
+An order rejection can carry `code`: route on it when it is present.
+`code_fields` in `agents/error-catalog.json` lists each code, its fields and
+which commands add them.
 
 ### Error handling pattern
 
@@ -322,17 +343,16 @@ The CLI does not pre-throttle or retry rate-limited requests. The Kraken API
 server enforces rate limits, and the CLI returns the error immediately with
 structured fields that agents should read:
 
-- `suggestion`: specific guidance including tier limits, per-endpoint costs, and
-  recommended alternatives
+- `suggestion` gives the next action. For a confirmed rate limit, it describes
+  the limit and how to adapt.
 - `docs_url`: link to the relevant Kraken rate limit documentation
-- `retryable`: `true` for all rate limit errors (the agent decides whether and
-  when to retry)
+- `retryable` is true unless `verify_first` is true. An uncertain write may have
+  executed, so `retryable` is false and `suggestion` asks you to check its state
+  before any retry.
 
 ### Kraken rate limit systems
 
-Kraken enforces multiple independent rate limit systems. The `suggestion` field
-in rate limit errors describes which system was triggered and its parameters.
-For full documentation:
+Kraken enforces multiple independent rate limit systems. For full documentation:
 
 - **Spot REST counter**:
   [docs.kraken.com/api/docs/guides/spot-rest-ratelimits](https://docs.kraken.com/api/docs/guides/spot-rest-ratelimits/)
@@ -354,61 +374,77 @@ For full documentation:
 
 ## Paper Trading
 
-Two independent paper engines cover spot and futures. No API keys, no account,
-no real money. Both use live Kraken prices.
+The Spot and Futures paper engines simulate fills at public Kraken prices.
+Neither needs an account to trade. On Spot, `--fee-rates-from PAIR` on
+`workspace create` or `workspace reset` (also `paper init` or `paper reset`)
+signs a `TradeVolume` read with a Spot key that has Query Funds.
 
 ### Spot Paper
 
 ```bash
-kraken workspace create sandbox --capital 10000 --mode paper --slippage-rate 0.001 -o json   # Create AND fund the account
-export KRAKEN_WORKSPACE=sandbox
-kraken paper buy BTCUSD 0.01 -o json        # Market buy
-kraken paper sell BTCUSD 0.005 --type limit --price 70000 -o json  # Limit sell
-kraken workspace status -o json             # Check portfolio
-kraken paper orders -o json                 # Check open orders
-kraken paper history -o json                # Trade history
-kraken workspace reset -o json --yes        # Return to starting capital (dangerous: confirm with the user first)
+kraken workspace create sandbox --capital 10000 --mode paper --fee-rate "$PAPER_FEE_RATE" --slippage-rate 0.001 -o json && {  # Create AND fund the account
+  export KRAKEN_WORKSPACE=sandbox
+  kraken paper buy BTCUSD 0.01 -o json        # Market buy
+  kraken paper sell BTCUSD 0.005 --type limit --price 70000 -o json  # Limit sell
+  kraken workspace status -o json             # Check portfolio
+  kraken paper orders -o json                 # Check open orders
+  kraken paper history -o json                # Trade history
+  kraken workspace reset -o json --yes        # Return to starting capital (dangerous: confirm with the user first)
+}
 ```
 
 Switch between paper and live by changing the prefix: `kraken paper buy` vs
 `kraken order buy`. `paper buy` defaults to a market order and `order buy` to a
 limit order, so pass `--type` explicitly.
 
-A 0.26% taker fee is applied to all fills (Kraken Starter tier default,
-configurable with `--fee-rate`). Optional slippage simulation is available via
-`--slippage-rate` (default 0.0). Market buys fill at
-`ask * (1 + slippage_rate)`, sells at `bid * (1 - slippage_rate)`. A limit order
-rests even when it is marketable, and fills at its limit price once the live
-market crosses it, checked when the next paper command syncs. Use
-`kraken workspace status -o json` to check current fee and slippage rates;
-`paper init/reset/status/balance` remain as aliases of the workspace commands.
+A resting limit order pays the workspace’s maker rate. A market or crossing
+limit order pays its taker rate. Set both rates at creation, supply one flat
+`--fee-rate`, or copy the account rates with `--fee-rates-from <PAIR>`. Optional
+slippage simulation is available via `--slippage-rate` (default 0.0). Market
+buys fill at `ask * (1 + slippage_rate)`, sells at `bid * (1 - slippage_rate)`.
+A limit order that the market already crosses fills at once at that market-order
+price, but never past its limit. Any other limit order rests and fills at its
+limit price once the live market crosses it, checked when the next paper command
+syncs. Use `kraken workspace status -o json` to check current fee and slippage
+rates; `paper init/reset/status/balance` remain as aliases of the workspace
+commands.
 
 ### Futures Paper
 
 Near-parity with live `kraken futures order` commands. Supports all 8 order
 types, leverage/margin tracking, position aggregation/netting, liquidation
 simulation, and funding rate accrual. Known differences: single-ID
-`order-status`, post-only orders are cancelled rather than queued, and fills use
-the bid/ask snapshot with no depth-based slippage. Only IOC orders fill
-partially: the size the book covers at the limit price fills, and the rest is
-cancelled.
+`order-status`, a resting limit or post-only fills as soon as the market reaches
+its price, with no maker queue priority, and fills use the bid/ask snapshot with
+no depth-based slippage. An IOC or FOK fills at the best bid/ask but never past
+its limit. A post-only is refused at or through the last trade (else the mark)
+as well as the touch, even where live Kraken would rest it, because paper would
+fill it there at once; `edit-order` changing its price checks the same. An order
+that adds to an open position is margined at that position's leverage, which the
+order's `--leverage` and a later `set-leverage` do not change; a resting add-on
+holds margin at the lower of the two leverages until it fills, in case the
+position closes first. Only IOC and reduce-only orders fill in part: an IOC
+takes the book depth available at the limit price and cancels the rest, and a
+reduce-only order fills at most the position left.
 
 Futures paper keeps one account outside every workspace. With `KRAKEN_WORKSPACE`
 set, it refuses everything except its reads (`balance`, `status`, `orders`,
-`order-status`, `positions`, `fills`), so unset it first.
+`order-status`, `positions`, `fills`), so unset it first. Set
+`FUTURES_PAPER_FEE_RATE` to the Futures fee fraction to simulate.
 
 ```bash
 unset KRAKEN_WORKSPACE                                                         # Futures paper runs outside a workspace
-kraken futures paper init --balance 10000 -o json                              # Create account
-kraken futures paper buy PF_XBTUSD 1 --leverage 10 --type market -o json      # Market long
-kraken futures paper sell PF_ETHUSD 5 --leverage 20 --type market -o json     # Market short
-kraken futures paper buy PF_XBTUSD 1 --leverage 10 --type limit --price 50000 -o json  # Limit long
-kraken futures paper sell PF_XBTUSD 1 --leverage 10 --type stop --stop-price 48000 --trigger-signal mark -o json  # Stop order
-kraken futures paper positions -o json                                         # Open positions
-kraken futures paper balance -o json                                           # Margin state
-kraken futures paper fills -o json                                             # Fill history
-kraken futures paper status -o json                                            # Account summary
-kraken futures paper reset -o json                                             # Reset account
+kraken futures paper init --fee-rate "$FUTURES_PAPER_FEE_RATE" --balance 10000 -o json && {  # Create account
+  kraken futures paper buy PF_XBTUSD 1 --leverage 10 --type market -o json      # Market long
+  kraken futures paper sell PF_ETHUSD 5 --leverage 20 --type market -o json     # Market short
+  kraken futures paper buy PF_XBTUSD 1 --leverage 10 --type limit --price 50000 -o json  # Limit long
+  kraken futures paper sell PF_XBTUSD 1 --leverage 10 --type stop --stop-price 48000 --trigger-signal mark -o json  # Stop order
+  kraken futures paper positions -o json                                         # Open positions
+  kraken futures paper balance -o json                                           # Margin state
+  kraken futures paper fills -o json                                             # Fill history
+  kraken futures paper status -o json                                            # Account summary
+  kraken futures paper reset -o json                                             # Reset account
+}
 ```
 
 The order verbs map from `kraken futures paper buy` to
@@ -445,7 +481,19 @@ includes `stdout`):
 - One writer per tape: a second `record` on the same tape exits 1 with a
   `validation` envelope (`tape '<path>' is in use by another process`). Readers
   coexist; `kraken tape list -o json` reports `in_use` and `state` per backend.
-- Re-recording an existing tape appends to it and extends its window.
+- Re-recording an existing tape appends to it and extends its window, in the
+  `--to` backends only.
+  `{"event":"record","type":"backends_left_behind","ref":"tape:<name>","backends":[...]}`
+  names any other backend the tape holds, which stays at its last window.
+- A stream that spends its reconnect budget (12 attempts in a row without a
+  stable 60s session) exits 1 with `websocket`, `auth` for a rejected or expired
+  key, or `rate_limit` for a throttled token mint. Run `record` and `streamd`
+  under a supervisor that restarts them. A live `session start` that gave up
+  ends aborted. Outside a lab plan, `kraken session stop` seals it, with the
+  stop time as the window end, not the give-up time. In a paper workspace, a
+  session started with `--experiment` is refused with `validation` instead, so a
+  crashed run never counts as evidence: start a fresh run. On the real account
+  or a live workspace it still stops, to reconcile the venue's fills.
 
 Add `--monitor` to `ws`, `streamd`, or `record` for reliability diagnostics as
 stderr JSONL, routable by `type`: periodic `health` (connection status,
@@ -463,8 +511,8 @@ the interactive loop.
 
 | Group         | Auth  | Commands | Description                                                                                                                                     |
 | ------------- | ----- | -------- | ----------------------------------------------------------------------------------------------------------------------------------------------- |
-| market        | No    | 11       | Public market data plus the local tape-library catalog                                                                                          |
-| account       | Yes   | 18       | Balances, orders, trades, ledgers, positions, export, L3 orderbook                                                                              |
+| market        | No    | 12       | Public market data plus the local tape-library catalog                                                                                          |
+| account       | Yes   | 20       | Balances, orders, trades, ledgers, positions, fees, export, L3 orderbook                                                                        |
 | trade         | Yes   | 9        | Order placement, amendment, cancellation (spot, xStocks, forex)                                                                                 |
 | funding       | Yes   | 10       | Deposits, withdrawals, wallet transfers                                                                                                         |
 | earn          | Yes   | 6        | Staking strategies, allocations                                                                                                                 |
@@ -473,8 +521,8 @@ the interactive loop.
 | futures-paper | No    | 17       | Futures paper trading: all 8 order types, leverage, margin, liquidation                                                                         |
 | futures-ws    | Mixed | 9        | Futures WebSocket streaming                                                                                                                     |
 | websocket     | Mixed | 17       | Spot WebSocket v2 streaming and request/response                                                                                                |
-| paper         | No    | 17       | Spot paper trading simulation, P&L explanation, and the Autoresearch Lab                                                                        |
-| workspace     | No    | 25       | Strategy workspaces, recorded sessions, recipes, and extension scaffolds: isolated accounts, session windows, decision logs, reports, promotion |
+| paper         | Mixed | 17       | Spot paper trading simulation, P&L explanation, and the Autoresearch Lab                                                                        |
+| workspace     | Mixed | 25       | Strategy workspaces, recorded sessions, recipes, and extension scaffolds: isolated accounts, session windows, decision logs, reports, promotion |
 | feedback      | No    | 1        | Product feedback upload to Kraken                                                                                                               |
 | auth          | No    | 6        | Browser sign-in and credential management (login, set, show, switch, test, reset)                                                               |
 | utility       | No    | 1        | Interactive setup (the REPL is the `kraken-shell` binary)                                                                                       |
@@ -488,7 +536,7 @@ of `kraken` and is not in the catalog.
 
 ## Dangerous Commands
 
-The catalog marks 43 commands as `dangerous: true`. Four of them
+The catalog marks 46 commands as `dangerous: true`. Four of them
 (`order buy/sell/cancel/cancel-all`) also carry `paper_safe: true` — inside a
 paper workspace (KRAKEN_WORKSPACE set to a paper account) they execute simulated
 fills and need no confirmation; against the real account they stay gated. These
@@ -506,14 +554,14 @@ Common dangerous command groups:
 | Group        | Commands                                                                                                                                                                                                                                                                    |
 | ------------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | Spot orders  | `order buy`, `order sell`, `order batch`, `order amend`, `order edit`, `order cancel`, `order cancel-batch`, `order cancel-all`, `order cancel-after`                                                                                                                       |
-| Funding      | `withdraw`, `withdrawal cancel`, `wallet-transfer`                                                                                                                                                                                                                          |
+| Funding      | `withdraw`, `withdrawal cancel`, `wallet-transfer`, `deposit addresses`                                                                                                                                                                                                     |
 | Earn         | `earn allocate`, `earn deallocate`                                                                                                                                                                                                                                          |
 | Subaccounts  | `subaccount transfer`, `subaccount create`                                                                                                                                                                                                                                  |
 | Futures      | `futures order buy/sell`, `futures edit-order`, `futures cancel`, `futures cancel-all`, `futures cancel-after`, `futures batch-order`, `futures transfer`, `futures wallet-transfer`, `futures set-subaccount-status`, `futures set-leverage`, `futures set-pnl-preference` |
-| Account data | `export-retrieve`, `export-delete`                                                                                                                                                                                                                                          |
+| Account data | `export-report`, `export-retrieve`, `export-delete`                                                                                                                                                                                                                         |
 | WebSocket    | `ws add-order`, `ws amend-order`, `ws cancel-order`, `ws cancel-all`, `ws cancel-after`, `ws batch-add`, `ws batch-cancel`                                                                                                                                                  |
 | Workspaces   | `workspace promote`, `workspace reset`, `paper reset`                                                                                                                                                                                                                       |
-| Credentials  | `auth login`, `auth switch`, `auth reset`                                                                                                                                                                                                                                   |
+| Credentials  | `auth login`, `auth set`, `auth switch`, `auth reset`                                                                                                                                                                                                                       |
 
 ### Agent Autonomy Levels
 
@@ -522,7 +570,7 @@ Traders can give agents increasing levels of control:
 | Level         | Agent capability                             | API key scope          |
 | ------------- | -------------------------------------------- | ---------------------- |
 | Read-only     | Market data and account queries              | Query permissions only |
-| Paper trading | Strategy testing with live prices            | No key needed          |
+| Paper trading | Strategy testing with live prices            | No key for fills       |
 | Supervised    | Trades with human confirmation on each order | Trade permissions      |
 | Autonomous    | Trades independently, no human in the loop   | Trade permissions      |
 | Full control  | Trades and moves funds                       | All permissions        |
@@ -530,7 +578,7 @@ Traders can give agents increasing levels of control:
 The CLI supports all levels today. The trader controls the boundary by choosing
 which API key permissions to grant. Placing an order never prompts: `--yes` only
 skips the confirmations on cancel-all, withdrawals and transfers, earn allocate
-and deallocate, workspace reset and promote, and the live forms of
+and deallocate, workspace reset and promote, `auth reset`, and the live forms of
 `workspace create` and `recipe run`. Per-order approval is the agent's job, or
 the MCP server's in guarded mode. See `skills/kraken-autonomy-levels/SKILL.md`
 for the full progression guide with safeguards at each level.
@@ -583,10 +631,12 @@ import json
 with open("agents/tool-catalog.json") as f:
     catalog = json.load(f)
 
-# All 188 commands, each callable one with a generated argument schema
+# All 191 commands, each callable one with a generated argument schema
 commands = catalog["commands"]
 
-# Filter to safe public commands: `credentials` is "none", "spot", or "futures".
+# Filter to safe public commands: `credentials` is "none", "spot",
+# "spot_when_live" (signs for the real account, a live workspace, a workspace
+# going live, or a paper workspace copying the account's Spot fees), or "futures".
 # `local_or_live` commands reach the real account when one argument is set, so
 # check their arguments on every call instead.
 safe = [
@@ -616,7 +666,8 @@ Security note:
 kraken-mcp
 
 # All services, guarded mode: dangerous calls need approval through MCP
-# elicitation, or acknowledged=true from the model where the client has none
+# elicitation, or, where the client has none, acknowledged=true sent only after
+# the user approved the exact call
 kraken-mcp -s all
 
 # Autonomous mode: all services, no per-call dangerous confirmation
@@ -647,11 +698,12 @@ shows "Failed to connect", use the full path from `command -v kraken-mcp` as
 `futures`, `futures-paper`, `funding`, `earn`, `auth`, `subaccount`, `feedback`,
 or `all`. Default exposed groups are `market,account,paper,workspace,feedback`.
 
-**Tool results.** `structuredContent` is always a JSON object. When a command's
-output is an array or a scalar (for example `deposit status`), it arrives as
-`{"result": <output>}`; the text block carries the output unchanged, as
-`-o json` prints it. A failed call returns the CLI's error envelope,
-`verify_first` included.
+**Tool results.** Successful calls return a JSON object in `structuredContent`.
+When a command's output is an array or a scalar (for example `deposit status`),
+it arrives as `{"result": <output>}`. When present, the text block carries the
+CLI JSON. When `isError` is true, parse the CLI error envelope from
+`content[0].text`. If `verify_first` is true, check the order or transfer state
+before retrying.
 
 **Streaming commands are CLI-only.** `session start` (and bare
 `kraken playground`, its demo composition), `record`, `replay`, the `streamd`
@@ -671,12 +723,17 @@ line for the handle.
 - Dangerous tools are annotated with `destructive_hint: true` and include
   `[DANGEROUS: requires human confirmation]` in the description.
 - In guarded mode (default), a dangerous call is put to the operator through MCP
-  elicitation; it runs only on approval. A client that declared no elicitation
-  capability must include `acknowledged=true` in the arguments instead — that
-  argument is the model's own word, so it stands in only where there is nobody
-  to ask.
+  elicitation; it runs only on approval. Without an approval prompt, show the
+  user the exact call and its arguments, and send `acknowledged: true` only
+  after they approve it. The argument stands in for the user's answer, so it
+  must carry one.
 - In autonomous mode (`--allow-dangerous`), the per-call confirmation is
   disabled.
+- A tool call reads a local file it names only when the server was started with
+  `--allow-local-files`, and then only a regular file. Otherwise `@path` on
+  `kraken_futures_batch_order` and `kraken_futures_paper_batch_order`, and the
+  `kraken_order_batch` file, return `validation`: pass a futures batch as inline
+  JSON. `kraken_order_batch` has no inline form, so it needs the flag.
 - `auth login`, `auth set`, `auth switch` and `auth reset` are excluded from MCP
   registration because they rely on a browser sign-in, secret input or local
   credential changes, all unsuitable for MCP's stateless tool-call model.
@@ -710,12 +767,14 @@ line for the handle.
 | `KRAKEN_FUTURES_WS_URL`     | No                            | Override Futures WebSocket URL       |
 | `KRAKEN_FEEDBACK_ENDPOINT`  | No                            | Override feedback upload URL         |
 | `KRAKEN_LOG_FORMAT`         | No                            | stderr log format (default `json`)   |
+| `KRAKEN_NO_ATTRIBUTION`     | No                            | Send no command attribution headers  |
+| `KRAKEN_NO_UPDATE_CHECK`    | No                            | Disable the weekly GitHub check      |
 
 ## Machine-Readable Resources
 
 | File                        | Format   | Description                                                               |
 | --------------------------- | -------- | ------------------------------------------------------------------------- |
-| `agents/tool-catalog.json`  | JSON     | All 188 commands with generated argument schemas, types, and safety flags |
+| `agents/tool-catalog.json`  | JSON     | All 191 commands with generated argument schemas, types, and safety flags |
 | `agents/error-catalog.json` | JSON     | 10 error categories with retry guidance                                   |
 | `agents/examples/`          | Shell    | Runnable workflow examples                                                |
 | `skills/`                   | SKILL.md | Goal-oriented workflow skills for agents                                  |

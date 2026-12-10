@@ -9,7 +9,7 @@ resolver = "3"
 
 [workspace.package]
 edition = "2024"
-version = "0.5.1"
+version = "0.6.0"
 # Deliberate floor: bumped manually to current stable. Gated by `just msrv`,
 # which reads the version from here alone.
 license      = "MIT"
@@ -19,63 +19,75 @@ rust-version = "1.97"
 [workspace.dependencies]
 base64       = "0.23.1"
 chrono       = { version = "0.4.45", features = ["serde"] }
-clap         = { version = "4.6.7", features = ["derive"] }
+clap         = { version = "4.6.10", features = ["derive"] }
 dirs         = "7.0.0"
-duckdb       = { version = "1.10506.1", features = ["bundled"] }
+duckdb       = { version = "1.20001.0", features = ["bundled"] }
 futures-util = "0.3.34"
 # OS randomness for PKCE verifiers and OAuth state; already in the lockfile via
 # uuid and tempfile.
-getrandom        = "0.4.3"
-humantime        = "2.4.0"
-insta            = { version = "1.49.0", features = ["json"] }
-kraken-app       = { path = "crates/kraken-app" }
-kraken-auth      = { path = "crates/kraken-auth" }
-kraken-cli       = { path = "crates/kraken-cli" }
-kraken-contract  = { path = "crates/kraken-contract" }
-kraken-core      = { path = "crates/kraken-core" }
-kraken-lab       = { path = "crates/kraken-lab" }
-kraken-mcp       = { path = "crates/kraken-mcp" }
-kraken-paper     = { path = "crates/kraken-paper" }
-kraken-recipe    = { path = "crates/kraken-recipe" }
-kraken-recording = { path = "crates/kraken-recording" }
-kraken-replay    = { path = "crates/kraken-replay" }
-kraken-rest      = { path = "crates/kraken-rest" }
-kraken-session   = { path = "crates/kraken-session" }
-kraken-shell     = { path = "crates/kraken-shell" }
-kraken-workspace = { path = "crates/kraken-workspace" }
-kraken-ws        = { path = "crates/kraken-ws" }
-proptest         = "1.12.0"
-reqwest          = { version = "0.13.5", default-features = false, features = ["rustls"] }
+getrandom          = "0.4.3"
+humantime          = "2.4.0"
+insta              = "1.49.0"
+kraken-app         = { path = "crates/kraken-app" }
+kraken-attribution = { path = "crates/kraken-attribution" }
+kraken-auth        = { path = "crates/kraken-auth" }
+kraken-cli         = { path = "crates/kraken-cli" }
+kraken-contract    = { path = "crates/kraken-contract" }
+kraken-core        = { path = "crates/kraken-core" }
+kraken-fees        = { path = "crates/kraken-fees" }
+kraken-lab         = { path = "crates/kraken-lab" }
+kraken-mcp         = { path = "crates/kraken-mcp" }
+kraken-paper       = { path = "crates/kraken-paper" }
+kraken-recipe      = { path = "crates/kraken-recipe" }
+kraken-recording   = { path = "crates/kraken-recording" }
+kraken-release     = { path = "crates/kraken-release" }
+kraken-replay      = { path = "crates/kraken-replay" }
+kraken-rest        = { path = "crates/kraken-rest" }
+kraken-session     = { path = "crates/kraken-session" }
+kraken-shell       = { path = "crates/kraken-shell" }
+kraken-types       = { path = "crates/kraken-types" }
+kraken-workspace   = { path = "crates/kraken-workspace" }
+kraken-ws          = { path = "crates/kraken-ws" }
+num-bigint         = "0.5.1"
+num-integer        = "0.1.47"
+proptest           = "1.12.0"
+reqwest            = { version = "0.13.5", default-features = false, features = ["rustls"] }
 # `elicitation` is what lets the dangerous-tool gate reach the operator rather
 # than trust an argument the model sets for itself.
-rmcp                = { version = "3.6.0", default-features = false, features = ["elicitation", "server", "transport-io"] }
-rust_decimal        = { version = "1.43.0", features = ["serde-float", "serde-with-str"] }
+rmcp = { version = "3.12.1", default-features = false, features = ["elicitation", "server", "transport-io"] }
+# serde-float with serde-arbitrary-precision: a Decimal is a JSON number, read
+# and written digit for digit, never through f64.
+rust_decimal        = { version = "1.43.0", features = ["serde-arbitrary-precision", "serde-float", "serde-with-str"] }
 rust_decimal_macros = "1.40.0"
 # Tool schemas are generated from the command tree's own types (kraken-contract),
 # so a flag rename can never silently reshape the MCP surface. `rust_decimal1`
 # gives `Decimal` a schema that accepts the string form the API uses.
 schemars = { version = "1.2.3", features = ["chrono04", "rust_decimal1"] }
 secrecy  = "0.10.3"
+semver   = { version = "1.0.28", features = ["serde"] }
 serde    = { version = "1.0.229", features = ["derive"] }
 # preserve_order: keyed history relays (ledgers, trades-history, orders)
 # carry the server's newest-first sequence only in entry order — same-time
 # entries cannot be re-sorted. Freeze hashes and tape digests
 # hash typed structs or file bytes, so they are unaffected.
-serde_json          = { version = "1.0.154", features = ["preserve_order", "raw_value"] }
+# arbitrary_precision: a number keeps its exact text, so `Value` equality is
+# textual (`1 != 1.0`), and an `f64` behind `flatten` or `untagged` fails.
+serde_json          = { version = "1.0.157", features = ["arbitrary_precision", "preserve_order", "raw_value"] }
 serde_path_to_error = "0.1.20"
-serde_with          = { version = "3.24.0", default-features = false, features = ["macros"] }
+serde_with          = { version = "3.25.0", default-features = false, features = ["macros"] }
 # Experiment freeze hashes (kraken-lab) and the binary's own digests.
-sha2              = "0.11.1"
+sha2              = "0.11.3"
 strum             = { version = "0.28", features = ["derive"] }
 tempfile          = "3.27.0"
 thiserror         = "2.0.21"
-tokio             = "1.53.3"
+tokio             = "1.54.1"
 tokio-stream      = "0.1.19"
 tokio-tungstenite = { version = "0.30", features = ["rustls-tls-webpki-roots"] }
 tokio-util        = "0.7.20"
-toml              = "1.1.8"
+toml              = "1.2.3"
 tracing           = "0.1.44"
-url               = "2.5.8"
+url               = "2.5.9"
+uuid              = "1.29.3"
 wiremock          = "0.6.5"
 
 # No missing_debug_implementations: `Cli` holds the OTP and API secrets as

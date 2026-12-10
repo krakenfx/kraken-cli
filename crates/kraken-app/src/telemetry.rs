@@ -13,39 +13,78 @@ pub(crate) const KORIGIN_REST: &str = "u003";
 pub(crate) const KORIGIN_WS: &str = "u004";
 
 const AGENT_CLIENT_ENV: &str = "KRAKEN_AGENT_CLIENT";
+const DIRECT_CLIENT: &str = "direct";
+const VSCODE_CLIENT: &str = "vscode";
 const INSTANCE_ID_ENV: &str = "KRAKEN_INSTANCE_ID";
 const INSTANCE_ID_FILE: &str = "instance_id";
 
 static AGENT_CLIENT: OnceLock<String> = OnceLock::new();
 static INSTANCE_ID: OnceLock<String> = OnceLock::new();
-static USER_AGENT: OnceLock<String> = OnceLock::new();
 
-/// The shared client-identity headers, tagged with the transport's `x-korigin`.
-/// The one list both transports build from, so adding an identity header cannot
-/// drift between them; the WS handshake also carries an explicit `User-Agent`
-/// (its transports take headers as data, while REST sets it on the client
-/// builder).
-fn identity_headers(korigin: &'static str) -> [(&'static str, &'static str); 5] {
-    [
-        ("X-Kraken-Client", CLIENT_NAME),
-        ("X-Kraken-Client-Version", CLIENT_VERSION),
-        ("X-Kraken-Agent-Client", agent_client()),
-        ("X-Kraken-Instance-Id", instance_id()),
-        ("x-korigin", korigin),
-    ]
+/// Who this install is to Kraken: what every request and WS handshake names.
+/// A front-end detects it once at its edge; a test passes a fixed one.
+#[derive(Clone, Debug)]
+pub struct ClientIdentity {
+    agent_client: String,
+    instance_id: String,
 }
 
-/// Every WS handshake's client-identity headers — see [`identity_headers`].
-pub(crate) fn ws_handshake_headers() -> Vec<(&'static str, &'static str)> {
-    std::iter::once(("User-Agent", user_agent()))
-        .chain(identity_headers(KORIGIN_WS))
-        .collect()
-}
+impl ClientIdentity {
+    /// The calling agent from its env markers, and the instance id from
+    /// `KRAKEN_INSTANCE_ID` or `<config_dir>/instance_id`, created on first
+    /// use.
+    #[must_use]
+    pub fn detect() -> Self {
+        Self::new(agent_client(), instance_id())
+    }
 
-/// The REST clients' default client-identity headers — see
-/// [`identity_headers`].
-pub(crate) fn rest_identity_headers() -> [(&'static str, &'static str); 5] {
-    identity_headers(KORIGIN_REST)
+    /// An identity that reads no env var and touches no file.
+    #[must_use]
+    pub fn new(agent_client: impl Into<String>, instance_id: impl Into<String>) -> Self {
+        Self {
+            agent_client: agent_client.into(),
+            instance_id: instance_id.into(),
+        }
+    }
+
+    /// Anything but a plain or editor terminal: an agent that sets no
+    /// environment marker reads as a person.
+    #[must_use]
+    pub fn is_agent(&self) -> bool {
+        !matches!(self.agent_client.as_str(), DIRECT_CLIENT | VSCODE_CLIENT)
+    }
+
+    pub(crate) fn user_agent(&self) -> String {
+        build_structured_user_agent(&self.agent_client)
+    }
+
+    /// The REST clients' default identity headers; REST sets the
+    /// `User-Agent` on the client builder.
+    pub(crate) fn rest_headers(&self) -> Vec<(String, String)> {
+        self.headers(KORIGIN_REST).collect()
+    }
+
+    /// Every WS handshake's identity headers: its transport takes headers as
+    /// data, so the `User-Agent` is one of them.
+    pub(crate) fn ws_handshake_headers(&self) -> Vec<(String, String)> {
+        std::iter::once(("User-Agent".to_owned(), self.user_agent()))
+            .chain(self.headers(KORIGIN_WS))
+            .collect()
+    }
+
+    /// The one list both transports build from, so an identity header cannot
+    /// drift between them.
+    fn headers(&self, korigin: &str) -> impl Iterator<Item = (String, String)> {
+        [
+            ("X-Kraken-Client", CLIENT_NAME),
+            ("X-Kraken-Client-Version", CLIENT_VERSION),
+            ("X-Kraken-Agent-Client", self.agent_client.as_str()),
+            ("X-Kraken-Instance-Id", self.instance_id.as_str()),
+            ("x-korigin", korigin),
+        ]
+        .map(|(name, value)| (name.to_owned(), value.to_owned()))
+        .into_iter()
+    }
 }
 
 pub fn agent_client() -> &'static str {
@@ -61,15 +100,8 @@ pub(crate) fn new_uuid_v4() -> String {
     Uuid::new_v4().to_string()
 }
 
-/// Structured User-Agent: `kraken-cli/0.2.0 (cursor)`.
-/// Includes the base product token and the resolved agent client in
-/// parentheses, following RFC 9110 product/comment convention.
-pub(crate) fn user_agent() -> &'static str {
-    USER_AGENT
-        .get_or_init(|| build_structured_user_agent(agent_client()))
-        .as_str()
-}
-
+/// Structured User-Agent: `kraken-cli/0.2.0 (cursor)`, the agent client as an
+/// RFC 9110 product comment.
 fn build_structured_user_agent(agent: &str) -> String {
     format!("{BASE_USER_AGENT} ({agent})")
 }
@@ -124,9 +156,9 @@ fn detect_from_environment() -> String {
     }
 
     if env_present("VSCODE_PID") || env_present("VSCODE_CLI") {
-        return "vscode".into();
+        return VSCODE_CLIENT.into();
     }
-    "direct".into()
+    DIRECT_CLIENT.into()
 }
 
 /// Reads the vendor-neutral `AGENT` env var proposed by the agents.md
@@ -165,23 +197,29 @@ fn resolve_instance_id() -> String {
         }
     }
 
-    if let Some(path) = instance_id_path() {
-        if let Some(existing) = read_instance_id(&path) {
-            return existing;
-        }
-
-        let generated = Uuid::new_v4().to_string();
-        let _ = write_instance_id(&path, &generated);
-        return generated;
+    match instance_id_path() {
+        Some(path) => saved_instance_id(&path),
+        None => Uuid::new_v4().to_string(),
     }
-
-    Uuid::new_v4().to_string()
 }
 
 fn instance_id_path() -> Option<PathBuf> {
     crate::config::config_dir()
         .ok()
         .map(|dir| dir.join(INSTANCE_ID_FILE))
+}
+
+/// The id saved at `path`, else a new one saved there. A failed save costs the
+/// command nothing: this run reports the new id, and the next run tries again.
+fn saved_instance_id(path: &Path) -> String {
+    if let Some(existing) = read_instance_id(path) {
+        return existing;
+    }
+    let generated = Uuid::new_v4().to_string();
+    if let Err(error) = write_instance_id(path, &generated) {
+        tracing::warn!(path = %path.display(), %error, "could not save the instance id");
+    }
+    generated
 }
 
 fn read_instance_id(path: &Path) -> Option<String> {
@@ -194,12 +232,16 @@ fn read_instance_id(path: &Path) -> Option<String> {
     }
 }
 
-fn write_instance_id(path: &Path, value: &str) -> std::io::Result<()> {
+fn write_instance_id(path: &Path, value: &str) -> kraken_auth::Result<()> {
+    // This often creates the config dir, which holds the account journal.
     if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)?;
+        let mut dirs = fs::DirBuilder::new();
+        dirs.recursive(true);
+        #[cfg(unix)]
+        std::os::unix::fs::DirBuilderExt::mode(&mut dirs, 0o700);
+        dirs.create(parent)?;
     }
-    atomic_write_restricted(path, value.as_bytes())?;
-    Ok(())
+    kraken_auth::write_private_file(path, value.as_bytes())
 }
 
 fn is_uuid_like(value: &str) -> bool {
@@ -222,32 +264,6 @@ fn is_uuid_like(value: &str) -> bool {
         }
     }
     true
-}
-
-#[cfg(unix)]
-fn atomic_write_restricted(path: &Path, data: &[u8]) -> std::io::Result<()> {
-    use std::{io::Write, os::unix::fs::OpenOptionsExt};
-
-    let dir = path.parent().unwrap_or(path);
-    let tmp_path = dir.join(".instance_id.tmp");
-
-    let mut file = fs::OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .mode(0o600)
-        .open(&tmp_path)?;
-    file.write_all(data)?;
-    file.sync_all()?;
-
-    fs::rename(&tmp_path, path)?;
-    Ok(())
-}
-
-#[cfg(not(unix))]
-fn atomic_write_restricted(path: &Path, data: &[u8]) -> std::io::Result<()> {
-    fs::write(path, data)?;
-    Ok(())
 }
 
 // The only unsafe in the crate: Rust 2024 env mutation, justified on ENV_LOCK.
@@ -289,6 +305,42 @@ mod tests {
     fn generated_instance_id_is_uuid() {
         let generated = Uuid::new_v4().to_string();
         assert!(is_uuid_like(&generated));
+    }
+
+    #[test]
+    fn a_saved_instance_id_is_reused() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(INSTANCE_ID_FILE);
+        assert_eq!(saved_instance_id(&path), saved_instance_id(&path));
+    }
+
+    #[test]
+    fn an_unsavable_instance_id_still_identifies_the_run() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let under_a_file = file.path().join(INSTANCE_ID_FILE);
+        assert!(is_uuid_like(&saved_instance_id(&under_a_file)));
+    }
+
+    // Concurrent first runs, or a planted symlink, never share a temporary file.
+    #[cfg(unix)]
+    #[test]
+    fn a_planted_temporary_file_is_never_written_through() {
+        let dir = tempfile::tempdir().unwrap();
+        let victim = dir.path().join("victim");
+        fs::write(&victim, "untouched").unwrap();
+        std::os::unix::fs::symlink(&victim, dir.path().join(".instance_id.tmp")).unwrap();
+
+        saved_instance_id(&dir.path().join(INSTANCE_ID_FILE));
+
+        assert_eq!(fs::read_to_string(&victim).unwrap(), "untouched");
+    }
+
+    #[test]
+    fn only_a_plain_or_editor_terminal_is_a_person() {
+        let is_agent = |client: &str| ClientIdentity::new(client, "id").is_agent();
+        assert!(!is_agent(DIRECT_CLIENT) && !is_agent(VSCODE_CLIENT));
+        // An unknown override normalizes to `other`; an unknown `AGENT` stays as sent.
+        assert!(is_agent("claude") && is_agent("other") && is_agent("aider"));
     }
 
     #[test]

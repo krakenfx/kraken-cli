@@ -78,6 +78,7 @@ pub struct MarketSpec {
 pub struct AccountSpec {
     #[serde(with = "rust_decimal::serde::str")]
     pub capital: Decimal,
+    #[serde(deserialize_with = "kraken_types::current_code")]
     pub currency: String,
 }
 
@@ -221,12 +222,23 @@ mod tests {
         "2026-02-01T12:00:00Z".parse().expect("valid instant")
     }
 
+    /// Regression: a recipe derived from a session on an `XDG` workspace kept
+    /// naming `XDG` after balances read as `DOGE`.
+    #[test]
+    fn a_stored_currency_reads_under_todays_code() {
+        let recipe = from_session(&stopped_session(), &spec("doge"), created_at()).expect("derive");
+        let mut stored = serde_json::to_value(&recipe).expect("serialize");
+        stored["account"]["currency"] = "XDG".into();
+        let read: Recipe = serde_json::from_value(stored).expect("deserialize");
+        assert_eq!(read.account.currency, "DOGE");
+    }
+
     #[test]
     fn an_open_window_is_refused() {
         let mut session = stopped_session();
         session.window.ended_at = None;
         let err = from_session(&session, &spec("open"), created_at()).expect_err("must refuse");
-        assert_eq!(err.category(), "validation");
+        assert_eq!(err.category(), kraken_core::ErrorCategory::Validation);
         assert!(err.to_string().contains("has not stopped"), "{err}");
     }
 
@@ -267,7 +279,7 @@ mod tests {
         let session = stopped_session();
         let err =
             from_session(&session, &spec("../escape"), created_at()).expect_err("must refuse");
-        assert_eq!(err.category(), "validation");
+        assert_eq!(err.category(), kraken_core::ErrorCategory::Validation);
     }
 
     #[test]
@@ -279,7 +291,7 @@ mod tests {
         let mut injected = spec("inject");
         injected.driver = Some("evil\"]\nrun: rm -rf /".to_string());
         let err = from_session(&session, &injected, created_at()).expect_err("must refuse");
-        assert_eq!(err.category(), "validation");
+        assert_eq!(err.category(), kraken_core::ErrorCategory::Validation);
 
         let mut session = stopped_session();
         if let Some(strategy) = &mut session.strategy {

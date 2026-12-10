@@ -8,13 +8,8 @@
 //! `HOME`/`XDG_CONFIG_HOME` point at a temp dir so a session never touches the
 //! developer's real state.
 
-use assert_cmd::Command;
+use super::common::{PAPER_FEE_ARGS, kraken};
 use predicates::prelude::*;
-
-#[allow(deprecated)]
-fn kraken() -> Command {
-    Command::cargo_bin("kraken").unwrap()
-}
 
 #[test]
 fn session_start_rejects_stdout_only_to() {
@@ -225,6 +220,7 @@ fn session_list_warns_when_unscoped_and_stays_quiet_once_scoped() {
             "--mode",
             "paper",
         ])
+        .args(PAPER_FEE_ARGS)
         .assert()
         .success();
     let scoped = kraken()
@@ -561,6 +557,132 @@ fn an_open_replay_session_in_a_live_workspace_refuses_show() {
         .stdout(predicate::str::contains("ledger of real executions"));
 }
 
+#[test]
+fn replay_spend_quotes_and_buys_require_lot_limits() {
+    let home = tempfile::tempdir().unwrap();
+    super::tape_tests::write_tape(&home, "jun-crash", true);
+    let _recorder = paper_workspace_in_replay(&home);
+    for command in [&["fees"][..], &["order", "buy"]] {
+        super::common::kraken_in(&home)
+            .args(["--workspace", "w1"])
+            .args(command)
+            .args(["BTC/USD", "--spend", "50", "-o", "json"])
+            .assert()
+            .failure()
+            .code(1)
+            .stdout(predicate::str::contains(
+                "lot limits absent from replay tapes",
+            ));
+    }
+}
+
+/// A crossing limit fills at the touch, so its `--validate` must price off the
+/// replay session's tape like the order itself. The tape here is missing and
+/// the venue a closed port: reading the tape fails loud, live REST would rest.
+#[test]
+fn a_limit_validate_in_a_replay_session_reads_the_tape_not_the_venue() {
+    let home = tempfile::tempdir().unwrap();
+    let _recorder = paper_workspace_in_replay(&home);
+
+    super::common::kraken_in(&home)
+        .env("KRAKEN_SPOT_URL", "https://127.0.0.1:9")
+        .env("KRAKEN_DANGER_ALLOW_ANY_URL_HOST", "1")
+        .args([
+            "--workspace",
+            "w1",
+            "order",
+            "buy",
+            "BTC/USD",
+            "0.01",
+            "--type",
+            "limit",
+            "--price",
+            "50000",
+            "--validate",
+            "-o",
+            "json",
+        ])
+        .assert()
+        .failure()
+        .code(1)
+        .stdout(predicate::str::contains("jun-crash"));
+}
+
+/// Regression: `--validate` decided without folding the tape, so its marks
+/// were empty: a market order the same session would fill was refused with
+/// "no recorded BTC/USD mark", and a crossing limit was left to rest.
+#[test]
+fn a_validate_in_a_replay_session_prices_off_the_tape_frames() {
+    let home = tempfile::tempdir().unwrap();
+    super::tape_tests::write_tape(&home, "jun-crash", true);
+    let ticker = |ts: &str| {
+        serde_json::json!({
+            "channel": "ticker", "type": "update",
+            "data": [{
+                "symbol": "BTC/USD", "bid": 50_000.0, "bid_qty": 1.0, "ask": 50_000.0,
+                "ask_qty": 1.0, "last": 50_000.0, "volume": 100.0, "vwap": 50_000.0,
+                "low": 50_000.0, "high": 50_000.0, "change": 0.0, "change_pct": 0.0,
+                "timestamp": ts
+            }]
+        })
+        .to_string()
+    };
+    std::fs::write(
+        super::common::config_dir_in(&home)
+            .join("tapes")
+            .join("jun-crash.jsonl"),
+        format!(
+            "{}\n{}\n",
+            ticker("2026-01-01T00:00:00Z"),
+            ticker("2026-01-01T00:00:10Z")
+        ),
+    )
+    .unwrap();
+    let _recorder = paper_workspace_in_replay(&home);
+    let validate = |kind: &[&str]| {
+        super::common::kraken_in(&home)
+            .env("KRAKEN_SPOT_URL", "https://127.0.0.1:9")
+            .env("KRAKEN_DANGER_ALLOW_ANY_URL_HOST", "1")
+            .args(["--workspace", "w1", "order", "buy", "BTC/USD", "0.01"])
+            .args(kind)
+            .args(["--validate", "-o", "json"])
+            .assert()
+            .success()
+    };
+
+    // A limit through the tape's ask is matched against it, not left to rest.
+    validate(&["--type", "limit", "--price", "60000"])
+        .stderr(predicate::str::contains("no quote to match").not());
+    validate(&["--type", "market"]);
+}
+
+/// A paper workspace `w1` whose active session replays `tape:jun-crash`; the
+/// returned recorder lock keeps that session the scope's active one.
+fn paper_workspace_in_replay(home: &tempfile::TempDir) -> kraken_recording::FileLock {
+    super::common::kraken_in(home)
+        .args([
+            "workspace",
+            "create",
+            "w1",
+            "--capital",
+            "10000",
+            "--mode",
+            "paper",
+        ])
+        .args(PAPER_FEE_ARGS)
+        .assert()
+        .success();
+    let ws = super::common::config_dir_in(home)
+        .join("workspaces")
+        .join("w1");
+    plant_open_replay_session(&ws);
+    kraken_recording::FileLock::acquire(
+        &kraken_session::session::session_dir(&ws, 1).join("market.jsonl"),
+        "test recorder",
+    )
+    .unwrap()
+}
+
 /// A live workspace manifest named `promoted`, planted directly — the end
 /// state a promotion reaches, without needing a venue.
 fn plant_promoted_workspace(home: &tempfile::TempDir) -> std::path::PathBuf {
@@ -630,6 +752,7 @@ fn plant_promoted_workspace_with_stopped_session(
         ended_at: ended_at.parse().unwrap(),
         final_value: rust_decimal_macros::dec!(10_000),
         pnl: rust_decimal_macros::dec!(0),
+        reconciled: None,
     });
     session.window = SessionWindow {
         session: "s1".to_string(),
@@ -775,6 +898,7 @@ fn session_show_carries_the_strategy_stamp() {
         ended_at: "2026-01-01T00:30:00Z".parse().unwrap(),
         final_value: rust_decimal_macros::dec!(10_000),
         pnl: rust_decimal_macros::dec!(0),
+        reconciled: None,
     });
     manifest.window = SessionWindow {
         session: "s1".to_string(),
@@ -796,4 +920,253 @@ fn session_show_carries_the_strategy_stamp() {
     let json: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(json["strategy"]["name"], "recipe-playground-dca");
     assert_eq!(json["strategy"]["params"]["dollars_per_buy"], 100);
+}
+
+/// The scope root of the planted paper workspace `w`.
+fn workspace_w(home: &tempfile::TempDir) -> std::path::PathBuf {
+    super::common::config_dir_in(home)
+        .join("workspaces")
+        .join("w")
+}
+
+/// A paper workspace `w` with this journal, planted without `workspace create`
+/// so nothing reaches a venue.
+fn plant_paper_workspace(
+    home: &tempfile::TempDir,
+    journal: &[kraken_paper::spot::account::AccountRecord],
+) {
+    let ws = workspace_w(home);
+    std::fs::create_dir_all(&ws).unwrap();
+    let manifest = serde_json::json!({
+        "workspace_version": "1.0",
+        "cli_version": "0.0.0",
+        "name": "w",
+        "capital": "10000",
+        "currency": "USD",
+        "mode": "paper",
+        "fee_rate": "0.0026",
+        "slippage_rate": "0",
+        "created_at": "2026-01-01T00:00:00Z"
+    });
+    std::fs::write(ws.join("workspace.json"), manifest.to_string()).unwrap();
+    let journal = journal
+        .iter()
+        .map(|record| format!("{}\n", serde_json::to_string(record).unwrap()))
+        .collect::<String>();
+    std::fs::write(ws.join("journal.jsonl"), journal).unwrap();
+}
+
+/// A finalized library tape `tape:<name>` of trade frames, each
+/// `(type, timestamp, symbol, price)`.
+fn plant_tape(home: &tempfile::TempDir, name: &str, frames: &[(&str, &str, &str, f64)]) {
+    let dir = super::common::config_dir_in(home).join("tapes");
+    std::fs::create_dir_all(&dir).unwrap();
+    let lines = frames
+        .iter()
+        .enumerate()
+        .map(|(id, (kind, ts, symbol, price))| {
+            let frame = serde_json::json!({
+                "channel": "trade", "type": kind,
+                "data": [{
+                    "symbol": symbol, "side": "buy", "price": price, "qty": 1.0,
+                    "ord_type": "market", "trade_id": id, "timestamp": ts
+                }]
+            });
+            format!("{frame}\n")
+        })
+        .collect::<String>();
+    std::fs::write(dir.join(format!("{name}.jsonl")), lines).unwrap();
+    let mut symbols: Vec<&str> = frames.iter().map(|frame| frame.2).collect();
+    symbols.sort_unstable();
+    symbols.dedup();
+    let sidecar = serde_json::json!({
+        "schema_version": "1.0",
+        "source": "kraken-spot-ws-v2",
+        "symbols": symbols,
+        "channels": ["trade"],
+        "window_start": frames[0].1,
+        "cli_version": "0.0.0-test",
+        "window_end": frames[frames.len() - 1].1,
+        "events_dropped": 0,
+        "frames_unparsed": 0,
+        "reconnect_count": 0
+    });
+    std::fs::write(
+        dir.join(format!("{name}.jsonl.meta.json")),
+        sidecar.to_string(),
+    )
+    .unwrap();
+}
+
+/// `tape:carry`: BTC/USD prints at 3, then at 5 a second later, so an opening
+/// priced off the second print shows.
+fn plant_carry_tape(home: &tempfile::TempDir) {
+    plant_tape(
+        home,
+        "carry",
+        &[
+            ("update", "2026-01-01T00:00:00Z", "BTC/USD", 3.0),
+            ("update", "2026-01-01T00:00:01Z", "BTC/USD", 5.0),
+        ],
+    );
+}
+
+/// The journal fill of 1 ETH at 1.0, from the BTC fixture fill.
+fn eth_fill_record(ts: &str) -> kraken_paper::spot::account::AccountRecord {
+    let mut record =
+        serde_json::to_value(kraken_session::timeline::fixtures::fill_record(ts)).unwrap();
+    let trade = &mut record["trade"];
+    trade["id"] = "PAPER-00002".into();
+    trade["order_id"] = "PAPER-00002".into();
+    trade["pair"] = "ETHUSD".into();
+    trade["base"] = "ETH".into();
+    serde_json::from_value(record).unwrap()
+}
+
+/// Runs `session start --from tape:<tape>` in workspace `w`, with REST pointed
+/// at a local counter that must stay at 0, and returns its `session.json`.
+fn replay_tape(home: &tempfile::TempDir, tape: &str) -> serde_json::Value {
+    let (host, rest_hits) = super::common::counting_host();
+    let spot_url = format!("https://{host}/");
+    let out = super::common::kraken_in(home)
+        .env("KRAKEN_SPOT_URL", &spot_url)
+        .env("KRAKEN_DANGER_ALLOW_ANY_URL_HOST", "1")
+        .args([
+            "--workspace",
+            "w",
+            "session",
+            "start",
+            "--from",
+            &format!("tape:{tape}"),
+            "--speed",
+            "1000",
+            "--to",
+            "jsonl",
+            "-o",
+            "json",
+        ])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(rest_hits.load(std::sync::atomic::Ordering::SeqCst), 0);
+    let session_file = kraken_session::session::session_file_path(&workspace_w(home), 1);
+    serde_json::from_str(&std::fs::read_to_string(session_file).unwrap()).unwrap()
+}
+
+/// Regression: a replay opened a carried position on the live ticker and
+/// closed it on the tape, so holding still on a flat tape showed P&L.
+#[test]
+fn replay_start_values_a_carried_position_from_the_tape_without_rest() {
+    use kraken_session::timeline::fixtures;
+
+    let home = tempfile::tempdir().unwrap();
+    // 1 BTC bought at 1.0 for a 0.0026 fee leaves 9_998.9974 USD.
+    plant_paper_workspace(
+        &home,
+        &[
+            fixtures::account_record("2026-01-01T00:00:00Z"),
+            fixtures::fill_record("2026-01-01T00:00:01Z"),
+        ],
+    );
+    plant_carry_tape(&home);
+    let (host, rest_hits) = super::common::counting_host();
+    let spot_url = format!("https://{host}/");
+
+    let out = super::common::kraken_in(&home)
+        .env("KRAKEN_SPOT_URL", &spot_url)
+        .env("KRAKEN_DANGER_ALLOW_ANY_URL_HOST", "1")
+        .args([
+            "--workspace",
+            "w",
+            "session",
+            "start",
+            "--from",
+            "tape:carry",
+            "--speed",
+            "1000",
+            "--to",
+            "jsonl",
+            "-o",
+            "json",
+        ])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(rest_hits.load(std::sync::atomic::Ordering::SeqCst), 0);
+
+    let session_file = kraken_session::session::session_file_path(&workspace_w(&home), 1);
+    let session: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(session_file).unwrap()).unwrap();
+    assert_eq!(session["window"]["opening_equity"], "10001.9974");
+    assert_eq!(session["window"]["opening_complete"], true);
+    assert_eq!(
+        session["summary"]["pnl"].as_f64(),
+        Some(1.0),
+        "BTC opens at 3 and closes at 4, the median mark of 3 and 5: {session}"
+    );
+}
+
+/// Bob !173: a two-symbol tape subscribes ETH a moment after BTC, so only
+/// BTC's frame sits at the start instant. A flat tape must open both priced.
+#[test]
+fn replay_start_prices_every_symbol_of_the_subscribe_snapshots() {
+    use kraken_session::timeline::fixtures;
+
+    let home = tempfile::tempdir().unwrap();
+    // 1 BTC and 1 ETH bought at 1.0 for a 0.0026 fee each leave 9_997.9948 USD.
+    plant_paper_workspace(
+        &home,
+        &[
+            fixtures::account_record("2026-01-01T00:00:00Z"),
+            fixtures::fill_record("2026-01-01T00:00:01Z"),
+            eth_fill_record("2026-01-01T00:00:01Z"),
+        ],
+    );
+    plant_tape(
+        &home,
+        "pair",
+        &[
+            ("snapshot", "2026-01-01T00:00:00Z", "BTC/USD", 3.0),
+            ("snapshot", "2026-01-01T00:00:00.400Z", "ETH/USD", 7.0),
+            ("update", "2026-01-01T00:00:01Z", "BTC/USD", 3.0),
+        ],
+    );
+
+    let session = replay_tape(&home, "pair");
+    assert_eq!(session["window"]["opening_complete"], true, "{session}");
+    assert_eq!(session["window"]["opening_equity"], "10007.9948");
+    assert_eq!(session["summary"]["pnl"].as_f64(), Some(0.0), "{session}");
+}
+
+/// Outside a lab plan, `stop` still seals an aborted session at the stop time.
+#[test]
+fn session_stop_seals_an_aborted_session_outside_a_lab_plan() {
+    use kraken_session::{manifest::SessionWindow, timeline::fixtures};
+
+    let home = tempfile::tempdir().unwrap();
+    plant_paper_workspace(&home, &[fixtures::account_record("2026-01-01T00:00:00Z")]);
+    let mut manifest = fixtures::manifest(vec![fixtures::jsonl_recording()]);
+    manifest.id = "s1".to_string();
+    manifest.window = SessionWindow {
+        session: "s1".to_string(),
+        started_at: "2026-01-01T00:00:00Z".parse().unwrap(),
+        opening_equity: rust_decimal_macros::dec!(10_000),
+        opening_complete: true,
+        ended_at: None,
+    };
+    manifest
+        .save(&kraken_session::session::session_file_path(
+            &workspace_w(&home),
+            1,
+        ))
+        .unwrap();
+
+    let out = super::common::kraken_in(&home)
+        .args(["--workspace", "w", "session", "stop", "--session", "s1"])
+        .args(["-o", "json"])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    let json: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(json["status"], "stopped", "{json}");
 }

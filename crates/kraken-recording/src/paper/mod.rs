@@ -72,4 +72,20 @@ mod tests {
         assert!(matches!(err, Error::Rejected(_)));
         assert!(err.to_string().contains(JOURNAL_PURPOSE), "got: {err}");
     }
+
+    #[cfg(unix)]
+    #[test]
+    fn journal_and_the_directories_it_creates_are_owner_only() {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = |path: &std::path::Path| std::fs::metadata(path).unwrap().permissions().mode();
+        let dir = tempfile::tempdir().unwrap();
+        let workspaces = dir.path().join("workspaces");
+        let path = workspaces.join("live").join("journal.jsonl");
+
+        drop(journal::<Event>(path.clone()).unwrap());
+
+        assert_eq!(mode(&path) & 0o777, 0o600);
+        assert_eq!(mode(&workspaces.join("live")) & 0o777, 0o700);
+        assert_eq!(mode(&workspaces) & 0o777, 0o700);
+    }
 }

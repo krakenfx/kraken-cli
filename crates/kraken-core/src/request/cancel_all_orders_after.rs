@@ -18,6 +18,7 @@ pub struct CancelAllOrdersAfterParams {
 
 impl Request for CancelAllOrdersAfterParams {
     const METHOD: &'static str = "cancel_all_orders_after";
+    const WRITES_ORDERS: bool = true;
     type Response = CancelAllOrdersAfterResult;
 
     fn extract(reply: MethodReply) -> Option<CancelAllOrdersAfterResult> {

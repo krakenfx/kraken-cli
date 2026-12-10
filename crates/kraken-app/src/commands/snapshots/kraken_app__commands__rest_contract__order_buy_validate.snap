@@ -1,6 +1,7 @@
 ---
 source: crates/kraken-app/src/commands/rest_contract.rs
-expression: "json!({\n    \"data\": output.data, \"headers\": output.headers, \"rows\": output.rows,\n    \"footer\": output.footer,\n})"
+assertion_line: 784
+expression: "json!({\n    \"data\": data, \"headers\": output.headers, \"rows\": output.rows, \"footer\":\n    footer,\n})"
 ---
 {
   "data": {
@@ -20,6 +21,17 @@ expression: "json!({\n    \"data\": output.data, \"headers\": output.headers, \"
       "txid": [
         "OUF4EM-FRGI2-MQMWZD"
       ]
+    },
+    "cost": {
+      "price": "50000",
+      "price_source": "limit",
+      "fee_if_maker": "0.0400",
+      "fee_if_taker": "0.1000",
+      "fee_currency": "USD",
+      "total_if_maker": "50.0400",
+      "total_if_taker": "50.1000",
+      "total_currency": "USD",
+      "likely_role": "maker"
     }
   },
   "headers": [
@@ -62,6 +74,18 @@ expression: "json!({\n    \"data\": output.data, \"headers\": output.headers, \"
     [
       "Price",
       "50000.00"
+    ],
+    [
+      "Fee (maker / taker)",
+      "0.0400 / 0.1000 USD"
+    ],
+    [
+      "Total (maker / taker)",
+      "50.0400 / 50.1000 USD"
+    ],
+    [
+      "Likely role",
+      "maker"
     ],
     [
       "Placed",

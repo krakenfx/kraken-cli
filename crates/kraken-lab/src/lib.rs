@@ -3,7 +3,6 @@
 mod app;
 mod experiment;
 mod hash;
-pub mod mark;
 mod plan;
 mod replay;
 mod score;
@@ -26,8 +25,7 @@ pub use window::parse_window;
 
 pub type Result<T, E = LabError> = std::result::Result<T, E>;
 
-/// The lab layer's failure modes. The binary maps each variant onto the JSON
-/// envelope exactly once, in its `errors` module.
+/// The lab layer's failure modes, each under [`LabError::category`].
 #[derive(Debug, thiserror::Error)]
 pub enum LabError {
     /// A window with no account epoch — folding from a default account would
@@ -57,56 +55,59 @@ pub enum LabError {
     #[error(transparent)]
     Store(#[from] std::io::Error),
     /// A recording the plan resolution touched (a replay tape ref, its
-    /// catalog entry, or its frames) could not be read; the envelope mapping
-    /// delegates to the recording bridge.
+    /// catalog entry, or its frames) could not be read, under the recording
+    /// crate's category.
     #[error(transparent)]
     Recording(#[from] kraken_recording::Error),
-    /// Reading a session's session timeline failed; the envelope mapping
-    /// delegates to the session bridge. The crate now reads sessions itself
-    /// (the facade scores and compares from disk), so this failure mode is
-    /// first-class.
+    /// Reading a session's timeline failed, under the session crate's
+    /// category.
     #[error(transparent)]
     Session(#[from] kraken_session::SessionError),
-    /// A scorecard's explain-pnl input failed; the envelope mapping delegates
-    /// to the replay bridge (NotStopped→validation, Emit→io, Render→parse).
+    /// A scorecard's explain-pnl input failed, under the replay crate's
+    /// category.
     #[error(transparent)]
     Replay(#[from] kraken_replay::ReplayError),
 }
 
 impl LabError {
-    /// The stable envelope category this failure maps to. Kept in sync with
-    /// the binary's error bridge so the crate can label a failed comparison
-    /// column ("validation: …") without a round-trip through the CLI error
-    /// type. The binary's `category_codes_match_the_envelope_contract` test
-    /// pins the wire strings.
-    pub fn category(&self) -> &'static str {
-        use kraken_replay::ReplayError;
-        use kraken_session::SessionError;
+    /// Also labels a failed comparison column ("validation: …"), so the column
+    /// and the envelope always agree.
+    pub fn category(&self) -> kraken_core::ErrorCategory {
+        use kraken_core::ErrorCategory;
         match self {
             Self::NoEpoch { .. }
             | Self::ExperimentNotFound(_)
             | Self::ExperimentExists(_)
-            | Self::Spec(_) => "validation",
-            Self::Damaged(_) => "parse",
-            // Recording failures only surface during plan resolution (the New
-            // command's top-level error, mapped precisely by the binary's
-            // recording bridge), never in a compare column, so a coarse "io"
-            // here is a label of last resort, not a contract.
-            Self::Store(_) | Self::Recording(_) => "io",
-            Self::Session(e) => match e {
-                SessionError::Rejected(_) => "validation",
-                SessionError::IncompatibleManifest { .. } => "config",
-                SessionError::Damaged(_) => "parse",
-                SessionError::Recording(_) | SessionError::Io(_) => "io",
-            },
-            Self::Replay(e) => match e {
-                ReplayError::NotStopped { .. }
-                | ReplayError::NoEpoch { .. }
-                | ReplayError::Source(_) => "validation",
-                ReplayError::NewerJournal { .. } => "config",
-                ReplayError::Emit(_) => "io",
-                ReplayError::Render(_) => "parse",
-            },
+            | Self::Spec(_) => ErrorCategory::Validation,
+            Self::Damaged(_) => ErrorCategory::Parse,
+            Self::Store(_) => ErrorCategory::Io,
+            Self::Recording(err) => err.category(),
+            Self::Session(err) => err.category(),
+            Self::Replay(err) => err.category(),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use kraken_core::ErrorCategory;
+
+    /// Regression: the lab labelled every recording failure `io` while the
+    /// envelope said `validation` for a refused one.
+    #[test]
+    fn a_rejected_recording_is_a_validation_failure() {
+        let rejected = LabError::Recording(kraken_recording::Error::Rejected("in use".into()));
+        assert_eq!(rejected.category(), ErrorCategory::Validation);
+    }
+
+    /// A paper refusal inside the replay fold keeps the engine's category,
+    /// which the lab once flattened to `io`.
+    #[test]
+    fn a_replayed_paper_refusal_keeps_the_engines_category() {
+        let refused = LabError::Replay(kraken_replay::ReplayError::Paper(
+            kraken_paper::spot::SpotError::NotInitialized,
+        ));
+        assert_eq!(refused.category(), ErrorCategory::Validation);
     }
 }

@@ -4,8 +4,9 @@
 
 use crate::{
     error::{McpError, Result},
-    registry::{GateMode, ToolRegistry},
+    registry::{ACKNOWLEDGE_AFTER_APPROVAL, GateMode, ToolRegistry},
 };
+use kraken_attribution::McpClient;
 use kraken_contract::{
     command::Command,
     domain_values::WorkspaceMode,
@@ -25,19 +26,20 @@ use serde_json::Value;
 use std::{collections::BTreeMap, future::Future, sync::Once, time::Instant};
 
 /// The execution side of the MCP seam: the host executes one typed command;
-/// this crate owns discovery, gating, and audit.
+/// this crate owns discovery, gating, audit, and the order calls run in.
 ///
 /// The seam carries a `Command`, not argv, so a malformed call cannot reach the
 /// host at all — it fails while its arguments are still being read.
 pub trait ToolHost: Send + Sync + 'static {
-    /// Execute one command through the host's dispatch path.
+    /// Execute one command through the host's dispatch path. Calls outside
+    /// market data arrive one at a time.
     ///
-    /// `group` is the service group the contract files the command under. The
-    /// host needs it to schedule: the local state a call opens follows its
-    /// group, and a host that serializes access to that state has no other
-    /// way to tell which calls contend.
-    fn execute(&self, command: Command, group: Service)
-    -> impl Future<Output = ToolOutcome> + Send;
+    /// `client` is the client that named itself at `initialize`, if it did.
+    fn execute(
+        &self,
+        command: Command,
+        client: Option<McpClient>,
+    ) -> impl Future<Output = ToolOutcome> + Send;
 
     /// The gate the next command executes under, resolved now — a workspace
     /// promoted while the server runs must not keep a stale paper relaxation
@@ -80,7 +82,7 @@ pub enum ToolOutcome {
     /// The command executed; the structured success payload.
     Success(Value),
     /// The command executed and failed; the host's JSON error envelope,
-    /// returned to the client as a structured tool error.
+    /// included in the tool error's text for client recovery.
     Failure(Value),
 }
 
@@ -100,6 +102,9 @@ pub enum ActiveWorkspace {
 #[derive(Debug)]
 pub struct ServerConfig {
     pub allow_dangerous: bool,
+    /// Mirrors the host's file policy for the agent briefing only; the host's
+    /// `LocalFiles` enforces it.
+    pub allow_local_files: bool,
     pub active_services: Vec<Service>,
     pub workspace: Option<ActiveWorkspace>,
     /// The host binary's version, advertised in the handshake and stamped on
@@ -116,6 +121,10 @@ pub struct KrakenMcpServer<H> {
     host: H,
     config: ServerConfig,
     instructions: String,
+    /// The execution queue. The host's account journal is single-writer behind
+    /// a fail-fast file lock, so overlapping calls would race it. Entered after
+    /// the gate: a call waiting for the user's answer holds no one up.
+    turns: tokio::sync::Mutex<()>,
     /// Gates the session-start audit event to exactly one emission, whichever
     /// handler opens the session. rmcp refuses a request before `initialize`,
     /// so in practice `initialize` is always first — the guard costs
@@ -129,6 +138,7 @@ impl<H: ToolHost> KrakenMcpServer<H> {
         let instructions = build_instructions(
             &config.active_services,
             config.allow_dangerous,
+            config.allow_local_files,
             config.workspace.as_ref(),
         );
         Self {
@@ -136,6 +146,7 @@ impl<H: ToolHost> KrakenMcpServer<H> {
             host,
             config,
             instructions,
+            turns: tokio::sync::Mutex::new(()),
             session_audited: Once::new(),
         }
     }
@@ -156,17 +167,18 @@ impl<H: ToolHost> KrakenMcpServer<H> {
     }
 
     /// The transport-free tool-call entry: gate, read the arguments into a
-    /// command, execute it through the [`ToolHost`] seam.
+    /// command, wait for its turn, execute it through the [`ToolHost`] seam.
     /// [`ServerHandler::call_tool`] wraps this with the audit trail; tests
     /// drive it directly to pin the seam contract without a stdio
     /// transport.
     ///
     /// `operator` is who answers for a call that moves money — see
-    /// [`Operator`].
+    /// [`Operator`]. `client` is who made the call.
     pub async fn dispatch(
         &self,
         request: CallToolRequestParams,
         operator: &impl Operator,
+        client: Option<McpClient>,
     ) -> std::result::Result<CallToolResult, ErrorData> {
         let tool_name = &request.name;
         let entry = self
@@ -198,13 +210,38 @@ impl<H: ToolHost> KrakenMcpServer<H> {
             .call(arguments)
             .map_err(|why| ErrorData::invalid_params(why.to_string(), None))?;
 
-        // Return the payload as MCP structured content: clients that support it get
-        // typed JSON, and rmcp includes a text fallback for those that don't.
-        match self.host.execute(command, entry.group()).await {
+        // Held across the execution: that is the window being serialized.
+        let _turn = if queues(entry.group()) {
+            Some(self.turns.lock().await)
+        } else {
+            None
+        };
+        // A call ahead in the queue may have promoted the workspace, which would
+        // turn this paper fill into a real order nobody approved.
+        if !self.config.allow_dangerous && !armed && entry.armed_under(self.host.gate_mode()) {
+            return Err(ErrorData::invalid_params(ARMED_WHILE_QUEUED, None));
+        }
+
+        match self.host.execute(command, client).await {
             ToolOutcome::Success(data) => Ok(bounded(data, entry, &asked)),
-            ToolOutcome::Failure(envelope) => Ok(CallToolResult::structured_error(envelope)),
+            ToolOutcome::Failure(envelope) => Ok(tool_error(entry, envelope)),
         }
     }
+}
+
+/// Whether a command from `group` must queue behind the others.
+///
+/// Only a group that opens no local file at all can skip the queue, and the
+/// judgment is about files rather than about money: a `paper balance` is
+/// read-only on the account and still replays the journal under its exclusive
+/// lock. Market data is the one group with nothing local to open — it fetches
+/// every asset catalog it needs from the venue — and it is also the slowest, so
+/// exempting it is where the latency is.
+///
+/// Erring towards the queue is deliberate: a group wrongly exempted here fails
+/// a call, a group needlessly queued only waits.
+const fn queues(group: Service) -> bool {
+    !matches!(group, Service::Market)
 }
 
 /// The most JSON one tool call may return.
@@ -244,7 +281,7 @@ fn bounded(
             limit = MAX_PAYLOAD_BYTES,
             "refused an oversized tool result"
         );
-        return CallToolResult::structured_error(oversize_envelope(size, entry, asked));
+        return tool_error(entry, oversize_envelope(size, entry, asked));
     }
 
     let mirror = if size > MAX_MIRRORED_BYTES {
@@ -255,6 +292,16 @@ fn bounded(
     let mut result = CallToolResult::success(mirror);
     result.structured_content = Some(Value::Object(structured_object(data)));
     result
+}
+
+/// Clients validate `structuredContent` against any advertised output schema,
+/// so a success-only schema requires failures to go in text alone.
+fn tool_error(entry: &crate::ToolEntry, envelope: Value) -> CallToolResult {
+    if entry.structured_errors() {
+        CallToolResult::structured_error(envelope)
+    } else {
+        CallToolResult::error(vec![ContentBlock::text(envelope.to_string())])
+    }
 }
 
 /// Spec versions before 2026-07-28 type `structuredContent` as an object
@@ -317,6 +364,7 @@ const SWEEP_ARGUMENTS: &[&str] = &["all"];
 fn build_instructions(
     active_services: &[Service],
     allow_dangerous: bool,
+    allow_local_files: bool,
     workspace: Option<&ActiveWorkspace>,
 ) -> String {
     let svc_list = active_services
@@ -351,6 +399,20 @@ fn build_instructions(
         }
     }
 
+    // An agent otherwise quotes a fee rate from training data.
+    if active_services.contains(&Service::Account) {
+        text.push_str(
+            " For the real Kraken account's fee rates and its next fee tier, call kraken_fees; \
+             never quote a fee rate from memory.",
+        );
+        if matches!(workspace, Some(ActiveWorkspace::Paper { .. })) {
+            text.push_str(
+                " Paper fills charge the workspace's own maker_fee_rate and taker_fee_rate \
+                 (kraken_workspace_show), not the kraken_fees rates.",
+            );
+        }
+    }
+
     let missing: Vec<String> = crate::services::exposable()
         .filter(|service| !active_services.contains(service))
         .map(|service| service.to_string())
@@ -366,12 +428,20 @@ fn build_instructions(
     }
 
     if !allow_dangerous {
-        text.push_str(
+        text.push_str(&format!(
             " Dangerous tools (orders, withdrawals, cancellations, and workspace_create with mode \
-             \"live\") are put to the user for approval through MCP elicitation. Clients that \
-             cannot present one accept \"acknowledged\": true in arguments instead. To run \
-             without per-call confirmation, the user must add \"--allow-dangerous\" to args in \
-             their MCP client config and restart.",
+             \"live\") are put to the user for approval through MCP elicitation. \
+             {ACKNOWLEDGE_AFTER_APPROVAL} To run without per-call confirmation, the user must add \
+             \"--allow-dangerous\" to args in their MCP client config and restart.",
+        ));
+    }
+
+    if !allow_local_files {
+        text.push_str(
+            " The server does not read a local file a tool call names (`@path`, the \
+             kraken_order_batch file): pass the JSON inline where the tool takes it. To allow \
+             regular files, the user must add \"--allow-local-files\" to args in their MCP client \
+             config and restart.",
         );
     }
 
@@ -420,6 +490,7 @@ const FINANCIAL_AUDIT_ARGS: &[&str] = &[
     "key", // withdrawal address key name (not an API secret)
     "leverage",
     "limit_price",
+    "maker_fee_rate",
     "margin",
     "max_fee",
     "max_leverage",
@@ -438,10 +509,12 @@ const FINANCIAL_AUDIT_ARGS: &[&str] = &[
     "side",
     "size",
     "slippage_rate",
+    "spend",
     "stop_price",
     "stp_type",
     "stptype",
     "symbol",
+    "taker_fee_rate",
     "time_in_force",
     "timeinforce",
     "to",
@@ -450,7 +523,6 @@ const FINANCIAL_AUDIT_ARGS: &[&str] = &[
     "trailing_stop_max_deviation",
     "trigger",
     "trigger_price",
-    "trigger_price_type",
     "trigger_reference",
     "trigger_signal",
     "txid",
@@ -729,6 +801,7 @@ impl<H: ToolHost> ServerHandler for KrakenMcpServer<H> {
                 &ClientOperator {
                     peer: &context.peer,
                 },
+                declared_client(&context.peer),
             )
             .await;
 
@@ -758,10 +831,19 @@ impl<H: ToolHost> ServerHandler for KrakenMcpServer<H> {
     }
 }
 
+/// The name the client gave itself at `initialize`, as far as a header can
+/// carry it.
+fn declared_client(peer: &rmcp::service::Peer<RoleServer>) -> Option<McpClient> {
+    let info = peer.peer_info()?;
+    McpClient::try_from(info.client_info.name.as_str())
+        .inspect_err(|error| tracing::debug!(%error, "tool calls name no MCP client"))
+        .ok()
+}
+
 /// How long the operator has to answer before the call is refused.
 ///
-/// A gated call holds no lock while it waits — the host's execution queue is
-/// entered after the gate — but it does hold the client's request open, and an
+/// A gated call holds no lock while it waits — the execution queue is entered
+/// after the gate — but it does hold the client's request open, and an
 /// unanswered prompt must not hold it forever. Long enough for a person to read
 /// an order and decide.
 const APPROVAL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(300);
@@ -836,14 +918,11 @@ fn audit_trading_mode(mode: GateMode) -> (&'static str, bool) {
     }
 }
 
-const DANGEROUS_GATE_ERROR: &str = "This operation modifies account state. Set \"acknowledged\": \
-                                    true to proceed, or start the server with --allow-dangerous.";
-
-const LIVE_ACCOUNT_GATE_ERROR: &str = "This shape allocates or moves real money on the configured \
-                                       Kraken account. Set \"acknowledged\": true to proceed, or \
-                                       start the server with --allow-dangerous.";
-
 const APPROVAL_REFUSED: &str = "The operator did not approve this call.";
+
+const ARMED_WHILE_QUEUED: &str = "The workspace left paper mode while this call waited, so it \
+                                  would now run against the real account. Nothing was executed. \
+                                  Call it again to have it approved.";
 
 /// Why a call needs a person's approval.
 ///
@@ -869,11 +948,12 @@ impl Gated {
     }
 
     /// What a client that can reach nobody is told.
-    const fn refusal(self) -> &'static str {
-        match self {
-            Self::AccountState => DANGEROUS_GATE_ERROR,
-            Self::RealAccount => LIVE_ACCOUNT_GATE_ERROR,
-        }
+    fn refusal(self) -> String {
+        format!(
+            "This call {}. {ACKNOWLEDGE_AFTER_APPROVAL} The user can instead start the server \
+             with --allow-dangerous.",
+            self.prompt()
+        )
     }
 }
 
@@ -1023,6 +1103,16 @@ mod tests {
         let mut args = serde_json::Map::new();
         args.insert(key.into(), value);
         args
+    }
+
+    /// The exemption list, from the other side: every group the contract
+    /// declares queues except the ones named here. A group added to the
+    /// exemption fails this test, which is the moment to check that it
+    /// really opens no local file.
+    #[test]
+    fn only_market_data_skips_the_queue() {
+        let exempt: Vec<Service> = Service::all().filter(|group| !queues(*group)).collect();
+        assert_eq!(exempt, vec![Service::Market]);
     }
 
     /// An operator who always answers the same way.
@@ -1175,10 +1265,35 @@ mod tests {
     #[test]
     fn instructions_all_services_autonomous() {
         let active: Vec<Service> = crate::services::parse_services("all").expect("all parses");
-        let text = build_instructions(&active, true, None);
+        let text = build_instructions(&active, true, true, None);
         assert!(text.contains("Mode: autonomous"));
         assert!(!text.contains("Services not loaded"));
         assert!(!text.contains("acknowledged"));
+    }
+
+    include!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../kraken-release/src/star_ask.rs"
+    ));
+
+    #[test]
+    fn no_instructions_variant_asks_for_a_star() {
+        let paper = ActiveWorkspace::Paper {
+            name: "sandbox".into(),
+        };
+        let live = ActiveWorkspace::Live {
+            name: "prod".into(),
+            mode: "live".into(),
+        };
+        for services in ["all", "market"] {
+            let active = crate::services::parse_services(services).expect("services parse");
+            for workspace in [None, Some(&paper), Some(&live)] {
+                for (dangerous, local_files) in [(false, false), (true, true)] {
+                    let text = build_instructions(&active, dangerous, local_files, workspace);
+                    assert!(!asks_for_a_star(&text), "{text}");
+                }
+            }
+        }
     }
 
     /// The paper-workspace banner is snapshot-pinned verbatim in
@@ -1188,6 +1303,7 @@ mod tests {
         let live = build_instructions(
             &[Service::Paper],
             false,
+            true,
             Some(&ActiveWorkspace::Live {
                 name: "prod".into(),
                 mode: "live".into(),
@@ -1195,6 +1311,34 @@ mod tests {
         );
         assert!(live.contains("Workspace: prod (mode: live)"));
         assert!(live.contains("treated as the real account"));
+    }
+
+    /// `kraken_fees` reads the real account even inside a paper workspace.
+    #[test]
+    fn instructions_in_a_paper_workspace_keep_the_two_fee_rates_apart() {
+        let paper = Some(&ActiveWorkspace::Paper {
+            name: "sandbox".into(),
+        });
+        let text = build_instructions(&[Service::Account, Service::Paper], false, true, paper);
+        assert!(text.contains("the real Kraken account's fee rates"));
+        assert!(text.contains("the workspace's own maker_fee_rate"));
+        let live = ActiveWorkspace::Live {
+            name: "prod".into(),
+            mode: "live".into(),
+        };
+        for workspace in [None, Some(&live)] {
+            let text = build_instructions(&[Service::Account], false, true, workspace);
+            assert!(text.contains("the real Kraken account's fee rates"));
+            assert!(!text.contains("the workspace's own maker_fee_rate"));
+        }
+    }
+
+    #[test]
+    fn instructions_name_the_file_flag_only_until_it_is_on() {
+        let without = build_instructions(&[Service::Trade], true, false, None);
+        assert!(without.contains("--allow-local-files"), "{without}");
+        let with = build_instructions(&[Service::Trade], true, true, None);
+        assert!(!with.contains("--allow-local-files"), "{with}");
     }
 
     #[test]
@@ -1249,6 +1393,15 @@ mod tests {
         assert!(
             !financial.contains_key("acknowledged"),
             "gate flags are not financial: {financial:?}"
+        );
+
+        args.remove("volume");
+        args.insert("spend".into(), serde_json::json!("50.00"));
+        assert_eq!(
+            financial_arguments(Some(&args))
+                .get("spend")
+                .and_then(Value::as_str),
+            Some("50.00")
         );
 
         let mut withdraw = serde_json::Map::new();

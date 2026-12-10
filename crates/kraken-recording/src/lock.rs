@@ -133,10 +133,14 @@ pub fn lock_path(path: &Path) -> PathBuf {
 }
 
 /// Open (creating if absent, never truncating) the lock file, with its parent
-/// directories in place.
+/// directories in place. A new directory is 0700: it can be the config dir.
 fn open_lock_file(lock_path: &Path) -> Result<fs::File> {
     if let Some(parent) = lock_path.parent() {
-        fs::create_dir_all(parent)?;
+        let mut dirs = fs::DirBuilder::new();
+        dirs.recursive(true);
+        #[cfg(unix)]
+        std::os::unix::fs::DirBuilderExt::mode(&mut dirs, 0o700);
+        dirs.create(parent)?;
     }
     Ok(fs::OpenOptions::new()
         .create(true)

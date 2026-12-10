@@ -8,7 +8,7 @@
 
 use crate::{
     error::{Error, Result},
-    frames::capture::{RecordingIntegrity, load_sidecar, tapes_root},
+    frames::capture::{RecordingIntegrity, load_sidecar, resolve, tapes_root},
     lock::is_lock_held,
 };
 use chrono::{DateTime, Utc};
@@ -208,6 +208,39 @@ pub fn describe_tape(tape: &TapeRef, path: &Path, backend: TapeBackend) -> TapeE
     }
 }
 
+/// The backends tape `id` holds data in with no live writer, judged by the rule
+/// each backend's sink bootstraps on.
+pub fn backends_at_rest(base: &Path, id: &str) -> Vec<TapeBackend> {
+    TapeBackend::supported()
+        .iter()
+        .copied()
+        .filter(|&backend| {
+            let path = resolve(base, id, backend.extension());
+            !is_lock_held(&path) && holds_data(backend, &path)
+        })
+        .collect()
+}
+
+fn holds_data(backend: TapeBackend, path: &Path) -> bool {
+    match path.try_exists() {
+        Ok(true) => {}
+        Ok(false) => return false,
+        Err(err) => {
+            tracing::warn!(path = %path.display(), %err, "cannot read tape file metadata");
+            return false;
+        }
+    }
+    let held = match backend {
+        #[cfg(feature = "duckdb")]
+        TapeBackend::Duckdb => crate::frames::duckdb::holds_recording(path),
+        _ => crate::frames::jsonl::holds_frames(path),
+    };
+    held.unwrap_or_else(|err| {
+        tracing::warn!(path = %path.display(), %err, "cannot read tape file");
+        false
+    })
+}
+
 /// Frames a tape holds, read cheaply at list time and keyed off the file
 /// extension: DuckDB's persisted `last_seq` high-water mark, or a JSONL line
 /// count (one frame per line). `None` when the file can't be read (a
@@ -284,8 +317,66 @@ pub fn list_recordings(base: &Path) -> Result<Vec<TapeEntry>> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::frames::capture::resolve;
     use proptest::prelude::*;
+
+    #[test]
+    fn an_empty_tape_file_holds_no_backend() {
+        let base = tempfile::tempdir().unwrap();
+        let path = resolve(base.path(), "t", TapeBackend::Jsonl.extension());
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, "").unwrap();
+        assert!(backends_at_rest(base.path(), "t").is_empty());
+        std::fs::write(&path, "frame\n").unwrap();
+        assert_eq!(backends_at_rest(base.path(), "t"), [TapeBackend::Jsonl]);
+    }
+
+    #[cfg(feature = "duckdb")]
+    fn declaration() -> crate::frames::capture::RecordingDeclaration {
+        crate::frames::capture::RecordingDeclaration {
+            source: crate::schema::SOURCE.to_string(),
+            symbols: vec!["BTC/USD".into()],
+            channels: vec!["ticker".into()],
+            window_start: "2026-01-01T00:00:00Z".parse().unwrap(),
+            cli_version: "test".into(),
+        }
+    }
+
+    #[cfg(feature = "duckdb")]
+    #[test]
+    fn a_two_backend_tape_holds_both_backends() {
+        let base = tempfile::tempdir().unwrap();
+        let jsonl = resolve(base.path(), "t", TapeBackend::Jsonl.extension());
+        std::fs::create_dir_all(jsonl.parent().unwrap()).unwrap();
+        std::fs::write(&jsonl, "frame\n").unwrap();
+        let duckdb = resolve(base.path(), "t", TapeBackend::Duckdb.extension());
+        drop(crate::frames::DuckdbSink::open(&duckdb, &declaration()).unwrap());
+        assert_eq!(
+            backends_at_rest(base.path(), "t"),
+            [TapeBackend::Jsonl, TapeBackend::Duckdb]
+        );
+    }
+
+    /// A crash between the engine creating the file and the bootstrap leaves a
+    /// non-empty DuckDB file with no tables, which the sink treats as new.
+    #[cfg(feature = "duckdb")]
+    #[test]
+    fn a_duckdb_file_without_tables_holds_no_backend() {
+        let base = tempfile::tempdir().unwrap();
+        let duckdb = resolve(base.path(), "t", TapeBackend::Duckdb.extension());
+        drop(crate::frames::duckdb::Db::open(&duckdb).unwrap());
+        assert!(std::fs::metadata(&duckdb).unwrap().len() > 0);
+        assert!(backends_at_rest(base.path(), "t").is_empty());
+    }
+
+    #[test]
+    fn a_backend_another_recorder_holds_is_not_at_rest() {
+        let base = tempfile::tempdir().unwrap();
+        let path = resolve(base.path(), "t", TapeBackend::Jsonl.extension());
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, "frame\n").unwrap();
+        let _writer = crate::lock::FileLock::acquire(&path, "tape").unwrap();
+        assert!(backends_at_rest(base.path(), "t").is_empty());
+    }
 
     #[test]
     fn frame_count_reads_jsonl_lines_and_is_unknown_for_foreign_files() {

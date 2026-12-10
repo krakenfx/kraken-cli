@@ -12,6 +12,7 @@ use kraken_lab::{
     OutcomeResult, PlannedSession, ScoreSource, Scorecard, ScoredSession, SessionResult,
     TradeStats,
 };
+use kraken_workspace::{Ledger, session::predates_live};
 use rust_decimal::Decimal;
 
 #[cfg(test)]
@@ -52,7 +53,8 @@ mod guard_seam_tests {
 /// The scope's lab with `tape:` refs pointed at the global shared library
 /// (market memory is never workspace-scoped).
 fn lab_in(ctx: &AppContext) -> Result<Lab> {
-    Ok(Lab::new(ctx.scoped_base()?).with_library(crate::config::config_dir()?))
+    let ledger = ctx.ledger()?;
+    Ok(Lab::new(ledger.scope()).with_library(ledger.root()))
 }
 
 impl Execute for Score {
@@ -62,11 +64,9 @@ impl Execute for Score {
             .parse()
             .unwrap_or(kraken_workspace::session::SessionRefSpec::Latest);
         super::session::ensure_session_stopped(ctx, &self.session)?;
-        let (scope, _) = super::session::scope_dir(ctx)?;
-        let (session_id, manifest) = kraken_workspace::session::resolve(&scope, &spec)?;
-        let scored = Lab::new(&scope)
-            .with_library(crate::config::config_dir()?)
-            .score(session_id.ordinal(), self.experiment.as_deref())?;
+        let (session_id, manifest) =
+            kraken_workspace::session::resolve(ctx.ledger()?.scope(), &spec)?;
+        let scored = lab_in(ctx)?.score(session_id.ordinal(), self.experiment.as_deref())?;
         let mut out = output(&scored)?;
         out.stamp_session(&session_id.to_string());
         stamp_scope(
@@ -88,11 +88,9 @@ impl Execute for Curve {
             .parse()
             .unwrap_or(kraken_workspace::session::SessionRefSpec::Latest);
         super::session::ensure_session_stopped(ctx, &self.session)?;
-        let (scope, _) = super::session::scope_dir(ctx)?;
-        let (session_id, manifest) = kraken_workspace::session::resolve(&scope, &spec)?;
-        let replay = Lab::new(&scope)
-            .with_library(crate::config::config_dir()?)
-            .curve(session_id.ordinal())?;
+        let (session_id, manifest) =
+            kraken_workspace::session::resolve(ctx.ledger()?.scope(), &spec)?;
+        let replay = lab_in(ctx)?.curve(session_id.ordinal())?;
         let mut out = curve_output(&replay)?;
         out.stamp_session(&session_id.to_string());
         stamp_scope(
@@ -138,7 +136,7 @@ fn curve_output(replay: &kraken_lab::Replay) -> Result<CommandOutput> {
             unmarked.join(", ")
         ));
     }
-    let mut out = CommandOutput::new(data, headers, rows);
+    let mut out = CommandOutput::records(data, headers, rows);
     if !footer.is_empty() {
         out = out.with_footer(footer);
     }
@@ -158,17 +156,12 @@ fn stamp_scope(
     ctx: &AppContext,
     window_anchor: Option<chrono::DateTime<chrono::Utc>>,
 ) -> Result<()> {
-    match super::workspace_guard::active_mode(ctx)? {
-        super::workspace_guard::ActiveMode::Live(manifest) => {
-            let scope = ctx.scoped_base()?;
-            super::workspace_guard::stamp_session_money(out, &manifest, &scope, window_anchor)?;
-        }
-        super::workspace_guard::ActiveMode::Paper(manifest) => out.stamp_workspace(&manifest.name),
-        // Left unlabelled although it scores the real account's own fills:
-        // `stamp_live_scope` would claim an allocation the scope lacks.
-        super::workspace_guard::ActiveMode::Master => {}
-    }
-    Ok(())
+    super::session::stamp_session_money(
+        out,
+        ctx.ledger()?,
+        &ctx.venues.spot_account(),
+        window_anchor,
+    )
 }
 
 impl Execute for New {
@@ -178,8 +171,8 @@ impl Execute for New {
             &self.hypothesis,
             self.strategy,
             Criteria {
-                min_return_pct: self.min_return_pct,
-                max_drawdown_pct: self.max_drawdown_pct,
+                min_return_pct: self.min_return_pct.map(Into::into),
+                max_drawdown_pct: self.max_drawdown_pct.map(Into::into),
                 min_fills: self.min_fills,
             },
             &self.sessions,
@@ -197,7 +190,17 @@ impl Execute for Show {
 
 impl Execute for Compare {
     async fn execute(self, ctx: &AppContext) -> Result<CommandOutput> {
-        let comparison = lab_in(ctx)?.compare(&self.name)?;
+        let mut comparison = lab_in(ctx)?.compare(&self.name)?;
+        // An unstopped row says what `lab score` says, so an aborted session
+        // is never told to stop.
+        for outcome in &mut comparison.outcomes {
+            if let Some(message) = super::session::readback_refusal(ctx, &outcome.session.session)?
+            {
+                outcome.result = OutcomeResult::Failed {
+                    error: format!("validation: {message}"),
+                };
+            }
+        }
         let mut out = comparison_output(&comparison)?;
         stamp_compare_scope(&mut out, ctx, &comparison)?;
         Ok(out)
@@ -213,16 +216,16 @@ fn stamp_compare_scope(
     ctx: &AppContext,
     comparison: &Comparison,
 ) -> Result<()> {
-    let manifest = match super::workspace_guard::active_mode(ctx)? {
-        super::workspace_guard::ActiveMode::Live(manifest) => manifest,
-        super::workspace_guard::ActiveMode::Paper(manifest) => {
-            out.stamp_workspace(&manifest.name);
+    let workspace = match ctx.ledger()? {
+        Ledger::Allocation(workspace) => workspace,
+        Ledger::Simulated(workspace) => {
+            out.stamp_workspace(workspace.name().as_ref());
             return Ok(());
         }
-        super::workspace_guard::ActiveMode::Master => return Ok(()),
+        Ledger::Account(_) => return Ok(()),
     };
-    super::workspace_guard::warn_live_workspace(&manifest);
-    let live_since = super::workspace_guard::live_since(&ctx.scoped_base()?)?;
+    super::workspace_guard::warn_live_workspace(workspace, &ctx.venues.spot_account());
+    let live_since = workspace.live_since()?;
     let scored: Vec<(&SessionResult, chrono::DateTime<chrono::Utc>)> = comparison
         .outcomes
         .iter()
@@ -233,13 +236,14 @@ fn stamp_compare_scope(
         .collect();
     let paper_era: Vec<String> = scored
         .iter()
-        .filter(|(_, ended)| super::workspace_guard::predates_live(Some(*ended), live_since))
+        .filter(|(_, ended)| predates_live(Some(*ended), live_since))
         .map(|(outcome, _)| outcome.session.session.clone())
         .collect();
+    let name = workspace.name().as_ref();
     if !scored.is_empty() && paper_era.len() == scored.len() {
-        out.stamp_paper_era_scope(&manifest.name);
+        out.stamp_paper_era_scope(name);
     } else {
-        out.stamp_live_scope(&manifest.name);
+        out.stamp_live_scope(name);
         out.stamp_paper_era_sessions(&paper_era);
     }
     Ok(())
@@ -330,7 +334,7 @@ fn comparison_output(comparison: &Comparison) -> Result<CommandOutput> {
         format!("Caveat: {COMPARISON_CAVEAT}"),
     ];
     Ok(
-        CommandOutput::new(data, headers, comparison_rows(&comparison.outcomes))
+        CommandOutput::records(data, headers, comparison_rows(&comparison.outcomes))
             .with_footer(footer),
     )
 }
@@ -510,7 +514,7 @@ fn output(scored: &ScoredSession) -> Result<CommandOutput> {
         obj.insert("experiment".into(), serde_json::json!(judged.experiment));
         obj.insert("verdict".into(), serde_json::to_value(&judged.verdict)?);
     }
-    Ok(CommandOutput::new(data, headers, rows))
+    Ok(CommandOutput::records(data, headers, rows))
 }
 
 fn verdict_rows(judged: &Judged) -> Vec<Vec<String>> {
@@ -734,7 +738,7 @@ fn signed(amount: Decimal) -> String {
 mod tests {
     use super::*;
     use kraken_lab::SessionRef;
-    use kraken_paper::{OrderSide, account::Origin};
+    use kraken_paper::{OrderSide, spot::account::Origin};
     use kraken_session::{
         manifest::SessionOutcome,
         timeline::fixtures::{self, SessionBuilder},
@@ -765,7 +769,52 @@ mod tests {
         let LabCommand::New(new) = cli.cmd else {
             panic!("expected the `new` subcommand");
         };
-        assert_eq!(new.min_return_pct, Some(dec!(-5)));
+        assert_eq!(new.min_return_pct.map(Decimal::from), Some(dec!(-5)));
+    }
+
+    /// Regression: `Decimal::from_str` read `0_01` as 1, and took `.5`, `1e-2`
+    /// and `+0`, though the published schema's pattern refuses them all.
+    #[test]
+    fn a_percentage_outside_the_pattern_is_refused_at_the_parse() {
+        use clap::Parser;
+        #[derive(Parser)]
+        struct TestCli {
+            #[command(subcommand)]
+            cmd: LabCommand,
+        }
+        for flag in ["--min-return-pct", "--max-drawdown-pct"] {
+            for pct in ["0_01", ".5", "1e-2", "+0", "1e2"] {
+                let parsed = TestCli::try_parse_from([
+                    "kraken",
+                    "new",
+                    "exp",
+                    "--hypothesis",
+                    "h",
+                    flag,
+                    pct,
+                ]);
+                let Err(err) = parsed else {
+                    panic!("{flag} {pct} parsed");
+                };
+                assert_eq!(err.kind(), clap::error::ErrorKind::ValueValidation, "{err}");
+            }
+        }
+    }
+
+    /// A tool call meets the same grammar through `serde`.
+    #[test]
+    fn a_percentage_outside_the_pattern_is_refused_of_a_tool_call() {
+        let call = |pct: serde_json::Value| {
+            let arguments =
+                serde_json::json!({"name": "exp", "hypothesis": "h", "min_return_pct": pct});
+            kraken_contract::tool::Surface::shared()
+                .command("kraken_lab_new", arguments.as_object().cloned().unwrap())
+        };
+        for pct in ["0_01", ".5", "1e-2", "+0"] {
+            assert!(call(pct.into()).is_err(), "{pct}");
+        }
+        call("-5".into()).expect("a signed percentage is one");
+        call(serde_json::json!(2.5)).expect("a JSON number is one");
     }
 
     fn scorecard() -> Scorecard {
@@ -789,6 +838,7 @@ mod tests {
             ended_at: "2026-01-01T00:00:04+00:00".parse().unwrap(),
             final_value: dec!(10_187),
             pnl: dec!(187),
+            reconciled: None,
         });
         kraken_lab::score(&builder.session(None, manifest)).unwrap()
     }
@@ -1001,6 +1051,17 @@ mod tests {
         assert_eq!(out.data["sessions"], serde_json::json!([]));
         assert_eq!(out.data["pass_count"], 0);
         assert_eq!(out.data["total"], 0);
+    }
+
+    #[test]
+    fn a_one_session_comparison_takes_its_workspace_as_a_footer_line() {
+        let experiment = experiment(dec!(1.0));
+        let comparison = comparison(&experiment, vec![scored_outcome(&experiment, 1)]);
+        let mut out = comparison_output(&comparison).unwrap();
+        let rows = out.rows.clone();
+        out.stamp_workspace("sandbox");
+        assert_eq!(out.rows, rows, "no `Workspace` line under the session");
+        assert_eq!(out.footer.last().unwrap(), "Workspace: sandbox");
     }
 
     #[test]

@@ -15,7 +15,7 @@
 
 use schemars::{
     Schema,
-    transform::{Transform, transform_subschemas},
+    transform::{RecursiveTransform, Transform, transform_subschemas},
 };
 use serde_json::{Map, Value};
 use std::borrow::Cow;
@@ -27,6 +27,12 @@ use std::borrow::Cow;
 /// grows one does not quietly stop being reshaped.
 pub(super) fn portable(schema: &mut Schema) {
     Portable.transform(schema);
+}
+
+/// Normalize output prose without changing which values a response may
+/// serialize.
+pub(super) fn unwrap_descriptions(schema: &mut Schema) {
+    RecursiveTransform(unwrap_description).transform(schema);
 }
 
 struct Portable;
@@ -196,9 +202,10 @@ fn close_object(schema: &mut Schema) {
 /// Adds `fields` to the schema's `required` list.
 ///
 /// A list argument clap marks `required` arrives through `serde` as an empty
-/// `Vec`, so nothing in the generated schema says it must carry a value. The
-/// [`Rule::NonEmpty`](super::Rule::NonEmpty) that refuses the empty call is
-/// where that fact is declared; this publishes it.
+/// `Vec`, and a [`Rule::Given`](super::Rule::Given) argument is optional on the
+/// command line only, so the generated schema says neither. The
+/// [`Rule::NonEmpty`](super::Rule::NonEmpty) or `Given` that refuses the call
+/// is where that fact is declared; this publishes it.
 pub(super) fn require(schema: &mut Schema, fields: &[&str]) {
     if fields.is_empty() {
         return;

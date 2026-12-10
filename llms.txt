@@ -7,16 +7,28 @@ Agent-first CLI for trading crypto, stocks, forex, and derivatives on Kraken wit
 - [CONTEXT.md](https://raw.githubusercontent.com/krakenfx/kraken-cli/main/CONTEXT.md): Runtime context for tool-using agents
 - [AGENTS.md](https://raw.githubusercontent.com/krakenfx/kraken-cli/main/AGENTS.md): Full integration guide for agent builders
 - [CLAUDE.md](https://raw.githubusercontent.com/krakenfx/kraken-cli/main/CLAUDE.md): Anthropic-specific guidance
-- [README.md](https://raw.githubusercontent.com/krakenfx/kraken-cli/main/README.md): Install, commands and troubleshooting
+- [README.md](https://raw.githubusercontent.com/krakenfx/kraken-cli/main/README.md): Install, agent setup, guide index
 
 ## Machine Contracts
 
-- [agents/tool-catalog.json](https://raw.githubusercontent.com/krakenfx/kraken-cli/main/agents/tool-catalog.json): Canonical command catalog (188 commands, with generated argument schemas, `dangerous` flags and a `reach` field that says which are MCP tools)
+- [agents/tool-catalog.json](https://raw.githubusercontent.com/krakenfx/kraken-cli/main/agents/tool-catalog.json): Canonical command catalog (191 commands, with generated argument schemas, `dangerous` flags and a `reach` field that says which are MCP tools)
 - [agents/error-catalog.json](https://raw.githubusercontent.com/krakenfx/kraken-cli/main/agents/error-catalog.json): Error categories and retry guidance
 
 ## Workflow Skills
 
 - [skills/INDEX.md](https://raw.githubusercontent.com/krakenfx/kraken-cli/main/skills/INDEX.md): Goal-oriented SKILL.md packages for execution, market intel, paper testing, and risk operations
+
+## Guides
+
+- [For AI agents](https://raw.githubusercontent.com/krakenfx/kraken-cli/main/guides/ai-agents.md): Sign-in, rules
+- [Install](https://raw.githubusercontent.com/krakenfx/kraken-cli/main/guides/installation.md): Verify, build, PATH
+- [Quick start](https://raw.githubusercontent.com/krakenfx/kraken-cli/main/guides/quick-start.md): First order
+- [Authentication](https://raw.githubusercontent.com/krakenfx/kraken-cli/main/guides/authentication.md): OAuth, API keys
+- [Paper trading](https://raw.githubusercontent.com/krakenfx/kraken-cli/main/guides/paper-trading.md): Spot and futures commands
+- [MCP server](https://raw.githubusercontent.com/krakenfx/kraken-cli/main/guides/mcp.md): Clients, approval
+- [Workspaces](https://raw.githubusercontent.com/krakenfx/kraken-cli/main/guides/workspaces.md): Commands, sessions, lab
+- [Commands](https://raw.githubusercontent.com/krakenfx/kraken-cli/main/guides/commands.md): Other commands, errors
+- [Troubleshooting](https://raw.githubusercontent.com/krakenfx/kraken-cli/main/guides/troubleshooting.md)
 
 ## Docs Site
 
@@ -27,4 +39,4 @@ Agent-first CLI for trading crypto, stocks, forex, and derivatives on Kraken wit
 
 - `tool-catalog.json` is the single source of truth for command discovery.
 - `kraken-mcp -s market,paper,feedback` starts the built-in MCP server over stdio with no live-trading tools. Add `trade` only with a least-privilege API key.
-- Install: `curl --proto '=https' --tlsv1.2 -LsSf https://github.com/krakenfx/kraken-cli/releases/latest/download/kraken-cli-installer.sh | sh`
+- Install (ask your human first): `curl --proto '=https' --tlsv1.2 -LsSf https://github.com/krakenfx/kraken-cli/releases/latest/download/kraken-cli-installer.sh | sh`

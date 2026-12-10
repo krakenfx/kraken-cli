@@ -7,7 +7,7 @@ use crate::{
     output::{CommandOutput, rounded},
 };
 use kraken_contract::explain::{ExplainCommand, Pnl};
-use kraken_paper::account::Origin;
+use kraken_paper::spot::account::Origin;
 use kraken_replay::{
     ComponentKind, ComponentLine, MissedFill, OriginSlice, PnlReport, TradeLine, WindowSummary,
 };
@@ -22,25 +22,16 @@ impl Execute for Pnl {
         out.stamp_session(&session_id.to_string());
         // The most detailed money read in the CLI, and the last one still
         // reporting real fills without saying they are real.
-        match super::workspace_guard::active_mode(ctx)? {
-            super::workspace_guard::ActiveMode::Live(manifest) => {
-                let scope = ctx.scoped_base()?;
-                super::workspace_guard::stamp_session_money(
-                    &mut out,
-                    &manifest,
-                    &scope,
-                    window
-                        .manifest
-                        .window
-                        .ended_at
-                        .or(Some(window.manifest.window.started_at)),
-                )?;
-            }
-            super::workspace_guard::ActiveMode::Paper(manifest) => {
-                out.stamp_workspace(&manifest.name);
-            }
-            super::workspace_guard::ActiveMode::Master => {}
-        }
+        super::session::stamp_session_money(
+            &mut out,
+            ctx.ledger()?,
+            &ctx.venues.spot_account(),
+            window
+                .manifest
+                .window
+                .ended_at
+                .or(Some(window.manifest.window.started_at)),
+        )?;
         Ok(out)
     }
 }
@@ -54,7 +45,7 @@ fn output(report: &PnlReport) -> Result<CommandOutput> {
     rows.extend(report.missed_fills.orders.iter().map(missed_row));
     rows.extend(report.attribution.iter().map(attribution_row));
     rows.extend(report.caveats.iter().map(|caveat| caveat_row(caveat)));
-    Ok(CommandOutput::new(
+    Ok(CommandOutput::records(
         serde_json::to_value(report)?,
         headers,
         rows,

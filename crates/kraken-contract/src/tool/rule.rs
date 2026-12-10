@@ -34,14 +34,18 @@ pub enum Rule {
     /// Exactly one of these must be given — clap's `required_unless_present`
     /// pair plus the `conflicts_with` that keeps them apart.
     ExactlyOne(&'static [&'static str]),
-    /// At least one of these must be given — clap's `required_unless_present`
-    /// pair without a conflict, where giving both is a legitimate call
-    /// (`futures cancel` takes either ID, and both together name the same
-    /// order twice).
+    /// At least one of these must be given — a clap `ArgGroup` that is
+    /// `required` and `multiple`.
     AtLeastOne(&'static [&'static str]),
     /// A list argument that must carry at least one value — clap's `required`
     /// on a `Vec`, which `#[serde(default)]` would otherwise let arrive empty.
     NonEmpty(&'static str),
+    /// An argument a tool call must give; the command line may use one the
+    /// schema omits instead (`feedback --input-file`).
+    Given(&'static str),
+    /// An argument that stands for the others, so it never comes with any of
+    /// them — clap's `conflicts_with_all` on it.
+    Excludes(&'static str, &'static [&'static str]),
 }
 
 impl Rule {
@@ -50,7 +54,10 @@ impl Rule {
     pub fn mentions(&self) -> Vec<&'static str> {
         match self {
             Self::ExactlyOne(fields) | Self::AtLeastOne(fields) => fields.to_vec(),
-            Self::NonEmpty(field) => vec![field],
+            Self::NonEmpty(field) | Self::Given(field) => vec![field],
+            Self::Excludes(field, others) => std::iter::once(*field)
+                .chain(others.iter().copied())
+                .collect(),
         }
     }
 
@@ -61,6 +68,13 @@ impl Rule {
             Self::ExactlyOne(fields) => format!("give exactly one of {}", list(fields)),
             Self::AtLeastOne(fields) => format!("give at least one of {}", list(fields)),
             Self::NonEmpty(field) => format!("`{field}` must list at least one value"),
+            Self::Given(field) => format!("give `{field}`"),
+            Self::Excludes(field, others) => {
+                format!(
+                    "give `{field}` alone, or any of {} without it",
+                    list(others)
+                )
+            }
         }
     }
 
@@ -78,9 +92,18 @@ impl Rule {
             },
             Self::AtLeastOne(fields) => given(fields, arguments)
                 .is_empty()
-                .then(|| format!("give one of {}", list(fields))),
+                .then(|| format!("give at least one of {}", list(fields))),
             Self::NonEmpty(field) => {
                 (!present(arguments, field)).then(|| format!("`{field}` needs at least one value"))
+            }
+            Self::Given(field) => (!present(arguments, field)).then(|| format!("give `{field}`")),
+            Self::Excludes(field, others) => {
+                if !present(arguments, field) {
+                    return None;
+                }
+                let with = given(others, arguments);
+                (!with.is_empty())
+                    .then(|| format!("`{field}` cannot come with {}; drop one side", list(&with)))
             }
         }
     }
@@ -176,18 +199,41 @@ mod tests {
         assert!(why.is_some(), "two nulls give neither side");
     }
 
-    /// `futures cancel` takes either ID and clap declares no conflict, so both
-    /// together is a call it accepts — only neither is a refusal.
+    /// Several are fine, where `ExactlyOne` would call them exclusive.
     #[test]
-    fn at_least_one_accepts_both_and_refuses_neither() {
-        let rule = Rule::AtLeastOne(&["order_id", "cli_ord_id"]);
+    fn at_least_one_refuses_none_and_takes_several() {
+        let rule = Rule::AtLeastOne(&["size", "price", "stop_price"]);
+        let why = rule
+            .violation(&arguments(serde_json::json!({"order_id": "X"})))
+            .expect("nothing to change is a violation");
+        assert_eq!(why, "give at least one of `size`, `price`, `stop_price`");
         assert!(
             rule.violation(&arguments(
-                serde_json::json!({"order_id": "1", "cli_ord_id": "abc"})
+                serde_json::json!({"size": "1", "stop_price": "49000"})
             ))
             .is_none()
         );
-        assert!(rule.violation(&arguments(serde_json::json!({}))).is_some());
+    }
+
+    #[test]
+    fn excludes_refuses_the_one_with_any_other_and_takes_the_others_together() {
+        let rule = Rule::Excludes("fee_rate", &["maker_fee_rate", "taker_fee_rate"]);
+        let why = rule
+            .violation(&arguments(
+                serde_json::json!({"fee_rate": "0.001", "taker_fee_rate": "0.002"}),
+            ))
+            .expect("the one with another is a violation");
+        assert_eq!(
+            why,
+            "`fee_rate` cannot come with `taker_fee_rate`; drop one side"
+        );
+        for fine in [
+            serde_json::json!({"fee_rate": "0.001"}),
+            serde_json::json!({"maker_fee_rate": "0.001", "taker_fee_rate": "0.002"}),
+            serde_json::json!({}),
+        ] {
+            assert!(rule.violation(&arguments(fine.clone())).is_none(), "{fine}");
+        }
     }
 
     #[test]
@@ -200,6 +246,21 @@ mod tests {
         );
         assert!(
             rule.violation(&arguments(serde_json::json!({"order_ids": ["1"]})))
+                .is_none()
+        );
+    }
+
+    /// An empty string is no more a feedback body than an absent one.
+    #[test]
+    fn given_refuses_an_absent_or_empty_argument() {
+        let rule = Rule::Given("input_string");
+        assert!(rule.violation(&arguments(serde_json::json!({}))).is_some());
+        assert!(
+            rule.violation(&arguments(serde_json::json!({"input_string": ""})))
+                .is_some()
+        );
+        assert!(
+            rule.violation(&arguments(serde_json::json!({"input_string": "slow"})))
                 .is_none()
         );
     }

@@ -8,13 +8,8 @@
 //! `paper status` against a fresh `$HOME` is a deterministic, offline command:
 //! it returns a stable "not initialized" JSON validation envelope on stdout and
 //! touches no network.
-use assert_cmd::Command;
+use super::common::{PAPER_FEE_ARGS, fund_paper, kraken, kraken_in, log_fields};
 use tempfile::tempdir;
-
-#[allow(deprecated)]
-fn kraken() -> Command {
-    Command::cargo_bin("kraken").unwrap()
-}
 
 /// Enabling logging must not change a single byte of stdout.
 #[test]
@@ -97,4 +92,120 @@ fn silent_by_default_no_debug_or_info() {
 
     let value: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
     assert_eq!(value["error"], "validation");
+}
+
+/// [`kraken_in`] with the default log format, so stderr is JSON lines.
+fn kraken_json_logged(home: &tempfile::TempDir) -> assert_cmd::Command {
+    let mut cmd = kraken_in(home);
+    cmd.env_remove("RUST_LOG").env_remove("KRAKEN_LOG_FORMAT");
+    cmd
+}
+
+/// The `fields` of every stderr event on `target`, after asserting that each
+/// line either stream wrote parses as JSON, as merged `-o json` output must.
+fn events_on(out: &std::process::Output, target: &str) -> Vec<serde_json::Value> {
+    for (stream, bytes) in [("stdout", &out.stdout), ("stderr", &out.stderr)] {
+        for line in String::from_utf8_lossy(bytes).lines() {
+            assert!(
+                line.trim().is_empty() || serde_json::from_str::<serde_json::Value>(line).is_ok(),
+                "{stream} line is not JSON: {line}"
+            );
+        }
+    }
+    log_fields(&out.stderr, target)
+}
+
+/// Regression: the global paper account note was plain text on stderr.
+#[test]
+fn bare_paper_trading_notes_the_global_account_in_json_lines() {
+    let home = tempdir().unwrap();
+    kraken_json_logged(&home)
+        .args(["paper", "init"])
+        .args(PAPER_FEE_ARGS)
+        .assert()
+        .success();
+    let out = kraken_json_logged(&home)
+        .args(["paper", "balance", "-o", "json"])
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    let notes = events_on(&out, "kraken_app::commands::paper");
+    assert_eq!(notes.len(), 1, "{}", String::from_utf8_lossy(&out.stderr));
+    assert_eq!(notes[0]["workspace"], "global");
+}
+
+/// Regression: a paper `recipe run` printed its driver handoff as text lines.
+#[test]
+fn a_paper_recipe_run_hands_off_in_json_lines() {
+    let home = tempdir().unwrap();
+    fund_paper(&home, "playground", "10000");
+    let out = kraken_json_logged(&home)
+        .args([
+            "recipe",
+            "run",
+            "playground",
+            "--from",
+            "tape:ghost",
+            "-o",
+            "json",
+        ])
+        .output()
+        .unwrap();
+    let handoffs = events_on(&out, "kraken::handoff");
+    assert_eq!(
+        handoffs.len(),
+        1,
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(handoffs[0]["driver"], "recipe-playground-dca");
+    assert_eq!(handoffs[0]["workspace"], "playground");
+    assert_eq!(handoffs[0]["status"], "kraken workspace status");
+    assert_eq!(handoffs[0]["real_account"], false);
+    // A replay has no live book for the example market order.
+    assert!(handoffs[0].get("trade").is_none());
+}
+
+/// Regression: the demo printed its watch/trade/stop guidance as text lines.
+#[test]
+fn the_playground_hands_off_in_json_lines() {
+    let home = tempdir().unwrap();
+    fund_paper(&home, "playground", "10000");
+    let out = kraken_json_logged(&home)
+        .env("KRAKEN_WS_PUBLIC_URL", "wss://127.0.0.1:1")
+        .env("KRAKEN_DANGER_ALLOW_ANY_URL_HOST", "1")
+        .env("KRAKEN_WS_RECONNECT_BASE_MS", "1")
+        .args(["playground", "--for", "1s", "-o", "json"])
+        .output()
+        .unwrap();
+    let handoffs = events_on(&out, "kraken::handoff");
+    assert_eq!(
+        handoffs.len(),
+        1,
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(handoffs[0]["workspace"], "playground");
+    assert_eq!(handoffs[0]["status"], "kraken workspace status");
+}
+
+/// The handoff target is kept on, like the real-money one.
+#[test]
+fn a_narrow_rust_log_keeps_the_handoff() {
+    let home = tempdir().unwrap();
+    fund_paper(&home, "playground", "10000");
+    let out = kraken_json_logged(&home)
+        .env("RUST_LOG", "off")
+        .args([
+            "recipe",
+            "run",
+            "playground",
+            "--from",
+            "tape:ghost",
+            "-o",
+            "json",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(events_on(&out, "kraken::handoff").len(), 1);
 }

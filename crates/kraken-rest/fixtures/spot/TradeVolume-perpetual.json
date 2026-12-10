@@ -1,0 +1,60 @@
+{
+  "error": [],
+  "result": {
+    "currency": "ZUSD",
+    "asset_class": "currency",
+    "volume": "0",
+    "inputs": {
+      "domain_spot_volume_30d": "0",
+      "domain_assets_on_platform": "0",
+      "domain_futures_volume_30d": "0"
+    },
+    "fees": {
+      "PF_XBTUSD": {
+        "fee": "0.0225",
+        "minfee": "0.0125",
+        "maxfee": "0.0500",
+        "nextfee": "0.0200",
+        "tiervolume": "500000.00000",
+        "tierfuturesvolume": "75000000.00000",
+        "nextvolume": "1000000.00000",
+        "nextfuturesvolume": "100000000.00000"
+      }
+    },
+    "fees_maker": {
+      "PF_XBTUSD": {
+        "fee": "0.0050",
+        "minfee": "-0.0060",
+        "maxfee": "0.0200",
+        "nextfee": "0.0000",
+        "tiervolume": "500000.00000",
+        "tierfuturesvolume": "75000000.00000",
+        "nextvolume": "1000000.00000",
+        "nextfuturesvolume": "100000000.00000"
+      }
+    },
+    "schedules": [
+      {
+        "pair": "PF_XBTUSD",
+        "class": "derivatives",
+        "tiers": [
+          {
+            "min_spot_volume": "500000.00000",
+            "min_futures_volume": "75000000.00000",
+            "min_assets_on_platform": "600000.00000",
+            "maker_fee": "0.0050",
+            "taker_fee": "0.0225",
+            "active": true
+          },
+          {
+            "min_spot_volume": "1000000.00000",
+            "min_futures_volume": "100000000.00000",
+            "min_assets_on_platform": "1000000.00000",
+            "maker_fee": "0.0000",
+            "taker_fee": "0.0200"
+          }
+        ]
+      }
+    ]
+  }
+}

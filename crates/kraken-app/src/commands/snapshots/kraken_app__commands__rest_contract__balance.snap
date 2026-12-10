@@ -1,19 +1,19 @@
 ---
 source: crates/kraken-app/src/commands/rest_contract.rs
-expression: "json!({\n    \"data\": output.data, \"headers\": output.headers, \"rows\": output.rows,\n    \"footer\": output.footer,\n})"
+expression: json_text(&published)
 ---
 {
   "data": {
     "USD": 171288.6158,
     "EUR": 504861.8946,
-    "BTC": 1011.19088779,
-    "ETH": 818.55,
-    "USDT": 500000.0,
+    "BTC": 1011.1908877900,
+    "ETH": 818.5500000000,
+    "USDT": 500000.00000000,
     "DAI": 9999.9999999999,
-    "DOT": 2.5,
-    "ETH2.S": 198.39708,
-    "ETH2": 2.588557433,
-    "USD.M": 1213029.278
+    "DOT": 2.5000000000,
+    "ETH2.S": 198.3970800000,
+    "ETH2": 2.5885574330,
+    "USD.M": 1213029.2780
   },
   "headers": [
     "Asset",
@@ -22,7 +22,7 @@ expression: "json!({\n    \"data\": output.data, \"headers\": output.headers, \"
   "rows": [
     [
       "BTC",
-      "1011.19088779"
+      "1011.1908877900"
     ],
     [
       "DAI",
@@ -30,19 +30,19 @@ expression: "json!({\n    \"data\": output.data, \"headers\": output.headers, \"
     ],
     [
       "DOT",
-      "2.5"
+      "2.5000000000"
     ],
     [
       "ETH",
-      "818.55"
+      "818.5500000000"
     ],
     [
       "ETH2",
-      "2.588557433"
+      "2.5885574330"
     ],
     [
       "ETH2.S",
-      "198.39708"
+      "198.3970800000"
     ],
     [
       "EUR",
@@ -54,11 +54,11 @@ expression: "json!({\n    \"data\": output.data, \"headers\": output.headers, \"
     ],
     [
       "USD.M",
-      "1213029.278"
+      "1213029.2780"
     ],
     [
       "USDT",
-      "500000.0"
+      "500000.00000000"
     ]
   ],
   "footer": []

@@ -1,9 +1,9 @@
 //! End-to-end CLI wiring tests for the bare `kraken playground` demo: one
-//! command that composes existing primitives — create-or-reuse the
+//! command that composes existing primitives — use the configured
 //! `playground` paper workspace, print how to watch, start a recorded run.
 //! No new state, no engine; these tests pin the composition's contract.
 
-use super::common::{config_dir_in, kraken, kraken_in};
+use super::common::{config_dir_in, fund_paper, kraken, kraken_in, log_fields};
 use predicates::prelude::*;
 
 #[test]
@@ -17,71 +17,47 @@ fn bare_playground_parses_without_a_subcommand() {
         .stdout(predicate::str::contains("--for"));
 }
 
-/// The demo against a dead WS endpoint: the reconnect loop never comes up
-/// (the harness timeout reaps it), but the workspace provisioning and the
-/// guidance happen first — and a second invocation must reuse the account,
-/// never re-fund it.
-///
-/// Only the first invocation asserts the dead stream fails the session, and the
-/// streaming reconnect is deliberately unbounded (unlike the request dial's
-/// `DIAL_MAX_ATTEMPTS`), so only it needs the reaper — its timeout is that
-/// invocation's whole cost. The reuse check bounds itself with `--for` instead
-/// and exits on its own, since it only reads stderr.
 #[test]
-fn demo_creates_the_playground_workspace_once_and_reuses_it() {
+fn demo_requires_a_funded_workspace_and_keeps_its_terms() {
     let home = tempfile::tempdir().unwrap();
-    let demo = |home: &tempfile::TempDir, args: &[&str]| {
-        let mut cmd = kraken_in(home);
-        cmd.env("KRAKEN_WS_PUBLIC_URL", "wss://127.0.0.1:1")
-            .env("KRAKEN_DANGER_ALLOW_ANY_URL_HOST", "1")
-            .env("KRAKEN_WS_RECONNECT_BASE_MS", "1")
-            // Reaped, so this bounds the cost. Provisioning and the guidance
-            // land within ~1s locally; the rest is headroom for a saturated
-            // run, where every sibling test is also spawning this binary.
-            .timeout(std::time::Duration::from_secs(20))
-            .args(args)
-            .output()
-            .unwrap()
-    };
+    kraken_in(&home)
+        .args(["playground", "-o", "json"])
+        .assert()
+        .failure()
+        .stdout(predicate::str::contains("kraken paper init playground"))
+        .stdout(predicate::str::contains("--fee-rate <rate>"))
+        .stdout(predicate::str::contains("--maker-fee-rate <rate>"))
+        .stdout(predicate::str::contains("--taker-fee-rate <rate>"))
+        .stdout(predicate::str::contains("--fee-rates-from <PAIR>"));
+    let dir = config_dir_in(&home).join("workspaces/playground");
+    assert!(!dir.join("workspace.json").exists());
 
-    let first = demo(&home, &["playground", "-o", "json"]);
-    assert!(
-        !first.status.success(),
-        "the dead stream fails the session: {first:?}"
-    );
-    let stderr = String::from_utf8_lossy(&first.stderr);
-    assert!(
-        stderr.contains("playground workspace created"),
-        "first invocation provisions: {stderr}"
-    );
-    let manifest: serde_json::Value = serde_json::from_str(
-        &std::fs::read_to_string(
-            config_dir_in(&home)
-                .join("workspaces")
-                .join("playground")
-                .join("workspace.json"),
-        )
-        .unwrap(),
-    )
-    .unwrap();
-    assert_eq!(manifest["capital"], "10000");
-    assert_eq!(manifest["mode"], "paper");
+    fund_paper(&home, "playground", "1234");
+    let original = std::fs::read(dir.join("workspace.json")).unwrap();
+    kraken_in(&home)
+        .env("KRAKEN_WS_PUBLIC_URL", "wss://127.0.0.1:1")
+        .env("KRAKEN_DANGER_ALLOW_ANY_URL_HOST", "1")
+        .env("KRAKEN_WS_RECONNECT_BASE_MS", "1")
+        .args(["playground", "--for", "1s", "-o", "json"])
+        .assert()
+        .stdout(predicate::str::contains("session_stopped"));
+    assert_eq!(std::fs::read(dir.join("workspace.json")).unwrap(), original);
+}
 
-    // `--for` ends the window itself, so this one never reaches the reaper.
-    let second = demo(&home, &["playground", "--for", "1s", "-o", "json"]);
-    let stderr = String::from_utf8_lossy(&second.stderr);
-    assert!(
-        !stderr.contains("playground workspace created"),
-        "reuse never re-provisions: {stderr}"
-    );
-    // The account is untouched: same capital, no second epoch.
-    let balance = kraken_in(&home)
-        .args(["workspace", "balance", "playground", "-o", "json"])
-        .output()
-        .unwrap();
-    assert!(balance.status.success());
-    let json: serde_json::Value = serde_json::from_slice(&balance.stdout).unwrap();
-    assert_eq!(json["balances"]["USD"]["total"], "10000");
+/// Agents and scripts pipe stdout.
+#[test]
+fn a_piped_demo_prints_no_star_line_and_keeps_it_for_later() {
+    let home = tempfile::tempdir().unwrap();
+    fund_paper(&home, "playground", "1234");
+    kraken_in(&home)
+        .env("KRAKEN_WS_PUBLIC_URL", "wss://127.0.0.1:1")
+        .env("KRAKEN_DANGER_ALLOW_ANY_URL_HOST", "1")
+        .env("KRAKEN_WS_RECONNECT_BASE_MS", "1")
+        .args(["playground", "--for", "1s"])
+        .assert()
+        .success()
+        .stderr(predicate::str::contains("Star us").not());
+    assert!(!config_dir_in(&home).join("star-line-shown").exists());
 }
 
 /// A live-mode manifest under the demo's name refuses at provision — the demo
@@ -121,6 +97,7 @@ fn demo_refuses_a_live_mode_playground_workspace() {
 #[test]
 fn an_inline_command_in_json_mode_prints_no_empty_receipt() {
     let home = tempfile::tempdir().unwrap();
+    fund_paper(&home, "playground", "10000");
     let out = kraken_in(&home)
         .env("KRAKEN_WS_PUBLIC_URL", "wss://127.0.0.1:1")
         .env("KRAKEN_DANGER_ALLOW_ANY_URL_HOST", "1")
@@ -152,9 +129,12 @@ fn an_inline_command_in_json_mode_prints_no_empty_receipt() {
 /// The trade example names the first `--symbols` pair — guidance pointing at
 /// an unrecorded pair would leave the window without marks to score it by.
 #[test]
-fn demo_prints_the_export_hint_and_watch_lines_for_the_recorded_symbol() {
+fn the_demo_handoff_names_the_recorded_symbol() {
     let home = tempfile::tempdir().unwrap();
+    fund_paper(&home, "playground", "10000");
     let out = kraken_in(&home)
+        .env_remove("KRAKEN_LOG_FORMAT")
+        .env_remove("RUST_LOG")
         .env("KRAKEN_WS_PUBLIC_URL", "wss://127.0.0.1:1")
         .env("KRAKEN_DANGER_ALLOW_ANY_URL_HOST", "1")
         .env("KRAKEN_WS_RECONNECT_BASE_MS", "1")
@@ -172,12 +152,16 @@ fn demo_prints_the_export_hint_and_watch_lines_for_the_recorded_symbol() {
         .output()
         .unwrap();
     let stderr = String::from_utf8_lossy(&out.stderr);
-    for needle in [
-        "export KRAKEN_WORKSPACE=playground",
-        "kraken session show",
-        "kraken session stop",
-        "kraken order buy ETH/USD",
-    ] {
-        assert!(stderr.contains(needle), "{needle} missing in: {stderr}");
-    }
+    let handoffs = log_fields(&out.stderr, "kraken::handoff");
+    assert_eq!(handoffs.len(), 1, "{stderr}");
+    let handoff = &handoffs[0];
+    assert_eq!(handoff["workspace"], "playground");
+    assert_eq!(handoff["watch"], "kraken session show");
+    assert_eq!(handoff["stop"], "kraken session stop");
+    assert!(
+        handoff["trade"]
+            .as_str()
+            .is_some_and(|trade| trade.starts_with("kraken order buy ETH/USD")),
+        "{stderr}"
+    );
 }

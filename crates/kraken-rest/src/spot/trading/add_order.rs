@@ -198,6 +198,21 @@ pub enum CloseOrderKind {
     TrailingStopLimit,
 }
 
+impl From<kraken_types::trade::CloseOrderType> for CloseOrderKind {
+    fn from(kind: kraken_types::trade::CloseOrderType) -> Self {
+        use kraken_types::trade::CloseOrderType;
+        match kind {
+            CloseOrderType::Limit => Self::Limit,
+            CloseOrderType::StopLoss => Self::StopLoss,
+            CloseOrderType::TakeProfit => Self::TakeProfit,
+            CloseOrderType::StopLossLimit => Self::StopLossLimit,
+            CloseOrderType::TakeProfitLimit => Self::TakeProfitLimit,
+            CloseOrderType::TrailingStop => Self::TrailingStop,
+            CloseOrderType::TrailingStopLimit => Self::TrailingStopLimit,
+        }
+    }
+}
+
 #[skip_serializing_none]
 #[derive(Serialize)]
 struct CloseBody<'a> {
@@ -372,7 +387,7 @@ mod tests {
     }
 
     fn price(raw: &str) -> OrderPrice {
-        raw.parse().unwrap()
+        raw.parse::<kraken_types::trade::Price>().unwrap().into()
     }
 
     #[test]
@@ -430,10 +445,7 @@ mod tests {
     }
 
     fn kinds() -> impl Strategy<Value = OrderKind> {
-        let p = || {
-            prop::sample::select(vec!["50000", "+10", "#2.5", "3%"])
-                .prop_map(|p| p.parse().unwrap())
-        };
+        let p = || prop::sample::select(vec!["50000", "+10", "-2.5", "+3%"]).prop_map(price);
         let t = || prop::option::of(prop::sample::select(vec![Trigger::Last, Trigger::Index]));
         prop_oneof![
             Just(OrderKind::Market),

@@ -43,7 +43,7 @@ impl Log {
     /// from acquiring the sibling lock.
     pub(crate) fn open(path: PathBuf, purpose: impl Into<String>) -> Result<Self> {
         let lock = FileLock::acquire(&path, purpose)?;
-        OpenOptions::new().create(true).append(true).open(&path)?;
+        open_append(&path)?;
         // Without the directory fsync a crash could roll the creation back,
         // erasing a name that liveness probes already observed.
         fsync_parent(&path)?;
@@ -61,10 +61,7 @@ impl Log {
                 .map_err(|e| Error::Damaged(format!("unencodable log entry: {e}")))?;
             buf.push(b'\n');
         }
-        let mut file = OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&self.path)?;
+        let mut file = open_append(&self.path)?;
         file.write_all(&buf)?;
         file.sync_all()?;
         Ok(())
@@ -79,6 +76,15 @@ impl Log {
             Err(e) => Err(e.into()),
         }
     }
+}
+
+/// Opens a log to append. A new log is 0600: journals hold balances.
+fn open_append(path: &Path) -> std::io::Result<File> {
+    let mut options = OpenOptions::new();
+    options.create(true).append(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    options.open(path)
 }
 
 /// A JSONL entry's `seq` from `line_no`, its **1-based** physical line number

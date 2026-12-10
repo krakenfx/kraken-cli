@@ -6,13 +6,8 @@
 //! itself (subscribe, reconnect/resubscribe, rejection eviction, token
 //! injection) is covered deterministically by the in-crate engine tests.
 
-use assert_cmd::Command;
+use super::common::kraken;
 use predicates::prelude::*;
-
-#[allow(deprecated)]
-fn kraken() -> Command {
-    Command::cargo_bin("kraken").unwrap()
-}
 
 #[test]
 fn streamd_unknown_channel_is_rejected_at_parse_time() {

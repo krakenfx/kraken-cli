@@ -15,6 +15,7 @@ pub struct CancelAllParams {}
 
 impl Request for CancelAllParams {
     const METHOD: &'static str = "cancel_all";
+    const WRITES_ORDERS: bool = true;
     type Response = CountResult;
 
     fn extract(reply: MethodReply) -> Option<CountResult> {

@@ -1,16 +1,26 @@
 //! Shared streaming lifecycle for subscriptions, sinks, monitoring, and
-//! shutdown.
+//! shutdown, for the Spot v2 streams and the Futures v1 feeds alike.
+
+mod event;
+mod lifecycle;
+mod replay;
 
 use crate::{
     cli::AppContext,
     errors::{KrakenError, Result},
-    sink::driver,
+    sink::{StreamSink, driver},
+    venue::{AbortCause, Event, FeedEvent, FeedFrame},
 };
+pub(crate) use event::{Signal, StreamEvent};
 use futures_util::{Stream, StreamExt, stream::BoxStream};
 use itertools::Itertools;
-use kraken_core::{SubscribableChannel, WsSubscription, error::Error as WsError};
-use kraken_recording::CaptureSink;
-use kraken_ws::{AbortCause, Event, StreamClient};
+use kraken_auth::{Engine, EnvNames};
+use kraken_core::{
+    ChannelMessage, SubscribableChannel, WsSubscription, endpoint::Endpoint,
+    error::Error as WsError,
+};
+pub(crate) use lifecycle::Lifecycle;
+pub(crate) use replay::run_replay;
 use std::{future::Future, num::NonZeroU64, time::Duration};
 use tokio::{
     sync::{broadcast, oneshot},
@@ -24,186 +34,98 @@ const EVENT_CAPACITY: usize = 1024;
 /// Bounds teardown after the shutdown signal has already been consumed.
 const TEARDOWN_TIMEOUT: Duration = Duration::from_secs(30);
 
-/// Subscribe `subs` and stream frames into `sink` until shutdown. `ready` is
-/// signalled once, on the first subscribe acknowledgement the server sends back
-/// (the stream is genuinely live); it is dropped unsignalled when the session
-/// ends without one — an unreachable venue or a rejected subscribe never
-/// signals. The *effect* of readiness (e.g. `run start` printing
-/// `session_started`) stays with the caller, which races the receiver against
-/// this future. Callers that need no signal pass `None`.
-pub(crate) async fn run<S>(
-    subs: Vec<WsSubscription>,
-    req_id: Option<NonZeroU64>,
-    ready: Option<oneshot::Sender<()>>,
-    sink: S,
-    duration: Option<Duration>,
-    ctx: &AppContext,
-) -> Result<()>
+/// Starts the `--monitor` task on its own cursor of the broadcast.
+type StartMonitor<E> = Box<dyn FnOnce(broadcast::Receiver<E>) -> JoinHandle<()> + Send>;
+
+/// What a Spot stream subscribes and how its caller bounds it.
+#[derive(Default)]
+pub(crate) struct StreamPlan {
+    pub(crate) subscriptions: Vec<WsSubscription>,
+    /// Stamped on the subscribe requests.
+    pub(crate) req_id: Option<NonZeroU64>,
+    /// Signalled on the first subscribe ack, dropped unsignalled if none
+    /// arrives. What readiness triggers stays with the caller.
+    pub(crate) ready: Option<oneshot::Sender<()>>,
+    /// A wall-clock window that ends the stream when it elapses.
+    pub(crate) duration: Option<Duration>,
+}
+
+/// Subscribe the plan's channels and stream frames into `sink` until shutdown.
+pub(crate) async fn run<S>(plan: StreamPlan, sink: S, ctx: &AppContext) -> Result<()>
 where
-    S: CaptureSink + Send + 'static,
+    S: StreamSink<Item = ChannelMessage, Socket = Endpoint> + Send + 'static,
 {
+    let StreamPlan {
+        subscriptions,
+        req_id,
+        ready,
+        duration,
+    } = plan;
     // Preserve channel classes so token failures can identify unaffected public
     // data.
-    let (private_channels, public_channels): (Vec<_>, Vec<_>) = subs
+    let (private_channels, public_channels): (Vec<_>, Vec<_>) = subscriptions
         .iter()
         .map(WsSubscription::channel)
         .partition(|channel| channel.endpoint().requires_token());
 
-    let cfg = match ctx.ws_config() {
-        Ok(cfg) => cfg,
-        Err(e) => return fail_with_summary(e, ctx).await,
-    };
-    let policy = ctx.ws_reconnect_policy();
-
-    let (client, stream) = match StreamClient::connect(subs, req_id, &cfg, policy).await {
-        Ok(connected) => connected,
-        Err(e) => {
-            let stream_err = match e {
-                WsError::TokenRejected(reason) => {
-                    private_token_error(&private_channels, &public_channels, &reason)
-                }
-                other => other.into(),
-            };
-            return fail_with_summary(stream_err, ctx).await;
+    let opened = match ctx.venues.spot_stream(subscriptions, req_id).await {
+        Ok((client, events)) => {
+            // Report degraded starts distinctly; the connection planner owns skip policy.
+            let skipped_private = client.skipped_for_credentials();
+            tracing::info!(
+                private = private_channels.len().saturating_sub(skipped_private),
+                public = public_channels.len(),
+                skipped_for_credentials = skipped_private,
+                "stream started"
+            );
+            Ok(Opened {
+                handle: client,
+                events: bound_by_duration(events, duration),
+            })
         }
+        Err(WsError::TokenRejected(reason)) => Err(private_token_error(
+            &private_channels,
+            &public_channels,
+            &reason,
+        )),
+        Err(other) => Err(other.into()),
     };
 
-    // Report degraded starts distinctly; the connection planner owns skip policy.
-    let skipped_private = client.skipped_for_credentials();
-    tracing::info!(
-        private = private_channels.len().saturating_sub(skipped_private),
-        public = public_channels.len(),
-        skipped_for_credentials = skipped_private,
-        "stream started"
-    );
-
-    // Readiness waits for the first subscription acknowledgment, not socket
-    // creation.
-    fan_out(
-        bound_by_duration(stream, duration),
-        |events| driver::run(sink, events),
-        ctx.monitor.clone(),
-        shutdown_signal(),
-        ready,
-        client,
-    )
-    .await
+    let monitor = ctx
+        .streaming
+        .monitor
+        .clone()
+        .map(|cfg| -> StartMonitor<Event> {
+            Box::new(move |events| tokio::spawn(crate::monitor::run_monitor(events, cfg)))
+        });
+    fan_out(opened, sink, monitor, shutdown_signal(), ready).await
 }
 
-/// Bound a frame stream to a wall-clock `duration` (a `--duration` run),
-/// ending it when the window elapses or the source finishes first.
-///
-/// The window bounds the *stream*, not the teardown: ending the stream drives
-/// the same graceful finalize as a tape running out, a socket closing, or a
-/// shutdown dropping the source, so the sinks flush the same way down every
-/// path.
-fn bound_by_duration<St>(stream: St, duration: Option<Duration>) -> BoxStream<'static, Event>
+/// Stream one futures feed into `sink` until shutdown, the sink failing (a
+/// closed stdout among them), or the feed giving up. `client` owns the feed's
+/// connection: dropping it at teardown ends the stream.
+pub(crate) async fn run_feed<St, S>(events: St, sink: S, client: impl Send) -> Result<()>
 where
-    St: Stream<Item = Event> + Send + 'static,
+    St: Stream<Item = FeedEvent> + Unpin + Send + 'static,
+    S: StreamSink<Item = FeedFrame, Socket = ()> + Send + 'static,
+{
+    let opened = Opened {
+        handle: client,
+        events,
+    };
+    fan_out(Ok(opened), sink, None, shutdown_signal(), None).await
+}
+
+/// The window ends the stream, not the teardown, so a `--duration` run
+/// finalizes its sinks exactly as a source that ends on its own.
+fn bound_by_duration<E, St>(stream: St, duration: Option<Duration>) -> BoxStream<'static, E>
+where
+    St: Stream<Item = E> + Send + 'static,
 {
     match duration {
         Some(window) => stream.take_until(tokio::time::sleep(window)).boxed(),
         None => stream.boxed(),
     }
-}
-
-/// Drive a recorded tape through the same fan-out pipeline as a live
-/// session: frames are paced by the tape's own timestamps at the
-/// configured speed, re-stamped to session wall time at emission, and
-/// re-recorded into the session's sinks. The session is self-contained
-/// afterwards — timeline, score, and explain read it with zero changes, and
-/// deleting the source tape can never orphan a verdict.
-///
-/// `source_guard` owns the source tape's shared read lock; it is dropped
-/// at teardown like the live client, releasing the reader posture.
-pub(crate) async fn run_replay<S>(
-    frames: Vec<kraken_recording::MarketEvent>,
-    map: kraken_session::manifest::SessionSource,
-    ready: Option<oneshot::Sender<()>>,
-    sink: S,
-    duration: Option<Duration>,
-    source_guard: impl Send + 'static,
-    shutdown: impl Future<Output = ()> + Send + 'static,
-) -> Result<()>
-where
-    S: CaptureSink + Send + 'static,
-{
-    let clock = kraken_replay::PlaybackClock::anchored(map.anchor, map.speed);
-    let paced = futures_util::stream::iter(frames).then(move |event| {
-        let map = map.clone();
-        async move {
-            clock.wait_until_due(event.at).await;
-            Event::Message(restamp(event.frame, &map))
-        }
-    });
-    // A replayed session is "subscribed" the moment its tape opens: the
-    // synthetic ack fires the same readiness signal a live subscribe would.
-    let stream = futures_util::stream::iter([synthetic_ack()?]).chain(paced);
-    // ONE shutdown mechanism, shared with the live path: `fan_out` ends a
-    // session by dropping its `source`. Live, that source is the WS client and
-    // dropping it closes the socket, ending the stream. A replay's stream is
-    // paced in memory, so dropping the read-lock guard alone can't end it — the
-    // pump would sleep out the tape's remaining wall time and wedge the 30s
-    // teardown (a Ctrl-C hanging with "the tape may need a manual check"). Tie
-    // the paced stream's life to the source instead: end it when a stop signal
-    // drops, and hand that signal in AS PART of `source`. Now `drop(source)`
-    // ends the stream for live and replay alike, through the identical path.
-    let (stop_tx, stop_rx) = oneshot::channel::<()>();
-    let stream = bound_by_duration(stream, duration)
-        .take_until(async move {
-            let _ = stop_rx.await;
-        })
-        .boxed();
-    fan_out(
-        stream,
-        |events| driver::run(sink, events),
-        None,
-        shutdown,
-        ready,
-        (source_guard, stop_tx),
-    )
-    .await
-}
-
-/// Rewrite a frame's exchange timestamps onto the session clock. Both read
-/// backends derive a frame's merge instant from these payload stamps, so
-/// re-stamping at emission is what keeps the re-recorded tape interleaving
-/// with the account journal under the ordinary `(at, track, seq)` order.
-fn restamp(
-    mut frame: kraken_core::ChannelMessage,
-    map: &kraken_session::manifest::SessionSource,
-) -> kraken_core::ChannelMessage {
-    use kraken_core::subscribe::ChannelData;
-    let retime = |ts: &mut String| {
-        if let Ok(parsed) = ts.parse::<chrono::DateTime<chrono::Utc>>() {
-            *ts = map
-                .session_time(parsed)
-                .to_rfc3339_opts(chrono::SecondsFormat::Micros, true);
-        }
-    };
-    match &mut frame.body {
-        ChannelData::Ticker(entries) => entries.iter_mut().for_each(|e| retime(&mut e.timestamp)),
-        ChannelData::Trade(entries) => entries.iter_mut().for_each(|e| retime(&mut e.timestamp)),
-        ChannelData::Book(entries) => entries.iter_mut().for_each(|e| retime(&mut e.timestamp)),
-        ChannelData::Ohlc(entries) => entries
-            .iter_mut()
-            .filter_map(|e| e.timestamp.as_mut())
-            .for_each(retime),
-        // Channels without a per-entry stamp keep their payload verbatim.
-        _ => {}
-    }
-    frame
-}
-
-/// The readiness ack ([`pump_events`] keys on the first `Event::Ack`),
-/// built through serde because `MethodReply` has no public constructor.
-fn synthetic_ack() -> Result<Event> {
-    let response = serde_json::from_value(serde_json::json!({
-        "method": "subscribe",
-        "success": true
-    }))
-    .map_err(|e| KrakenError::Parse(format!("static replay ack shape: {e}")))?;
-    Ok(Event::Ack(response))
 }
 
 /// Resolve when the OS asks the process to stop: Ctrl-C (SIGINT) everywhere,
@@ -277,9 +199,10 @@ fn private_token_error(
     reason: &str,
 ) -> KrakenError {
     let join = |channels: &[SubscribableChannel]| channels.iter().join(", ");
+    let EnvNames { key, secret } = Engine::Spot.env_names();
     let mut message = format!(
         "the private channels ({}) require valid API credentials — minting the WebSocket token \
-         failed: {reason}. Check KRAKEN_API_KEY/KRAKEN_API_SECRET",
+         failed: {reason}. Check {key}/{secret}",
         join(private),
     );
     if public.is_empty() {
@@ -291,30 +214,6 @@ fn private_token_error(
         ));
     }
     KrakenError::Auth(message)
-}
-
-/// Fail the session while honoring the monitored-session contract: every
-/// monitored run ends with the monitor's final `summary` line, even one that
-/// failed before a socket opened — tooling tails stderr for it on every
-/// session. The session's own error stays in front of any monitor failure.
-async fn fail_with_summary(error: KrakenError, ctx: &AppContext) -> Result<()> {
-    let monitor_result = close_out_monitor(ctx.monitor.clone()).await;
-    keep_first(Err(error), monitor_result, "monitor")
-}
-
-/// Run the `--monitor` task against an already-closed broadcast, so it emits
-/// its final zero-count `summary` line and exits at once. The path for a
-/// session that failed before any socket opened: the monitored-session contract
-/// — every session ends with a summary — must hold on the failure path too.
-/// No-op without `--monitor`.
-async fn close_out_monitor(monitor_cfg: Option<crate::monitor::MonitorConfig>) -> Result<()> {
-    let Some(cfg) = monitor_cfg else {
-        return Ok(());
-    };
-    let (closed_tx, closed_rx) = broadcast::channel(1);
-    drop(closed_tx);
-    let handle = tokio::spawn(crate::monitor::run_monitor(closed_rx, cfg));
-    await_monitor(Some(handle)).await
 }
 
 /// Await the `--monitor` task's final `summary` line and its exit status, if
@@ -346,54 +245,45 @@ fn keep_first(primary: Result<()>, secondary: Result<()>, secondary_stage: &str)
     primary.and(secondary)
 }
 
-/// Fan the client's event `stream` out to the sink task and the optional
-/// monitor, drive them until `shutdown` (or the sink resolving on its own),
-/// then tear the pipeline down.
-///
-/// One broadcast feeds two independent consumers, each on its own cursor — a
-/// slow one lags on its receiver rather than back-pressuring the other. The
-/// pump is handed the *only* sender (moved in, not cloned), so when the source
-/// stream ends it drops that sender and the broadcast closes; both consumers
-/// then observe `Closed` and finalize. Retaining a second sender in this scope
-/// would wedge teardown — the sink and monitor would await a close that
-/// can never arrive.
-///
-/// `start_sink` is a factory ([`driver::run`] in production), not the sink
-/// itself, so the subscribe-before-pump ordering stays in this scope and a test
-/// can wedge the sink task without a blocking-pool thread (which would inhibit
-/// tokio's paused virtual time).
-///
-/// `ready` is signalled from the pump on the first subscribe ack — see
-/// [`pump_events`]. `source` is whatever owns the stream's producers (the
-/// client handle in production); dropping it at teardown is what ends the
-/// stream, so the ordering is literal code here rather than a hook whose timing
-/// would need documenting.
-async fn fan_out<St>(
-    stream: St,
-    start_sink: impl FnOnce(broadcast::Receiver<Event>) -> JoinHandle<Result<()>>,
-    monitor_cfg: Option<crate::monitor::MonitorConfig>,
+/// An opened stream; dropping `handle` is what ends `events`.
+struct Opened<H, St> {
+    handle: H,
+    events: St,
+}
+
+/// The pump holds the broadcast's only sender, so the stream ending closes it
+/// and both consumers finalize; a second sender here would wedge teardown. A
+/// refused stream still ends the monitor with its summary but never the sink.
+async fn fan_out<E, H, St, S>(
+    opened: Result<Opened<H, St>>,
+    sink: S,
+    start_monitor: Option<StartMonitor<E>>,
     shutdown: impl Future<Output = ()>,
     ready: Option<oneshot::Sender<()>>,
-    source: impl Send,
 ) -> Result<()>
 where
-    St: futures_util::Stream<Item = Event> + Unpin + Send + 'static,
+    E: StreamEvent,
+    H: Send,
+    St: Stream<Item = E> + Unpin + Send + 'static,
+    S: StreamSink<Item = E::Frame, Socket = E::Socket> + Send + 'static,
 {
     let (fanout_tx, _) = broadcast::channel(EVENT_CAPACITY);
 
-    let monitor_task = monitor_cfg.map(|cfg| {
-        let monitor_rx = fanout_tx.subscribe();
-        tokio::spawn(crate::monitor::run_monitor(monitor_rx, cfg))
-    });
+    let monitor_task = start_monitor.map(|start| start(fanout_tx.subscribe()));
 
-    let mut sink_task = start_sink(fanout_tx.subscribe());
+    let Opened { handle, events } = match opened {
+        Ok(opened) => opened,
+        Err(refused) => {
+            drop(fanout_tx);
+            let monitor_result = drain("monitor", await_monitor(monitor_task)).await;
+            return keep_first(Err(refused), monitor_result, "monitor");
+        }
+    };
 
-    // Spawn the pump LAST — broadcast receivers miss anything sent before they
-    // subscribe, so every subscribe() above must precede this — and hand it the
-    // sole sender by moving `fanout_tx` in rather than cloning. As the only
-    // sender, the pump closes the broadcast when the stream ends, which is what
-    // lets the sink and monitor see `Closed` and finalize.
-    let pump_task = tokio::spawn(pump_events(stream, fanout_tx, ready));
+    let mut sink_task = driver::run(sink, fanout_tx.subscribe());
+
+    // Spawn last: a receiver misses anything sent before it subscribes.
+    let pump_task = tokio::spawn(pump_events(events, fanout_tx, ready));
 
     tokio::pin!(shutdown);
     // Run until the first of: an OS shutdown signal, or the sink finishing first (a
@@ -407,11 +297,7 @@ where
         result = &mut sink_task => Some(result),
     };
 
-    // Halt the source: dropping the client makes the connection actors close their
-    // sockets and the stream ends; the pump forwards any buffered tail, then
-    // drops the sole broadcast sender — closing it so the sink and monitor
-    // drain and finalize.
-    drop(source);
+    drop(handle);
 
     // Drain the three stages concurrently, each bounded by TEARDOWN_TIMEOUT — the
     // signal listener is consumed by now, so the window an operator's repeat
@@ -470,37 +356,22 @@ fn teardown_timeout(stage: &str) -> KrakenError {
     ))
 }
 
-/// Fan the client's event stream out to every consumer by re-publishing each
-/// event on `tx`, signalling `ready` once on the first subscribe ack — the
-/// earliest proof the stream is live. The signal is a moment, not an effect:
-/// what readiness *does* (announce, log) stays with the receiver's owner, which
-/// also decides what its failure means.
-///
-/// Runs until the stream ends (every connection actor has stopped, so the
-/// buffered tail has been forwarded) or every receiver has dropped (no consumer
-/// left to feed). The latter lets a stream nobody reads wind itself down:
-/// returning drops the stream, whose closure fails the actors' next send. A
-/// broadcast send never blocks, so a slow consumer lags on its own receiver
-/// rather than back-pressuring the feed.
-///
-/// An [`Event::Aborted`] degrades the session instead of truncating it: the
-/// event is forwarded (so the sink and monitor see the endpoint die) and the
-/// pump keeps feeding the surviving endpoints; the recorded abort fails the
-/// session once the stream ends, so the session still exits non-zero rather
-/// than reading as a clean capture. A single-endpoint session ends at the abort
-/// anyway — its only actor just stopped.
-async fn pump_events<S>(
+/// Runs until the stream ends or no receiver is left. A degrading failure fails
+/// the session once the stream ends; a stream-ending one ends it at once.
+async fn pump_events<E, S>(
     mut stream: S,
-    tx: broadcast::Sender<Event>,
+    tx: broadcast::Sender<E>,
     mut ready: Option<oneshot::Sender<()>>,
 ) -> Result<()>
 where
-    S: futures_util::Stream<Item = Event> + Unpin,
+    E: StreamEvent,
+    S: futures_util::Stream<Item = E> + Unpin,
 {
-    let mut aborted: Option<KrakenError> = None;
+    let mut failed: Option<KrakenError> = None;
     while let Some(event) = stream.next().await {
-        match &event {
-            Event::Ack(_) => {
+        let mut ends_stream = false;
+        match event.signal() {
+            Signal::Ready => {
                 if let Some(signal) = ready.take()
                     && signal.send(()).is_err()
                 {
@@ -509,66 +380,74 @@ where
                     tracing::debug!("readiness signal dropped: no listener");
                 }
             }
-            // A connection gave up for good. The first abort names the session error
-            // (matching `keep_first`); a later one falls to the `_` arm — still
-            // forwarded, and its actor already warned with the cause. The
-            // per-rejection details were already published as `ApiError` events.
-            Event::Aborted { endpoint, cause } if aborted.is_none() => {
-                aborted = Some(abort_error(*endpoint, cause));
+            // The first failure names the session error unless a later one ends
+            // the stream; a dropped degrade was already warned by its actor.
+            Signal::Failed {
+                error,
+                ends_stream: ends,
+            } => {
+                ends_stream = ends;
+                if failed.is_none() || ends {
+                    failed = Some(error);
+                }
             }
-            _ => {}
+            Signal::Connected(_) | Signal::Unparsed | Signal::Other => {}
         }
-        if tx.send(event).is_err() {
+        if tx.send(event).is_err() || ends_stream {
             break;
         }
     }
-    aborted.map_or(Ok(()), Err)
+    failed.map_or(Ok(()), Err)
 }
 
-/// The session-failing error for a connection that gave up. The abort's server
-/// reason (when the rejection carried one) is classified through the standard
-/// mapping and the classified error kept whole — an auth rejection stays typed
-/// `Auth`, a rate-limit one keeps its guidance fields (suggestion, retryable,
-/// docs_url) in the envelope — with the "which endpoint gave up" context folded
-/// into its message.
+/// The session error for a connection that gave up, naming the endpoint. An
+/// auth failure stays `Auth`; a throttle keeps its `rate_limit` guidance.
 fn abort_error(endpoint: kraken_core::endpoint::Endpoint, cause: &AbortCause) -> KrakenError {
-    let message = format!("the {endpoint} connection gave up: {cause}");
-    match cause.reason().map(KrakenError::from_kraken_error) {
-        Some(KrakenError::RateLimit {
-            suggestion,
-            retryable,
-            docs_url,
-            ..
-        }) => KrakenError::RateLimit {
-            message,
-            suggestion,
-            retryable,
-            docs_url,
+    let gave_up = format!("the {endpoint} connection gave up: {cause}");
+    // `Auth`'s Display prepends "Authentication failed: ", so the context is
+    // appended rather than leading — never "Authentication failed: the auth
+    // connection gave up: ...".
+    let auth = || KrakenError::Auth(format!("{cause} (the {endpoint} connection gave up)"));
+    match cause {
+        // Unlike `From<kraken_core::Error>`, only a credentials failure is `auth`
+        // and only a throttle `rate_limit`; every other give-up is `websocket`.
+        AbortCause::RetriesExhausted { last_error, .. } => match last_error.as_deref() {
+            Some(error) if error.is_credentials_failure() => auth(),
+            // A throttle keeps its `rate_limit` guidance, so a supervisor does not
+            // restart straight into it.
+            Some(WsError::MintThrottled(source)) => match source.downcast_ref::<KrakenError>() {
+                Some(KrakenError::RateLimit {
+                    suggestion,
+                    retryable,
+                    docs_url,
+                    ..
+                }) => KrakenError::RateLimit {
+                    message: gave_up,
+                    suggestion: suggestion.clone(),
+                    retryable: *retryable,
+                    docs_url: docs_url.clone(),
+                },
+                _ => KrakenError::websocket(gave_up),
+            },
+            // Any other mint failure (outage, nonce, 5xx, decode), a hung mint, a dial
+            // or transport failure, or a last session that dropped.
+            _ => KrakenError::websocket(gave_up),
         },
-        // `Auth`'s Display prepends "Authentication failed: ", so the context is
-        // appended rather than leading — never "Authentication failed: the auth
-        // connection gave up: ...".
-        Some(KrakenError::Auth(_)) => {
-            KrakenError::Auth(format!("{cause} (the {endpoint} connection gave up)"))
-        }
-        // `from_kraken_error` yields RateLimit, Auth, or Api; a new mapping there
-        // must pick its abort shape here rather than silently flattening.
-        Some(classified) => KrakenError::Api {
-            category: classified.category(),
-            message,
+        AbortCause::AllSubscriptionsRejected {
+            reason: Some(reason),
+        } => match KrakenError::from_kraken_error(reason) {
+            KrakenError::Auth(_) => auth(),
+            classified => classified.reword(|_| gave_up),
         },
-        None => KrakenError::Api {
-            category: crate::errors::ErrorCategory::Api,
-            message,
-        },
+        AbortCause::AllSubscriptionsRejected { reason: None } => KrakenError::Api(gave_up),
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::errors::ErrorCategory;
-    use kraken_core::endpoint::Endpoint;
+    use crate::{errors::ErrorCategory, output::OutputFormat, sink::stdout::StdoutSink};
+    use kraken_recording::CaptureSink;
     use std::{
         sync::{
             Arc,
@@ -668,6 +547,147 @@ mod tests {
             "events after the abort must keep flowing to consumers"
         );
         assert_eq!(err.category(), ErrorCategory::Auth);
+    }
+
+    #[test]
+    fn a_stream_that_gave_up_on_a_rejected_key_is_an_auth_error() {
+        let err = abort_error(
+            Endpoint::Auth,
+            &AbortCause::RetriesExhausted {
+                attempts: 12,
+                last_error: Some(Arc::new(WsError::TokenRejected("EAPI:Invalid key".into()))),
+            },
+        );
+        assert_eq!(err.category(), ErrorCategory::Auth);
+        assert!(err.to_string().contains("12 reconnect attempts"), "{err}");
+    }
+
+    /// The CLI rejects an expired sign-in key itself, with no Kraken wire code;
+    /// the typed rejection still reads as `auth`, so agents log in again.
+    #[test]
+    fn a_stream_that_gave_up_on_an_expired_sign_in_key_is_an_auth_error() {
+        let err = abort_error(
+            Endpoint::Auth,
+            &AbortCause::RetriesExhausted {
+                attempts: 12,
+                last_error: Some(Arc::new(WsError::TokenRejected(
+                    crate::errors::SIGN_IN_KEY_EXPIRED.into(),
+                ))),
+            },
+        );
+        assert_eq!(err.category(), ErrorCategory::Auth);
+        assert!(err.to_string().contains("kraken auth login"), "{err}");
+    }
+
+    /// A dead host is a retryable connection failure, not a parameter error.
+    #[test]
+    fn a_stream_that_gave_up_on_a_dead_host_is_a_websocket_error() {
+        let err = abort_error(
+            Endpoint::Public,
+            &AbortCause::RetriesExhausted {
+                attempts: 12,
+                last_error: Some(Arc::new(WsError::Transport("connection refused".into()))),
+            },
+        );
+        assert_eq!(err.category(), ErrorCategory::WebSocket);
+        assert!(err.to_string().contains("12 reconnect attempts"), "{err}");
+    }
+
+    /// A throttled mint must not end as a bare `websocket` error: a supervisor
+    /// that restarts on it would send more signed mints into the throttle.
+    #[test]
+    fn a_stream_that_gave_up_on_a_throttled_mint_keeps_the_rate_limit_guidance() {
+        let throttled = KrakenError::from_kraken_error("EAPI:Rate limit exceeded");
+        let err = abort_error(
+            Endpoint::Auth,
+            &AbortCause::RetriesExhausted {
+                attempts: 12,
+                last_error: Some(Arc::new(WsError::MintThrottled(Box::new(throttled)))),
+            },
+        );
+        let envelope = err.to_json_envelope();
+        assert_eq!(envelope["error"], "rate_limit");
+        assert!(envelope.get("suggestion").is_some(), "{envelope}");
+    }
+
+    /// A mint outage is transient: it must stay retryable, not read as a
+    /// parameter error.
+    #[test]
+    fn a_stream_that_gave_up_on_a_mint_outage_is_a_websocket_error() {
+        let outage = KrakenError::from_kraken_error("EService:Unavailable");
+        let err = abort_error(
+            Endpoint::Auth,
+            &AbortCause::RetriesExhausted {
+                attempts: 12,
+                last_error: Some(Arc::new(WsError::MintFailed(Box::new(outage)))),
+            },
+        );
+        assert_eq!(err.category(), ErrorCategory::WebSocket);
+    }
+
+    /// With public and private channels, one endpoint spending its budget must
+    /// end the session, not leave it streaming on half its feed for good.
+    #[tokio::test]
+    async fn a_spent_budget_on_one_endpoint_ends_the_whole_stream() {
+        let (tx, mut rx) = broadcast::channel(16);
+        let events = futures_util::stream::iter([Event::Aborted {
+            endpoint: Endpoint::Public,
+            cause: AbortCause::RetriesExhausted {
+                attempts: 12,
+                last_error: None,
+            },
+        }])
+        .chain(futures_util::stream::pending());
+        let err = tokio::time::timeout(Duration::from_secs(1), pump_events(events, tx, None))
+            .await
+            .expect("a spent budget must end the pump while the other endpoint streams on")
+            .unwrap_err();
+        assert_eq!(err.category(), ErrorCategory::WebSocket);
+        assert!(
+            matches!(rx.try_recv(), Ok(Event::Aborted { .. })),
+            "the abort must reach the sink and monitor before the pump ends"
+        );
+    }
+
+    /// A give-up after an earlier degrade is what ends the stream, so it names
+    /// the error: a supervisor must see the retryable `websocket`.
+    #[tokio::test]
+    async fn a_give_up_after_a_degrade_names_the_session_error() {
+        let (tx, _rx) = broadcast::channel(16);
+        let events = futures_util::stream::iter([
+            Event::Aborted {
+                endpoint: Endpoint::Auth,
+                cause: AbortCause::AllSubscriptionsRejected {
+                    reason: Some("EAPI:Invalid key".into()),
+                },
+            },
+            Event::Aborted {
+                endpoint: Endpoint::Public,
+                cause: AbortCause::RetriesExhausted {
+                    attempts: 12,
+                    last_error: None,
+                },
+            },
+        ])
+        .chain(futures_util::stream::pending());
+        let err = tokio::time::timeout(Duration::from_secs(1), pump_events(events, tx, None))
+            .await
+            .expect("the give-up must end the pump")
+            .unwrap_err();
+        assert_eq!(err.category(), ErrorCategory::WebSocket);
+    }
+
+    /// A hung token mint is transient too: the give-up stays retryable.
+    #[test]
+    fn a_stream_that_gave_up_on_a_hung_mint_is_a_websocket_error() {
+        let err = abort_error(
+            Endpoint::Auth,
+            &AbortCause::RetriesExhausted {
+                attempts: 12,
+                last_error: Some(Arc::new(WsError::MintTimeout(Duration::from_secs(10)))),
+            },
+        );
+        assert_eq!(err.category(), ErrorCategory::WebSocket);
     }
 
     #[test]
@@ -808,63 +828,114 @@ mod tests {
         assert!(keep_first(Ok(()), Ok(()), "monitor").is_ok());
     }
 
+    /// An opened stream of `events` that nothing else owns.
+    fn opened<E>(
+        events: Vec<E>,
+    ) -> Result<Opened<(), futures_util::stream::Iter<std::vec::IntoIter<E>>>> {
+        Ok(Opened {
+            handle: (),
+            events: futures_util::stream::iter(events),
+        })
+    }
+
     #[tokio::test(start_paused = true)]
     async fn a_wedged_teardown_surfaces_as_an_error_instead_of_hanging() {
-        // Shutdown fires immediately, but the sink's driver never finishes — a stand-in
-        // for a finalizer wedged in a blocking `CHECKPOINT`. Async-pending
-        // rather than `spawn_blocking`, because tokio's paused-time
-        // auto-advance is inhibited while blocking-pool tasks are in flight;
-        // the timeout under test could otherwise never fire in virtual time.
-        // The drains must give up after TEARDOWN_TIMEOUT (virtual
-        // time) and name the wedged stage — not hang for SIGKILL.
+        // Shutdown fires immediately and the stream ends, but the monitor never
+        // finishes — a stand-in for any wedged finalizer, such as a sink stuck in a
+        // blocking `CHECKPOINT`. The monitor is the stage a test can wedge without
+        // a blocking-pool thread, which would inhibit tokio's paused auto-advance
+        // so the timeout under test could never fire in virtual time. The drains
+        // must give up after TEARDOWN_TIMEOUT (virtual time) and name the wedged
+        // stage — not hang for SIGKILL.
+        let wedged: StartMonitor<Event> = Box::new(|_events| tokio::spawn(std::future::pending()));
+        let sink = ClosingSink {
+            closed: Arc::default(),
+        };
         let result = tokio::time::timeout(
             TEARDOWN_TIMEOUT * 4,
             fan_out(
-                futures_util::stream::pending(),
-                |_events| tokio::spawn(std::future::pending()),
-                None,
+                opened(Vec::<Event>::new()),
+                sink,
+                Some(wedged),
                 std::future::ready(()),
                 None,
-                (),
             ),
         )
         .await
         .expect("fan_out must not outlive the teardown timeouts");
         let err = result.expect_err("a wedged teardown is an error");
-        assert!(err.to_string().contains("did not finish"), "got: {err}");
+        assert!(
+            err.to_string().contains("monitor did not finish"),
+            "got: {err}"
+        );
     }
 
+    /// A monitor that reports, once its broadcast closes, how many events it
+    /// saw.
+    fn counting_monitor() -> (StartMonitor<Event>, oneshot::Receiver<usize>) {
+        let (seen_tx, seen_rx) = oneshot::channel();
+        let start: StartMonitor<Event> = Box::new(move |mut events| {
+            tokio::spawn(async move {
+                let mut seen = 0;
+                while events.recv().await.is_ok() {
+                    seen += 1;
+                }
+                seen_tx.send(seen).expect("the test awaits the count");
+            })
+        });
+        (start, seen_rx)
+    }
+
+    fn refused() -> Result<Opened<(), futures_util::stream::Empty<Event>>> {
+        Err(KrakenError::Auth("the token mint was rejected".into()))
+    }
+
+    /// Every monitored session ends with the monitor's summary, one refused
+    /// before a socket opened included; the refusal stays the session's error.
     #[tokio::test]
-    async fn close_out_monitor_emits_promptly_without_a_stream() {
-        // The failure-path contract: a monitored run that never opened a socket still
-        // runs the monitor to its final summary — against an already-closed
-        // broadcast it must finish at once (the summary is zero-count), never
-        // wait on stream activity.
-        let cfg = crate::monitor::MonitorConfig {
-            health_interval: Duration::from_secs(60),
-            stale_after: Duration::from_secs(60),
-            heartbeat_timeout: Duration::from_secs(60),
+    async fn a_refused_stream_still_ends_through_the_monitor() {
+        let (monitor, seen) = counting_monitor();
+        let sink = ClosingSink {
+            closed: Arc::default(),
         };
-        tokio::time::timeout(Duration::from_secs(1), close_out_monitor(Some(cfg)))
-            .await
-            .expect("a closed broadcast must finalize the monitor immediately")
-            .unwrap();
-        // Without --monitor it is a clean no-op.
-        assert!(close_out_monitor(None).await.is_ok());
+        let result = tokio::time::timeout(
+            Duration::from_secs(5),
+            fan_out(refused(), sink, Some(monitor), std::future::pending(), None),
+        )
+        .await
+        .expect("a refused stream ends at once");
+
+        assert_eq!(result.unwrap_err().category(), ErrorCategory::Auth);
+        assert_eq!(
+            seen.await.unwrap(),
+            0,
+            "the summary covers an empty session"
+        );
     }
 
+    /// A refused stream captured nothing, so its tape is left as it was opened
+    /// rather than sealed with an integrity summary.
     #[tokio::test]
-    async fn await_monitor_surfaces_a_dead_task_and_no_ops_when_off() {
-        // A monitor task that dies (aborted here) must surface as an error, not be
-        // swallowed.
+    async fn a_refused_stream_never_finalizes_its_sink() {
+        let closed = Arc::new(AtomicBool::new(false));
+        let sink = ClosingSink {
+            closed: Arc::clone(&closed),
+        };
+        let result = fan_out(refused(), sink, None, std::future::pending(), None).await;
+
+        assert!(result.is_err());
+        assert!(!closed.load(Ordering::SeqCst));
+    }
+
+    /// A monitor task that dies (aborted here) surfaces, never swallowed.
+    #[tokio::test]
+    async fn await_monitor_surfaces_a_dead_task() {
         let handle = tokio::spawn(std::future::pending::<()>());
         handle.abort();
         assert!(matches!(
             await_monitor(Some(handle)).await,
             Err(KrakenError::Task(_))
         ));
-        // No monitor running is a clean no-op.
-        assert!(await_monitor(None).await.is_ok());
     }
 
     /// A [`CaptureSink`] that records nothing and flags when `finalize` runs,
@@ -895,6 +966,33 @@ mod tests {
         }
     }
 
+    /// A live feed ends only because its handle drops, as a client's drop
+    /// closes its socket: shutdown takes that path and still ends cleanly.
+    #[tokio::test]
+    async fn shutdown_ends_an_open_stream_cleanly() {
+        let (handle, feed) = tokio::sync::mpsc::unbounded_channel::<Event>();
+        let events = tokio_stream::wrappers::UnboundedReceiverStream::new(feed);
+        let closed = Arc::new(AtomicBool::new(false));
+        let sink = ClosingSink {
+            closed: Arc::clone(&closed),
+        };
+        let result = tokio::time::timeout(
+            Duration::from_secs(5),
+            fan_out(
+                Ok(Opened { handle, events }),
+                sink,
+                None,
+                std::future::ready(()),
+                None,
+            ),
+        )
+        .await
+        .expect("shutdown must end a stream that is still open");
+
+        assert!(result.is_ok(), "a shutdown is a clean end, got: {result:?}");
+        assert!(closed.load(Ordering::SeqCst), "the sink must be finalized");
+    }
+
     #[tokio::test]
     async fn fan_out_finalizes_when_the_source_stream_ends() {
         // The pump must own the only sender or the sink can wait forever for closure.
@@ -910,12 +1008,11 @@ mod tests {
         let result = tokio::time::timeout(
             Duration::from_secs(5),
             fan_out(
-                futures_util::stream::iter(events),
-                |events| driver::run(sink, events),
+                opened(events),
+                sink,
                 None,
                 std::future::pending::<()>(),
                 None,
-                (),
             ),
         )
         .await
@@ -928,66 +1025,86 @@ mod tests {
         );
     }
 
-    /// Regression: a replay's stream is paced in memory, so shutdown must end
-    /// the STREAM — dropping the source (a live socket's close) can't on its
-    /// own. Without the fix the pump sleeps through the tape's remaining wall
-    /// time and wedges the teardown drain, so a Ctrl-C hangs the full 30s
-    /// instead of sealing. Frames an hour apart at speed 1 would pace for
-    /// ~hours; a 100ms shutdown must end the stream and finalize the sink well
-    /// inside a wall-clock second. Real time (not `start_paused`): the point is
-    /// precisely that the paced sleep is abandoned promptly, and a wedged pump
-    /// trips the outer `timeout` — a clean, non-flaky failure.
+    /// stdout in memory, shared so the test reads what the sink wrote.
+    #[derive(Clone, Default)]
+    struct Captured(Arc<std::sync::Mutex<Vec<u8>>>);
+
+    impl std::io::Write for Captured {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// A stdout whose reader left, as `| head -1` leaves it.
+    struct ClosedPipe;
+
+    impl std::io::Write for ClosedPipe {
+        fn write(&mut self, _bytes: &[u8]) -> std::io::Result<usize> {
+            Err(std::io::ErrorKind::BrokenPipe.into())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Err(std::io::ErrorKind::BrokenPipe.into())
+        }
+    }
+
+    fn feed_frame(text: &str) -> FeedEvent {
+        FeedEvent::Frame(text.parse().expect("a canned frame is JSON"))
+    }
+
+    const TICKER: &str = r#"{"feed":"ticker", "product_id":"PF_XBTUSD","bid":34832.5,"funding_rate":1.18618294980175181e-7,"suspended":false}"#;
+    const BOOK: &str = r#"{"feed":"book","product_id":"PF_XBTUSD","side":"sell","seq":4,"price":34900.0,"qty":0,"timestamp":1612269825817}"#;
+
+    /// Only data frames print, one JSON line each; the venue's numbers come
+    /// back digit for digit.
     #[tokio::test]
-    async fn replay_shutdown_ends_the_paced_stream_without_pacing_the_whole_tape() {
-        use kraken_core::{ChannelData, subscribe::message::MessageType};
-        use kraken_recording::MarketEvent;
+    async fn a_futures_feed_prints_each_data_frame_as_one_json_line() {
+        let stdout = Captured::default();
+        let sink = StdoutSink::<FeedFrame, _>::writing_to(OutputFormat::Json, stdout.clone());
+        let events = futures_util::stream::iter([
+            FeedEvent::Connected,
+            feed_frame(TICKER),
+            FeedEvent::ParseFailure,
+            FeedEvent::Disconnected,
+            FeedEvent::Connected,
+            feed_frame(BOOK),
+        ]);
 
-        let anchor = chrono::DateTime::<chrono::Utc>::from_timestamp(1_760_000_000, 0).unwrap();
-        let frames: Vec<MarketEvent> = (0..3)
-            .map(|i| MarketEvent {
-                at: anchor + chrono::Duration::hours(i),
-                seq: i,
-                frame: kraken_core::ChannelMessage {
-                    body: ChannelData::Trade(vec![]),
-                    message_type: MessageType::Update,
-                    sequence: None,
-                },
-            })
-            .collect();
-        let map = kraken_session::manifest::SessionSource {
-            tape: "tape:t".to_string(),
-            speed: 1.0,
-            anchor,
-            started_at: anchor,
-            content_hash: None,
-        };
-        let closed = Arc::new(AtomicBool::new(false));
-        let sink = ClosingSink {
-            closed: Arc::clone(&closed),
-        };
+        tokio::time::timeout(Duration::from_secs(5), run_feed(events, sink, ()))
+            .await
+            .expect("a finite feed ends")
+            .unwrap();
 
-        let result = tokio::time::timeout(
-            Duration::from_secs(5),
-            run_replay(
-                frames,
-                map,
-                None,
-                sink,
-                None,
-                (),
-                tokio::time::sleep(Duration::from_millis(100)),
-            ),
-        )
-        .await
-        .expect("shutdown ends the paced replay promptly, not after the tape's hours-long span");
-
-        assert!(
-            result.is_ok(),
-            "shutdown finalizes gracefully, got: {result:?}"
+        let printed = String::from_utf8(stdout.0.lock().unwrap().clone()).unwrap();
+        assert_eq!(
+            printed,
+            concat!(
+                r#"{"feed":"ticker","product_id":"PF_XBTUSD","bid":34832.5,"funding_rate":1.18618294980175181e-7,"suspended":false}"#,
+                "\n",
+                r#"{"feed":"book","product_id":"PF_XBTUSD","side":"sell","seq":4,"price":34900.0,"qty":0,"timestamp":1612269825817}"#,
+                "\n",
+            )
         );
-        assert!(
-            closed.load(Ordering::SeqCst),
-            "the sink is finalized on a shutdown-ended replay, not abandoned"
-        );
+    }
+
+    /// Bug: the futures stream swallowed a broken pipe, so `… | head -1`
+    /// streamed on forever into a dead pipe.
+    #[tokio::test]
+    async fn a_closed_stdout_ends_a_futures_stream() {
+        let (client, events) = tokio::sync::mpsc::unbounded_channel();
+        client.send(feed_frame(TICKER)).unwrap();
+        let events = tokio_stream::wrappers::UnboundedReceiverStream::new(events);
+        let sink = StdoutSink::<FeedFrame, _>::writing_to(OutputFormat::Json, ClosedPipe);
+
+        let ended = tokio::time::timeout(Duration::from_secs(5), run_feed(events, sink, client))
+            .await
+            .expect("a closed stdout ends the stream");
+
+        assert_eq!(ended.unwrap_err().category(), ErrorCategory::Io);
     }
 }

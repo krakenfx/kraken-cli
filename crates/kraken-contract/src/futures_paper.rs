@@ -1,6 +1,10 @@
 //! `kraken futures_paper`.
 
-use crate::value_types::{FuturesOrderType, TriggerSignal};
+use crate::{
+    error::InvalidRequest,
+    futures::{CANCEL_IDS, EDIT_CHANGES, OrderRef, edit_changes},
+    value_types::{FuturesOrderType, TrailingUnit, TriggerSignal},
+};
 use clap::Subcommand;
 
 /// The `futures paper` family: the futures simulator's own verbs, over state
@@ -49,24 +53,26 @@ pub struct Init {
     /// Starting collateral balance (default: 10000).
     #[arg(long, default_value = "10000")]
     #[serde(default = "starting_balance")]
-    pub balance: rust_decimal::Decimal,
+    pub balance: kraken_types::Amount,
     /// Collateral currency (default: USD).
     #[arg(long, default_value = "USD")]
     #[serde(default = "crate::value_types::usd")]
     pub currency: String,
-    /// Fee rate as a decimal (default: 0.0005 = 0.05%).
+    /// Simulated fee on each fill, as a fraction of notional.
     #[arg(long)]
-    pub fee_rate: Option<rust_decimal::Decimal>,
+    pub fee_rate: kraken_types::Amount,
 }
 
 #[derive(Debug, clap::Args, serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
 pub struct Reset {
     #[arg(long)]
-    pub balance: Option<rust_decimal::Decimal>,
+    pub balance: Option<kraken_types::Amount>,
     #[arg(long)]
     pub currency: Option<String>,
+    /// Simulated fee as a fraction of notional. Omit to retain the stored rate.
+    /// Required when recovering an unreadable account.
     #[arg(long)]
-    pub fee_rate: Option<rust_decimal::Decimal>,
+    pub fee_rate: Option<kraken_types::Amount>,
 }
 
 #[derive(Debug, clap::Args, serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
@@ -97,17 +103,17 @@ pub struct OrderRequest {
     /// Futures symbol (e.g. PF_XBTUSD).
     pub symbol: String,
     /// Order size.
-    pub size: String,
+    pub size: kraken_types::Amount,
     /// Order type (default: limit).
     #[arg(long, default_value = "limit")]
     #[serde(default = "crate::value_types::limit_order")]
     pub r#type: FuturesOrderType,
     /// Limit price.
     #[arg(long)]
-    pub price: Option<String>,
-    /// Stop/trigger price.
+    pub price: Option<kraken_types::Amount>,
+    /// Stop price (for stop and take-profit orders).
     #[arg(long)]
-    pub stop_price: Option<String>,
+    pub stop_price: Option<kraken_types::Amount>,
     /// Trigger signal: mark, index, or last.
     #[arg(long)]
     pub trigger_signal: Option<TriggerSignal>,
@@ -120,13 +126,14 @@ pub struct OrderRequest {
     pub reduce_only: bool,
     /// Leverage override for this order.
     #[arg(long)]
-    pub leverage: Option<String>,
-    /// Trailing stop max deviation.
+    pub leverage: Option<kraken_types::Amount>,
+    /// Trailing stop max deviation: 0.1 to 50 in percent, as Kraken accepts;
+    /// any positive amount in quote currency.
     #[arg(long)]
-    pub trailing_stop_max_deviation: Option<String>,
-    /// Trailing stop deviation unit (percent or quote_currency).
+    pub trailing_stop_max_deviation: Option<kraken_types::Amount>,
+    /// Trailing stop deviation unit (default: percent).
     #[arg(long)]
-    pub trailing_stop_deviation_unit: Option<String>,
+    pub trailing_stop_deviation_unit: Option<TrailingUnit>,
 }
 
 #[derive(Debug, clap::Args, serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
@@ -139,19 +146,20 @@ pub struct OrderStatus {
 }
 
 #[derive(Debug, clap::Args, serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
+#[command(group(edit_changes()))]
 pub struct EditOrder {
     /// Order ID to edit.
     #[arg(long)]
     pub order_id: String,
     /// New order size.
     #[arg(long)]
-    pub size: Option<String>,
+    pub size: Option<kraken_types::Amount>,
     /// New limit price.
     #[arg(long)]
-    pub price: Option<String>,
+    pub price: Option<kraken_types::Amount>,
     /// New stop price.
     #[arg(long)]
-    pub stop_price: Option<String>,
+    pub stop_price: Option<kraken_types::Amount>,
 }
 
 // order_id/cli_ord_id are a required_unless_present pair; clap resolves those
@@ -159,11 +167,27 @@ pub struct EditOrder {
 #[derive(Debug, clap::Args, serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
 pub struct Cancel {
     /// Exchange order ID.
-    #[arg(long, required_unless_present = "cli_ord_id")]
+    #[arg(
+        long,
+        required_unless_present = "cli_ord_id",
+        conflicts_with = "cli_ord_id"
+    )]
     pub order_id: Option<String>,
     /// Client order ID.
     #[arg(long, required_unless_present = "order_id")]
     pub cli_ord_id: Option<String>,
+}
+
+impl TryFrom<Cancel> for OrderRef {
+    type Error = InvalidRequest;
+
+    fn try_from(cancel: Cancel) -> Result<Self, Self::Error> {
+        let Cancel {
+            order_id,
+            cli_ord_id,
+        } = cancel;
+        Self::exactly_one(order_id, cli_ord_id)
+    }
 }
 
 #[derive(Debug, clap::Args, serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
@@ -175,9 +199,11 @@ pub struct CancelAll {
 
 #[derive(Debug, clap::Args, serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
 pub struct BatchOrder {
-    /// Orders as JSON array or path to JSON file (prefix with @). Each row
-    /// takes `side` (buy or sell) and the `futures paper buy` arguments by
-    /// name: `symbol`, `size`, `type`, `price`, `leverage` and so on.
+    /// At least one order, as a JSON array, or `@path` to a JSON file
+    /// holding one; kraken-mcp reads a file only when started with
+    /// `--allow-local-files`. Each row takes `side` (buy or sell) and the
+    /// `futures paper buy` arguments by name: `symbol`, `size`, `type`,
+    /// `price`, `leverage` and so on.
     pub orders_json: String,
 }
 
@@ -201,19 +227,19 @@ pub struct SetLeverage {
     /// Futures symbol.
     pub symbol: String,
     /// Max leverage value.
-    pub leverage: String,
+    pub leverage: kraken_types::Amount,
 }
 
 /// The collateral a futures paper account starts with.
-fn starting_balance() -> rust_decimal::Decimal {
-    rust_decimal::Decimal::from(10_000)
+fn starting_balance() -> kraken_types::Amount {
+    kraken_types::Amount::from(10_000)
 }
 
 crate::tools! {
     /// The `kraken futures paper` commands.
     fn futures_paper in ["futures", "paper"] of FuturesPaperCommand {
         Init        as "init"         => FuturesPaper, Local,    None, Tool
-            example "kraken futures paper init --balance 10000 --currency USD";
+            example "kraken futures paper init --fee-rate 0.001 --balance 10000 --currency USD";
         Reset       as "reset"        => FuturesPaper, Local,    None, Tool
             example "kraken futures paper reset";
         Balance     as "balance"      => FuturesPaper, ReadOnly, None, Tool
@@ -221,21 +247,29 @@ crate::tools! {
         Status      as "status"       => FuturesPaper, ReadOnly, None, Tool
             example "kraken futures paper status";
         Buy         as "buy"          => FuturesPaper, Local,    None, Tool
+            returns(crate::order::output::IdentifiedOrder)
             example "kraken futures paper buy PF_XBTUSD 1 --leverage 10 --type market";
         Sell        as "sell"         => FuturesPaper, Local,    None, Tool
+            returns(crate::order::output::IdentifiedOrder)
             example "kraken futures paper sell PF_ETHUSD 5 --leverage 20 --type market";
         Orders      as "orders"       => FuturesPaper, ReadOnly, None, Tool
+            returns(crate::order::output::FuturesPaperOrders)
             example "kraken futures paper orders";
         OrderStatus as "order-status" => FuturesPaper, ReadOnly, None, Tool
+            returns(crate::order::output::FuturesPaperOrder)
             example "kraken futures paper order-status abc123";
         EditOrder   as "edit-order"   => FuturesPaper, Local,    None, Tool
+            where AtLeastOne(EDIT_CHANGES)
+            returns(crate::order::output::IdentifiedOrder)
             example "kraken futures paper edit-order --order-id abc123 --size 2 --price 51000";
         Cancel      as "cancel"       => FuturesPaper, Local,    None, Tool
-            where AtLeastOne(&["order_id", "cli_ord_id"])
+            where ExactlyOne(CANCEL_IDS)
+            returns(crate::order::output::IdentifiedOrder)
             example "kraken futures paper cancel --order-id abc123";
         CancelAll   as "cancel-all"   => FuturesPaper, Local,    None, Tool
             example "kraken futures paper cancel-all --symbol PF_XBTUSD";
         BatchOrder  as "batch-order"  => FuturesPaper, Local,    None, Tool
+            returns(crate::order::output::PaperFuturesBatch)
             example "kraken futures paper batch-order '[{\"symbol\":\"PF_XBTUSD\",\"side\":\"buy\",\"size\":1,\"type\":\"limit\",\"price\":50000,\"leverage\":10}]'";
         Positions   as "positions"    => FuturesPaper, ReadOnly, None, Tool
             example "kraken futures paper positions";

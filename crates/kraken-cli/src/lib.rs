@@ -2,7 +2,8 @@
 //!
 //! The thinnest of the three adapters: parse argv with the engine's own clap
 //! tree, hand the result to the engine, render what comes back, and turn it
-//! into an exit code. Every decision about what a command *means* lives in
+//! into an exit code, offering a person the one-time star line after a demo
+//! command. Every decision about what a command *means* lives in
 //! [`kraken_app`].
 
 // Tests assert with unwrap/panic by design; the workspace lints deny them elsewhere.
@@ -12,8 +13,16 @@ use clap::{
     Parser,
     error::{ContextKind, ContextValue, ErrorKind},
 };
-use kraken_app::{AppContext, Cli, errors::KrakenError, logging::LogConfig, output::OutputFormat};
+use kraken_app::{
+    AppContext, Cli, config, errors::KrakenError, logging::LogConfig, output::OutputFormat,
+    telemetry::ClientIdentity,
+};
 use std::process::{self, ExitCode};
+
+mod star_line;
+
+/// Exit status of a usage error, as clap reports one.
+const USAGE_EXIT_CODE: u8 = 2;
 
 /// Parse argv, run the one command it names, and return the process's exit
 /// code.
@@ -36,6 +45,10 @@ pub async fn run() -> ExitCode {
     )
     .init();
 
+    if cli.command.is_some() {
+        kraken_app::update::announce(cli.globals.connection.no_update_check);
+    }
+
     // Format is needed to render any error from context assembly, so resolve it
     // before the (consuming) command match below.
     let format = cli
@@ -44,7 +57,20 @@ pub async fn run() -> ExitCode {
         .output
         .unwrap_or(OutputFormat::Table);
 
-    let ctx = match AppContext::from_cli(&cli) {
+    // `-o json` promises JSON on stdout, so a missing subcommand gets an envelope,
+    // not the help text.
+    if cli.command.is_none() && format == OutputFormat::Json {
+        kraken_app::output::render_error(
+            format,
+            &KrakenError::Validation(
+                "a subcommand is required; run `kraken --help` to list them".to_owned(),
+            ),
+        );
+        return ExitCode::from(USAGE_EXIT_CODE);
+    }
+
+    let identity = ClientIdentity::detect();
+    let ctx = match AppContext::from_cli(&cli, identity.clone(), &config::stored_keys()) {
         Ok(ctx) => ctx,
         Err(e) => {
             kraken_app::output::render_error(format, &e);
@@ -52,8 +78,14 @@ pub async fn run() -> ExitCode {
         }
     };
 
+    let offers_star_line = cli.command.as_ref().is_some_and(star_line::follows);
     match kraken_app::run(&ctx, cli).await {
-        Ok(()) => ExitCode::SUCCESS,
+        Ok(()) => {
+            if offers_star_line {
+                star_line::offer(ctx.format, &identity);
+            }
+            ExitCode::SUCCESS
+        }
         Err(e) => {
             kraken_app::output::render_error(ctx.format, &e);
             ExitCode::FAILURE
@@ -103,119 +135,16 @@ fn exit_on_parse_error(mut err: clap::Error) -> ! {
             ContextValue::StyledStrs(vec![hint.into()]),
         );
     }
-    if err.use_stderr() && wants_json(std::env::args_os()) {
-        // Keep clap's whole diagnostic body — every line up to the blank line before
-        // the usage/help footer — joined onto one line. Multi-line diagnostics
-        // (the list of missing required arguments, allowed values) must survive
-        // into the envelope; only the footer is noise there. The body starts
-        // with "error: "; drop it so the message isn't a doubled "Validation
-        // error: error: ..." (Validation's Display adds its own).
-        let rendered = err.render().to_string();
-        let body = rendered
-            .lines()
-            .take_while(|line| !line.trim().is_empty())
-            .map(str::trim)
-            .collect::<Vec<_>>()
-            .join(" ");
-        let message = body.strip_prefix("error: ").unwrap_or(&body);
+    if err.use_stderr() && kraken_app::usage::wants_json(std::env::args_os()) {
+        let message = kraken_app::usage::message(&err);
         // The tip sits below the blank line the body stops at, so it is added back
         // here.
         let message = match moved {
             Some(hint) => format!("{message}; {hint}"),
-            None => message.to_owned(),
+            None => message,
         };
         kraken_app::output::render_error(OutputFormat::Json, &KrakenError::Validation(message));
-        process::exit(2);
+        process::exit(USAGE_EXIT_CODE.into());
     }
     err.exit();
-}
-
-/// Whether `-o json` was requested. Hand-scanned from argv because clap can't
-/// recover a global flag once parsing has failed (`ignore_errors` drops
-/// everything after the offending arg), and because `args_os` — unlike
-/// `env::args` — never panics on a non-UTF8 argument.
-fn wants_json(args: impl IntoIterator<Item = std::ffi::OsString>) -> bool {
-    let mut args = args.into_iter().skip(1);
-    while let Some(arg) = args.next() {
-        // A non-UTF8 arg can't be the ASCII `-o json`; skip it. Bundled shorts (`-vo
-        // json`) are not decomposed and fall back to clap's plain-text error.
-        let Some(arg) = arg.to_str() else { continue };
-        let is_json = match arg {
-            "-o" | "--output" => args.next().is_some_and(|v| v.to_str() == Some("json")),
-            other => matches!(
-                other
-                    .strip_prefix("--output=")
-                    .or_else(|| other.strip_prefix("-o="))
-                    .or_else(|| other.strip_prefix("-o")),
-                Some("json")
-            ),
-        };
-        if is_json {
-            return true;
-        }
-    }
-    false
-}
-
-#[cfg(test)]
-mod tests {
-    use super::wants_json;
-
-    fn argv(rest: &[&str]) -> Vec<std::ffi::OsString> {
-        std::iter::once("kraken")
-            .chain(rest.iter().copied())
-            .map(std::ffi::OsString::from)
-            .collect()
-    }
-
-    #[test]
-    fn detects_json_in_every_spelling_and_position() {
-        for form in [
-            vec!["-o", "json"],
-            vec!["--output", "json"],
-            vec!["-o=json"],
-            vec!["--output=json"],
-            vec!["-ojson"],
-        ] {
-            assert!(wants_json(argv(&form)), "form: {form:?}");
-        }
-        // After the offending argument — the position the clap reparse could not
-        // recover.
-        assert!(wants_json(argv(&[
-            "ws",
-            "add-order",
-            "--order-type",
-            "bogus",
-            "-o",
-            "json"
-        ])));
-    }
-
-    #[test]
-    fn absent_or_other_format_is_not_json() {
-        assert!(!wants_json(argv(&[
-            "ws",
-            "add-order",
-            "--order-type",
-            "limit"
-        ])));
-        assert!(!wants_json(argv(&["-o", "table"])));
-        // A "json" value belonging to another flag must not be read as `--output json`.
-        assert!(!wants_json(argv(&["--symbol", "json"])));
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn a_non_utf8_argument_is_skipped_not_panicked_on() {
-        // Regression: iterating env::args() (not args_os) would panic here. A non-UTF8
-        // arg must be skipped, and a following `-o json` still detected.
-        use std::os::unix::ffi::OsStringExt;
-        let args = vec![
-            std::ffi::OsString::from("kraken"),
-            std::ffi::OsString::from_vec(vec![0xFF]),
-            std::ffi::OsString::from("-o"),
-            std::ffi::OsString::from("json"),
-        ];
-        assert!(wants_json(args));
-    }
 }

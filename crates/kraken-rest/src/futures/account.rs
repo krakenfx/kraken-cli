@@ -47,63 +47,63 @@ pub struct DecimalText(#[serde(with = "crate::decimal::string")] pub Decimal);
 #[serde(rename_all = "camelCase")]
 pub struct FlexAccount {
     pub currencies: KeyedRows<String, FlexCurrency>,
-    #[serde(with = "crate::decimal::json")]
+    #[serde(with = "crate::decimal::number")]
     pub balance_value: Decimal,
-    #[serde(with = "crate::decimal::json")]
+    #[serde(with = "crate::decimal::number")]
     pub portfolio_value: Decimal,
-    #[serde(with = "crate::decimal::json")]
+    #[serde(with = "crate::decimal::number")]
     pub collateral_value: Decimal,
-    #[serde(with = "crate::decimal::json")]
+    #[serde(with = "crate::decimal::number")]
     pub initial_margin: Decimal,
-    #[serde(with = "crate::decimal::json")]
+    #[serde(with = "crate::decimal::number")]
     pub initial_margin_with_orders: Decimal,
-    #[serde(with = "crate::decimal::json")]
+    #[serde(with = "crate::decimal::number")]
     pub maintenance_margin: Decimal,
-    #[serde(with = "crate::decimal::json")]
+    #[serde(with = "crate::decimal::number")]
     pub pnl: Decimal,
-    #[serde(with = "crate::decimal::json")]
+    #[serde(with = "crate::decimal::number")]
     pub unrealized_funding: Decimal,
-    #[serde(with = "crate::decimal::json")]
+    #[serde(with = "crate::decimal::number")]
     pub total_unrealized: Decimal,
-    #[serde(with = "crate::decimal::json")]
+    #[serde(with = "crate::decimal::number")]
     pub total_unrealized_as_margin: Decimal,
-    #[serde(with = "crate::decimal::json")]
+    #[serde(with = "crate::decimal::number")]
     pub margin_equity: Decimal,
-    #[serde(with = "crate::decimal::json")]
+    #[serde(with = "crate::decimal::number")]
     pub available_margin: Decimal,
     pub portfolio_margin_breakdown: Option<PortfolioMarginBreakdown>,
-    #[serde(default, with = "crate::decimal::json::option")]
+    #[serde(default, with = "crate::decimal::number::option")]
     pub upnl_interest_rate: Option<Decimal>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FlexCurrency {
-    #[serde(with = "crate::decimal::json")]
+    #[serde(with = "crate::decimal::number")]
     pub quantity: Decimal,
-    #[serde(with = "crate::decimal::json")]
+    #[serde(with = "crate::decimal::number")]
     pub value: Decimal,
-    #[serde(with = "crate::decimal::json")]
+    #[serde(with = "crate::decimal::number")]
     pub collateral: Decimal,
-    #[serde(with = "crate::decimal::json")]
+    #[serde(with = "crate::decimal::number")]
     pub available: Decimal,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PortfolioMarginBreakdown {
-    #[serde(with = "crate::decimal::json")]
+    #[serde(with = "crate::decimal::number")]
     pub total_cross_asset_netted_market_risk: Decimal,
-    #[serde(with = "crate::decimal::json")]
+    #[serde(with = "crate::decimal::number")]
     pub total_market_risk: Decimal,
     pub total_scenario_pnls: Option<Vec<super::Number>>,
-    #[serde(with = "crate::decimal::json")]
+    #[serde(with = "crate::decimal::number")]
     pub total_absolute_option_position_delta_notional: Decimal,
-    #[serde(with = "crate::decimal::json")]
+    #[serde(with = "crate::decimal::number")]
     pub net_portfolio_delta: Decimal,
-    #[serde(with = "crate::decimal::json")]
+    #[serde(with = "crate::decimal::number")]
     pub total_premium: Decimal,
     pub is_buy_only: bool,
-    #[serde(with = "crate::decimal::json")]
+    #[serde(with = "crate::decimal::number")]
     pub futures_maintenance_margin: Decimal,
 }
 
@@ -120,28 +120,28 @@ pub struct MarginAccount {
 /// `usd` value, portfolio value, unrealised P&L, available funds, funding.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Auxiliary {
-    #[serde(with = "crate::decimal::json")]
+    #[serde(with = "crate::decimal::number")]
     pub usd: Decimal,
-    #[serde(with = "crate::decimal::json")]
+    #[serde(with = "crate::decimal::number")]
     pub pv: Decimal,
-    #[serde(with = "crate::decimal::json")]
+    #[serde(with = "crate::decimal::number")]
     pub pnl: Decimal,
-    #[serde(with = "crate::decimal::json")]
+    #[serde(with = "crate::decimal::number")]
     pub af: Decimal,
-    #[serde(with = "crate::decimal::json")]
+    #[serde(with = "crate::decimal::number")]
     pub funding: Decimal,
 }
 
 /// Initial, maintenance, liquidation and termination thresholds.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MarginRequirements {
-    #[serde(with = "crate::decimal::json")]
+    #[serde(with = "crate::decimal::number")]
     pub im: Decimal,
-    #[serde(with = "crate::decimal::json")]
+    #[serde(with = "crate::decimal::number")]
     pub mm: Decimal,
-    #[serde(with = "crate::decimal::json")]
+    #[serde(with = "crate::decimal::number")]
     pub lt: Decimal,
-    #[serde(with = "crate::decimal::json")]
+    #[serde(with = "crate::decimal::number")]
     pub tt: Decimal,
 }
 
@@ -152,7 +152,24 @@ pub struct OpenOrdersQuery {}
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct OpenOrders {
+    #[serde(serialize_with = "serialize_open_orders")]
     pub open_orders: Vec<OpenOrder>,
+}
+
+fn serialize_open_orders<S: serde::Serializer>(
+    orders: &[OpenOrder],
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    #[derive(Serialize)]
+    struct Row<'a> {
+        order_type: kraken_types::futures::RestingOrderType,
+        #[serde(flatten)]
+        order: &'a OpenOrder,
+    }
+    serializer.collect_seq(orders.iter().map(|order| Row {
+        order_type: order.order_type.into(),
+        order,
+    }))
 }
 
 #[skip_serializing_none]
@@ -165,15 +182,15 @@ pub struct OpenOrder {
     pub symbol: String,
     pub side: OrderSide,
     pub order_type: RestingOrderType,
-    #[serde(default, with = "crate::decimal::json::option")]
+    #[serde(default, with = "crate::decimal::number::option")]
     pub limit_price: Option<Decimal>,
-    #[serde(default, with = "crate::decimal::json::option")]
+    #[serde(default, with = "crate::decimal::number::option")]
     pub stop_price: Option<Decimal>,
-    #[serde(default, with = "crate::decimal::json::option")]
+    #[serde(default, with = "crate::decimal::number::option")]
     pub unfilled_size: Option<Decimal>,
     pub received_time: String,
     pub status: RestingOrderStatus,
-    #[serde(with = "crate::decimal::json")]
+    #[serde(with = "crate::decimal::number")]
     pub filled_size: Decimal,
     pub reduce_only: bool,
     pub trigger_signal: Option<TriggerSignal>,
@@ -181,12 +198,26 @@ pub struct OpenOrder {
     pub algo_id: Option<String>,
 }
 
+/// Kraken's list for this field omits `trailing_stop`, which it sends for an
+/// open trailing stop.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RestingOrderType {
     Lmt,
     Stop,
     TakeProfit,
+    TrailingStop,
+}
+
+impl From<RestingOrderType> for kraken_types::futures::RestingOrderType {
+    fn from(wire: RestingOrderType) -> Self {
+        match wire {
+            RestingOrderType::Lmt => Self::Limit,
+            RestingOrderType::Stop => Self::Stop,
+            RestingOrderType::TakeProfit => Self::TakeProfit,
+            RestingOrderType::TrailingStop => Self::TrailingStop,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -222,17 +253,17 @@ pub struct OpenPositions {
 pub struct OpenPosition {
     pub side: PositionSide,
     pub symbol: String,
-    #[serde(with = "crate::decimal::json")]
+    #[serde(with = "crate::decimal::number")]
     pub price: Decimal,
-    #[serde(with = "crate::decimal::json")]
+    #[serde(with = "crate::decimal::number")]
     pub size: Decimal,
-    #[serde(with = "crate::decimal::json")]
+    #[serde(with = "crate::decimal::number")]
     pub unrealized_pnl: Decimal,
     #[serialize_always]
-    #[serde(default, with = "crate::decimal::json::option")]
+    #[serde(default, with = "crate::decimal::number::option")]
     pub unrealized_funding: Option<Decimal>,
     pub pnl_currency: Option<String>,
-    #[serde(default, with = "crate::decimal::json::option")]
+    #[serde(default, with = "crate::decimal::number::option")]
     pub max_fixed_leverage: Option<Decimal>,
     pub greeks: Option<Greeks>,
 }
@@ -269,16 +300,16 @@ pub struct Fill {
     #[serde(rename = "order_id")]
     pub order_id: String,
     pub cli_ord_id: Option<String>,
-    #[serde(with = "crate::decimal::json")]
+    #[serde(with = "crate::decimal::number")]
     pub size: Decimal,
-    #[serde(with = "crate::decimal::json")]
+    #[serde(with = "crate::decimal::number")]
     pub price: Decimal,
     pub fill_time: String,
     pub fill_type: FillType,
     #[serde(
         rename = "realized_pnl",
         default,
-        with = "crate::decimal::json::option"
+        with = "crate::decimal::number::option"
     )]
     pub realized_pnl: Option<Decimal>,
     #[serde(rename = "sequence_id")]
@@ -316,7 +347,7 @@ pub struct LeveragePreferences {
 #[serde(rename_all = "camelCase")]
 pub struct LeveragePreference {
     pub symbol: String,
-    #[serde(with = "crate::decimal::json")]
+    #[serde(with = "crate::decimal::number")]
     pub max_leverage: Decimal,
 }
 
@@ -327,7 +358,7 @@ pub struct LeveragePreference {
 #[serde(rename_all = "camelCase")]
 pub struct SetLeveragePreference {
     pub symbol: String,
-    #[serde(default, with = "crate::decimal::json::option")]
+    #[serde(default, with = "crate::decimal::number::option")]
     pub max_leverage: Option<Decimal>,
 }
 
@@ -441,16 +472,16 @@ pub struct AssignmentParticipant {
     #[serialize_always]
     pub contract: Option<String>,
     #[serialize_always]
-    #[serde(default, with = "crate::decimal::json::option")]
+    #[serde(default, with = "crate::decimal::number::option")]
     pub max_size: Option<Decimal>,
     #[serialize_always]
-    #[serde(default, with = "crate::decimal::json::option")]
+    #[serde(default, with = "crate::decimal::number::option")]
     pub max_position: Option<Decimal>,
     pub accept_long: bool,
     pub accept_short: bool,
     pub time_frame: AssignmentTimeFrame,
     pub enabled: bool,
-    #[serde(default, with = "crate::decimal::json::option")]
+    #[serde(default, with = "crate::decimal::number::option")]
     pub cash_account_open_position_max_notional: Option<Decimal>,
     pub base_currency: Option<String>,
     pub quote_currency: Option<String>,
@@ -503,7 +534,7 @@ pub struct Subaccount {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HoldingBalance {
     pub currency: String,
-    #[serde(with = "crate::decimal::json")]
+    #[serde(with = "crate::decimal::number")]
     pub amount: Decimal,
 }
 
@@ -511,7 +542,7 @@ pub struct HoldingBalance {
 #[serde(rename_all = "camelCase")]
 pub struct FuturesAccountMargin {
     pub name: String,
-    #[serde(with = "crate::decimal::json")]
+    #[serde(with = "crate::decimal::number")]
     pub available_margin: Decimal,
 }
 
@@ -520,29 +551,29 @@ pub struct FuturesAccountMargin {
 #[serde(rename_all = "camelCase")]
 pub struct SubaccountFlex {
     pub currencies: Vec<SubaccountFlexCurrency>,
-    #[serde(with = "crate::decimal::json")]
+    #[serde(with = "crate::decimal::number")]
     pub initial_margin: Decimal,
-    #[serde(with = "crate::decimal::json")]
+    #[serde(with = "crate::decimal::number")]
     pub initial_margin_with_orders: Decimal,
-    #[serde(with = "crate::decimal::json")]
+    #[serde(with = "crate::decimal::number")]
     pub maintenance_margin: Decimal,
-    #[serde(with = "crate::decimal::json")]
+    #[serde(with = "crate::decimal::number")]
     pub balance_value: Decimal,
-    #[serde(with = "crate::decimal::json")]
+    #[serde(with = "crate::decimal::number")]
     pub portfolio_value: Decimal,
-    #[serde(with = "crate::decimal::json")]
+    #[serde(with = "crate::decimal::number")]
     pub collateral_value: Decimal,
-    #[serde(with = "crate::decimal::json")]
+    #[serde(with = "crate::decimal::number")]
     pub pnl: Decimal,
-    #[serde(with = "crate::decimal::json")]
+    #[serde(with = "crate::decimal::number")]
     pub unrealized_funding: Decimal,
-    #[serde(with = "crate::decimal::json")]
+    #[serde(with = "crate::decimal::number")]
     pub total_unrealized: Decimal,
-    #[serde(with = "crate::decimal::json")]
+    #[serde(with = "crate::decimal::number")]
     pub total_unrealized_as_margin: Decimal,
-    #[serde(with = "crate::decimal::json")]
+    #[serde(with = "crate::decimal::number")]
     pub available_margin: Decimal,
-    #[serde(with = "crate::decimal::json")]
+    #[serde(with = "crate::decimal::number")]
     pub margin_equity: Decimal,
     pub portfolio_margin_breakdown: Option<PortfolioMarginBreakdown>,
 }
@@ -550,13 +581,13 @@ pub struct SubaccountFlex {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SubaccountFlexCurrency {
     pub currency: String,
-    #[serde(with = "crate::decimal::json")]
+    #[serde(with = "crate::decimal::number")]
     pub quantity: Decimal,
-    #[serde(with = "crate::decimal::json")]
+    #[serde(with = "crate::decimal::number")]
     pub value: Decimal,
-    #[serde(with = "crate::decimal::json")]
+    #[serde(with = "crate::decimal::number")]
     pub collateral: Decimal,
-    #[serde(with = "crate::decimal::json")]
+    #[serde(with = "crate::decimal::number")]
     pub available: Decimal,
 }
 
@@ -607,19 +638,19 @@ pub struct TradingInstrument {
     pub kind: InstrumentType,
     pub underlying: Option<String>,
     pub underlying_future: Option<String>,
-    #[serde(with = "crate::decimal::json")]
+    #[serde(with = "crate::decimal::number")]
     pub tick_size: Decimal,
-    #[serde(default, with = "crate::decimal::json::option")]
+    #[serde(default, with = "crate::decimal::number::option")]
     pub contract_size: Option<Decimal>,
-    #[serde(with = "crate::decimal::json")]
+    #[serde(with = "crate::decimal::number")]
     pub minimum_trade_size: Decimal,
-    #[serde(with = "crate::decimal::json")]
+    #[serde(with = "crate::decimal::number")]
     pub impact_mid_size: Decimal,
-    #[serde(with = "crate::decimal::json")]
+    #[serde(with = "crate::decimal::number")]
     pub max_position_size: Decimal,
-    #[serde(default, with = "crate::decimal::json::option")]
+    #[serde(default, with = "crate::decimal::number::option")]
     pub max_open_interest_usd: Option<Decimal>,
-    #[serde(default, with = "crate::decimal::json::option")]
+    #[serde(default, with = "crate::decimal::number::option")]
     pub max_open_interest_share: Option<Decimal>,
     pub opening_date: String,
     pub last_trading_time: Option<String>,
@@ -635,16 +666,16 @@ pub struct TradingInstrument {
     pub restricted: bool,
     pub is_expired: bool,
     pub margin_levels: Option<Vec<MarginLevel>>,
-    #[serde(default, with = "crate::decimal::json::option")]
+    #[serde(default, with = "crate::decimal::number::option")]
     pub funding_rate_coefficient: Option<Decimal>,
-    #[serde(default, with = "crate::decimal::json::option")]
+    #[serde(default, with = "crate::decimal::number::option")]
     pub max_relative_funding_rate: Option<Decimal>,
-    #[serde(default, with = "crate::decimal::json::option")]
+    #[serde(default, with = "crate::decimal::number::option")]
     pub min_relative_funding_rate: Option<Decimal>,
     pub description: Option<String>,
     pub maker_protection_millis: Option<i64>,
     pub option_type: Option<OptionType>,
-    #[serde(default, with = "crate::decimal::json::option")]
+    #[serde(default, with = "crate::decimal::number::option")]
     pub strike_price: Option<Decimal>,
 }
 

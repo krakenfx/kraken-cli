@@ -3,7 +3,10 @@
 
 use super::{
     Endpoint, Private, SpotRest,
-    account::{BalanceQuery, RetrieveExport},
+    account::{
+        BalanceQuery, ClosedOrdersQuery, RetrieveExport, TradeBalanceQuery, TradesHistoryQuery,
+        Window,
+    },
     market::ServerTimeQuery,
     sealed::Sealed,
     trading::{AddOrder, CancelOrderBatch, OrderKind},
@@ -261,27 +264,21 @@ async fn an_order_whose_reply_drifted_is_unconfirmed() {
     );
 }
 
-/// A 5xx proves nothing about a write, even one naming a Kraken error, and a
-/// resend under a fresh nonce would place it again.
+/// A generic rejection on a 5xx cannot establish that the order was refused.
 #[tokio::test]
 async fn an_order_rejected_with_a_server_error_is_unconfirmed() {
-    let server = MockServer::start().await;
-    Mock::given(path("/0/private/AddOrder"))
-        .respond_with(ResponseTemplate::new(500).set_body_json(json!({
-            "error": ["EGeneral:Internal error"]
-        })))
-        .expect(1)
-        .mount(&server)
-        .await;
-    let err = client(server.uri())
-        .authenticate(test_auth())
-        .sign(&market_buy())
-        .await
-        .unwrap_err();
-    assert!(
-        matches!(&err, RestError::Unconfirmed(cause) if matches!(**cause, RestError::Rejected(_))),
-        "{err:?}"
-    );
+    for (status, code) in [
+        (500, "EGeneral:Internal error"),
+        (503, "EService:Unavailable"),
+        (503, "EGeneral:Unknown"),
+    ] {
+        let err = answered(status, &[code], &market_buy()).await;
+        assert!(
+            matches!(&err, RestError::Unconfirmed(cause)
+                if matches!(cause.as_ref(), RestError::Rejected(raw) if raw == code)),
+            "{err:?}"
+        );
+    }
 }
 
 #[tokio::test]
@@ -299,6 +296,139 @@ async fn a_rejected_order_is_not_unconfirmed() {
         .await
         .unwrap_err();
     assert!(matches!(err, RestError::Rejected(_)), "{err:?}");
+}
+
+async fn answered<E>(status: u16, codes: &[&str], request: &E) -> RestError
+where
+    E: Endpoint<Access = Private>,
+    E::Response: std::fmt::Debug,
+{
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path(format!("/0/private/{}", E::PATH)))
+        .respond_with(ResponseTemplate::new(status).set_body_json(json!({ "error": codes })))
+        .expect(1)
+        .mount(&server)
+        .await;
+    client(server.uri())
+        .authenticate(test_auth())
+        .sign(request)
+        .await
+        .unwrap_err()
+}
+
+/// Kraken's spot-errors guide: after this one the order may have been placed.
+#[tokio::test]
+async fn an_order_answered_with_an_ambiguous_rejection_is_unconfirmed() {
+    for code in [
+        "EService:Deadline elapsed",
+        "EGeneral:Internal error",
+        "EGeneral:Internal error:5",
+    ] {
+        let err = answered(200, &[code], &market_buy()).await;
+        assert!(
+            matches!(&err, RestError::Unconfirmed(cause) if matches!(cause.as_ref(), RestError::Rejected(raw) if raw == code)),
+            "{err:?}"
+        );
+    }
+}
+
+/// The engine was offline, so it processed nothing.
+#[tokio::test]
+async fn a_refused_order_keeps_its_rejection() {
+    for code in ["EService:Unavailable", "EService:Busy", "EGeneral:Unknown"] {
+        let err = answered(200, &[code], &market_buy()).await;
+        assert!(
+            matches!(&err, RestError::Rejected(raw) if raw == code),
+            "{err:?}"
+        );
+    }
+}
+
+/// A read changes nothing, so it leaves nothing to verify.
+#[tokio::test]
+async fn a_temporary_read_rejection_can_be_retried_by_the_caller() {
+    for code in [
+        "EService:Unavailable",
+        "EService:Busy",
+        "EService:Deadline elapsed",
+        "EGeneral:Internal error:5",
+    ] {
+        let err = answered(200, &[code], &TradeBalanceQuery::default()).await;
+        assert!(
+            matches!(&err, RestError::RetryableRejection(raw) if raw == code),
+            "{err:?}"
+        );
+    }
+    let err = answered(200, &["EGeneral:Unknown"], &TradeBalanceQuery::default()).await;
+    assert!(matches!(err, RestError::Rejected(_)), "{err:?}");
+}
+
+#[tokio::test]
+async fn an_ambiguous_order_error_anywhere_requires_verification() {
+    let limit = "EAPI:Rate limit exceeded";
+    let unknown = "EGeneral:Internal error:5";
+    let actionable_first = format!("{limit}, {unknown}");
+    for codes in [[limit, unknown], [unknown, limit]] {
+        let err = answered(200, &codes, &market_buy()).await;
+        assert!(
+            matches!(&err, RestError::Unconfirmed(cause)
+                if matches!(cause.as_ref(), RestError::Rejected(raw) if raw == &actionable_first)),
+            "{err:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_permanent_read_error_anywhere_blocks_a_retry() {
+    let busy = "EService:Busy";
+    let denied = "EGeneral:Permission denied";
+    for codes in [[busy, denied], [denied, busy]] {
+        let err = answered(200, &codes, &TradeBalanceQuery::default()).await;
+        assert!(
+            matches!(&err, RestError::Rejected(raw) if raw.starts_with(denied) && raw.contains(busy)),
+            "{err:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn named_refusals_even_on_a_5xx_need_no_state_check() {
+    for code in [
+        "EAPI:Rate limit exceeded",
+        "EOrder:Order minimum not met",
+        "EOrder:Unknown order",
+    ] {
+        let err = answered(503, &[code], &market_buy()).await;
+        assert!(
+            matches!(&err, RestError::Rejected(raw) if raw == code),
+            "{err:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn mixed_refusals_on_a_5xx_keep_the_actionable_code_in_either_order() {
+    let generic = "EOrder:Insufficient funds";
+    let minimum = "EOrder:Order minimum not met";
+    let non_ecp = "EOrder:Reduce only:Non-ECP";
+    let auth = "EAPI:Invalid key";
+    for (lead, other) in [
+        (minimum, generic),
+        (auth, generic),
+        (auth, non_ecp),
+        (non_ecp, minimum),
+        (non_ecp, "EOrder:Unknown order"),
+    ] {
+        let expected = format!("{lead}, {other}");
+        for codes in [[other, lead], [lead, other]] {
+            let err = answered(503, &codes, &market_buy()).await;
+            assert!(
+                matches!(&err, RestError::Rejected(raw) if raw == &expected),
+                "{err:?}"
+            );
+        }
+    }
 }
 
 /// Everything emitted at `TRACE` while `f` runs, on a thread-local subscriber
@@ -360,6 +490,12 @@ fn a_public_body_is_traced_for_diagnostics() {
     assert!(logged.contains("50000.0"), "{logged}");
 }
 
+fn time_reply() -> ResponseTemplate {
+    ResponseTemplate::new(200).set_body_json(json!({
+        "error": [], "result": {"unixtime": 1, "rfc1123": "Thu,  1 Jan 70 00:00:01 +0000"}
+    }))
+}
+
 fn balance_reply() -> ResponseTemplate {
     ResponseTemplate::new(200).set_body_json(json!({"error": [], "result": {"ZUSD": "1.0"}}))
 }
@@ -418,9 +554,7 @@ async fn every_request_names_its_caller() {
     Mock::given(path("/0/public/Time"))
         .and(header("user-agent", "kraken-cli/test (claude)"))
         .and(header("x-korigin", "u004"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
-            "error": [], "result": {"unixtime": 1, "rfc1123": "Thu,  1 Jan 70 00:00:01 +0000"}
-        })))
+        .respond_with(time_reply())
         .expect(1)
         .mount(&server)
         .await;
@@ -436,6 +570,53 @@ async fn every_request_names_its_caller() {
         .query(&ServerTimeQuery::default())
         .await
         .unwrap();
+}
+
+// A long-lived shell or tool server shares one pool across commands.
+#[tokio::test]
+async fn headers_added_to_one_handle_stay_off_the_pool_it_shares() {
+    let server = MockServer::start().await;
+    Mock::given(path("/0/public/Time"))
+        .respond_with(time_reply())
+        .mount(&server)
+        .await;
+    let shared = Transport::for_tests();
+    let tagged = shared
+        .with_headers([("x-kraken-command", "kraken_ticker")])
+        .unwrap();
+
+    for transport in [tagged, shared] {
+        SpotRest::new(transport, Some(server.uri()))
+            .query(&ServerTimeQuery::default())
+            .await
+            .unwrap();
+    }
+
+    let requests = server.received_requests().await.unwrap();
+    assert_eq!(requests[0].headers["x-kraken-command"], "kraken_ticker");
+    assert!(!requests[1].headers.contains_key("x-kraken-command"));
+}
+
+#[tokio::test]
+async fn a_handle_header_never_replaces_an_endpoint_header() {
+    let server = MockServer::start().await;
+    Mock::given(path("/0/private/Balance"))
+        .respond_with(balance_reply())
+        .mount(&server)
+        .await;
+    let transport = Transport::for_tests()
+        .with_headers([("content-type", "text/plain"), ("api-key", "forged")])
+        .unwrap();
+
+    SpotRest::new(transport, Some(server.uri()))
+        .authenticate(test_auth())
+        .sign(&BalanceQuery::default())
+        .await
+        .unwrap();
+
+    let requests = server.received_requests().await.unwrap();
+    assert_eq!(requests[0].headers["content-type"], "application/json");
+    assert_ne!(requests[0].headers["api-key"], "forged");
 }
 
 #[tokio::test]
@@ -477,10 +658,13 @@ async fn a_batch_cancel_is_not_retried_after_a_server_error() {
         .expect(1)
         .mount(&server)
         .await;
-    let request = CancelOrderBatch {
-        orders: vec!["OABC12-DEFGH-IJKLMN".into()],
-        cl_ord_ids: vec![],
-    };
+    let batch = kraken_types::trade::CancelOrderBatchRequest::new(
+        kraken_types::trade::CancelTarget::listed(&["OABC12-DEFGH-IJKLMN", "42"])
+            .map(Result::unwrap),
+        [],
+    )
+    .unwrap();
+    let request = CancelOrderBatch::from(batch);
     client(server.uri())
         .authenticate(test_auth())
         .sign(&request)
@@ -513,4 +697,43 @@ async fn an_endpoint_that_declares_no_delivery_is_sent_once() {
         "the default fails closed"
     );
     assert!(matches!(err, RestError::Unconfirmed(_)), "{err:?}");
+}
+
+/// Regression: Kraken answers `without_count` with `count: 0` beside a full
+/// page, which a caller read as a total of zero.
+#[tokio::test]
+async fn a_history_asked_without_count_publishes_no_count() {
+    let server = MockServer::start().await;
+    for (endpoint, rows) in [("ClosedOrders", "closed"), ("TradesHistory", "trades")] {
+        Mock::given(method("POST"))
+            .and(path(format!("/0/private/{endpoint}")))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "error": [], "result": {rows: {}, "count": 0}
+            })))
+            .mount(&server)
+            .await;
+    }
+    let account = client(server.uri()).authenticate(test_auth());
+    let window = |without_count| Window {
+        without_count,
+        ..Window::default()
+    };
+    for without_count in [true, false] {
+        let closed = account
+            .sign(&ClosedOrdersQuery {
+                window: window(without_count),
+                ..ClosedOrdersQuery::default()
+            })
+            .await
+            .unwrap();
+        let history = account
+            .sign(&TradesHistoryQuery {
+                window: window(without_count),
+                ..TradesHistoryQuery::default()
+            })
+            .await
+            .unwrap();
+        let expected = (!without_count).then_some(0);
+        assert_eq!((closed.count, history.count), (expected, expected));
+    }
 }

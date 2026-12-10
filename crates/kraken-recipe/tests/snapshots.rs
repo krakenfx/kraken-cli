@@ -8,13 +8,19 @@
 // Test fixtures on known-good literals: unwrap is the assertion idiom here.
 #![allow(clippy::unwrap_used)]
 
-use insta::{assert_json_snapshot, assert_snapshot};
+use insta::assert_snapshot;
 use kraken_recipe::{CreateSpec, digest, draft_skill, from_session};
 use kraken_session::{
     decision::{Decision, DecisionKind},
     manifest::{SessionSource, StrategyRef},
     timeline::fixtures,
 };
+
+/// serde_json's own text: insta's JSON writer cannot print the exact numbers
+/// `arbitrary_precision` keeps.
+fn json_text(value: impl serde::Serialize) -> String {
+    serde_json::to_string_pretty(&value).unwrap()
+}
 
 fn decision(at: &str, kind: DecisionKind) -> Decision {
     Decision {
@@ -58,7 +64,7 @@ fn worked_example() -> kraken_recipe::Recipe {
 
 #[test]
 fn recipe_wire_shape_is_pinned() {
-    assert_json_snapshot!(worked_example());
+    assert_snapshot!(json_text(worked_example()));
 }
 
 #[test]

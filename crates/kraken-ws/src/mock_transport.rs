@@ -42,6 +42,12 @@ pub(crate) struct MockTransport {
     /// handshake, so a test can prove shutdown (or a dial budget) still ends
     /// it.
     pub(crate) hang: bool,
+    /// When set, every connect after the first `n` fails — a host that drops
+    /// away mid-run.
+    pub(crate) fail_after: Option<usize>,
+    /// When set, the `n`th connect's writer fails every send — a socket that
+    /// resets during the subscribe write.
+    pub(crate) fail_writes_on: Option<usize>,
 }
 
 impl MockTransport {
@@ -54,6 +60,8 @@ impl MockTransport {
             fail: false,
             fail_first: Arc::new(AtomicUsize::new(0)),
             hang: false,
+            fail_after: None,
+            fail_writes_on: None,
         }
     }
 
@@ -83,8 +91,8 @@ impl Transport for MockTransport {
     // `try_update` (1.99+) is the rename; it does not exist on the 1.97 MSRV.
     #[allow(deprecated)]
     async fn connect(&self) -> Result<(MockWriter, MockReader)> {
-        self.connects.fetch_add(1, Ordering::SeqCst);
-        if self.fail {
+        let attempt = self.connects.fetch_add(1, Ordering::SeqCst) + 1;
+        if self.fail || self.fail_after.is_some_and(|n| attempt > n) {
             return Err(Error::Transport("mock connect failure".into()));
         }
         if self
@@ -103,6 +111,7 @@ impl Transport for MockTransport {
             MockWriter {
                 sent: self.sent.clone(),
                 closes: self.closes.clone(),
+                fail: self.fail_writes_on == Some(attempt),
             },
             MockReader { rx },
         ))
@@ -112,10 +121,14 @@ impl Transport for MockTransport {
 pub(crate) struct MockWriter {
     sent: Arc<Mutex<Vec<String>>>,
     closes: Arc<AtomicUsize>,
+    fail: bool,
 }
 
 impl ConnWriter for MockWriter {
     async fn send_frame(&mut self, frame: &impl serde::Serialize) -> Result<()> {
+        if self.fail {
+            return Err(Error::Transport("mock write failure".into()));
+        }
         self.sent
             .lock()
             .unwrap()

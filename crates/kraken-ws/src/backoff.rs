@@ -1,13 +1,18 @@
 //! Reconnect pacing: exponential backoff with jitter (no lockstep thundering
 //! herd), plus a stable-session reset so only a genuinely flapping socket
-//! escalates. Deliberately no attempt cap — streaming retries until the
-//! operator interrupts. Pure of I/O: it computes *how long*; the actor owns the
-//! interruptible sleep.
+//! escalates. A budget of attempts in a row ends a connection that never
+//! recovers: each attempt can be a signed token request, and Kraken locks out a
+//! key that keeps failing. It computes *how long*; [`Backoff::wait`] is the one
+//! interruptible sleep every connection paces itself with.
 
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use tokio_util::sync::CancellationToken;
 
 /// Multiplier applied to the delay after each consecutive failed attempt.
 const BACKOFF_FACTOR: u32 = 2;
+
+/// About 3 minutes of retries on the default schedule.
+const DEFAULT_MAX_ATTEMPTS: u32 = 12;
 
 /// Tunable reconnect schedule. `Copy` so the
 /// [`StreamClient`](crate::StreamClient) can stamp one into every connection it
@@ -24,6 +29,9 @@ pub struct ReconnectPolicy {
     /// A session that stayed connected at least this long resets the schedule
     /// to `initial`.
     pub stable_after: Duration,
+    /// Attempts in a row without a stable session before the connection gives
+    /// up.
+    pub max_attempts: u32,
 }
 
 impl ReconnectPolicy {
@@ -42,6 +50,7 @@ impl Default for ReconnectPolicy {
             max: Duration::from_secs(30),
             jitter_max: Duration::from_millis(750),
             stable_after: Duration::from_secs(60),
+            max_attempts: DEFAULT_MAX_ATTEMPTS,
         }
     }
 }
@@ -54,6 +63,8 @@ pub(crate) struct Backoff {
     /// after a stable session, multiplied by [`BACKOFF_FACTOR`] after each
     /// attempt.
     current: Duration,
+    /// Attempts since the last stable session.
+    attempts: u32,
 }
 
 impl Backoff {
@@ -72,6 +83,7 @@ impl Backoff {
         Self {
             policy,
             current: policy.initial,
+            attempts: 0,
         }
     }
 
@@ -82,7 +94,17 @@ impl Backoff {
     pub(crate) fn note_session(&mut self, session: Duration) {
         if self.policy.is_stable(session) {
             self.current = self.policy.initial;
+            self.attempts = 0;
         }
+    }
+
+    pub(crate) fn attempts(&self) -> u32 {
+        self.attempts
+    }
+
+    /// Every attempt in the budget was spent without a stable session.
+    pub(crate) fn is_exhausted(&self) -> bool {
+        self.attempts >= self.policy.max_attempts
     }
 
     /// The delay before the next reconnect attempt, advancing the controller:
@@ -100,8 +122,17 @@ impl Backoff {
             .current
             .saturating_mul(BACKOFF_FACTOR)
             .min(self.policy.max);
+        self.attempts = self.attempts.saturating_add(1);
 
         backoff
+    }
+
+    /// Sleep out the next delay; `false` when `shutdown` cut it short.
+    pub(crate) async fn wait(&mut self, shutdown: &CancellationToken) -> bool {
+        shutdown
+            .run_until_cancelled(tokio::time::sleep(self.next_delay()))
+            .await
+            .is_some()
     }
 }
 
@@ -135,6 +166,7 @@ mod tests {
             max,
             jitter_max: Duration::ZERO,
             stable_after: Duration::from_secs(60),
+            max_attempts: 3,
         }
     }
 
@@ -191,6 +223,35 @@ mod tests {
     }
 
     #[test]
+    fn attempts_in_a_row_spend_the_budget() {
+        let mut b = Backoff::new(deterministic(
+            Duration::from_secs(1),
+            Duration::from_secs(8),
+        ));
+        for _ in 0..3 {
+            assert!(!b.is_exhausted());
+            b.next_delay();
+            b.note_session(Duration::from_secs(1));
+        }
+        assert!(b.is_exhausted());
+        assert_eq!(b.attempts(), 3);
+    }
+
+    #[test]
+    fn a_stable_session_restores_the_budget() {
+        let mut b = Backoff::new(deterministic(
+            Duration::from_secs(1),
+            Duration::from_secs(8),
+        ));
+        for _ in 0..3 {
+            b.next_delay();
+        }
+        b.note_session(Duration::from_secs(60));
+        assert!(!b.is_exhausted());
+        assert_eq!(b.attempts(), 0);
+    }
+
+    #[test]
     fn jitter_never_exceeds_its_bound() {
         let max = Duration::from_millis(750);
         for _ in 0..1000 {
@@ -220,6 +281,7 @@ mod delay_properties {
                 max: Duration::from_millis(max_ms),
                 jitter_max: Duration::from_millis(jitter_ms),
                 stable_after: Duration::from_secs(60),
+                max_attempts: u32::MAX,
             };
             let cap = Duration::from_millis(initial_ms.max(max_ms) + jitter_ms);
             let mut backoff = Backoff::new(policy);

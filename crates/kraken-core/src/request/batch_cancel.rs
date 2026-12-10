@@ -19,6 +19,7 @@ pub struct BatchCancelParams {
 
 impl Request for BatchCancelParams {
     const METHOD: &'static str = "batch_cancel";
+    const WRITES_ORDERS: bool = true;
     type Response = CountResult;
 
     fn extract(reply: MethodReply) -> Option<CountResult> {

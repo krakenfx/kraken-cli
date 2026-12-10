@@ -3,12 +3,14 @@ use super::{
     auth_table::{self, AUTH_TABLE},
     private_file,
 };
-use crate::error::{Error, Result};
-use serde::Serialize;
+use crate::error::Result;
+use serde::{Serialize, de::DeserializeOwned};
 use std::{fs, path::PathBuf};
 
-/// The `[auth]` table of the CLI config file. Every write runs under one
-/// cross-process lock, keeps the other tables of the file and replaces the
+const SETTINGS_TABLE: &str = "settings";
+
+/// The auth and settings tables of the CLI config file. Every write runs under
+/// one cross-process lock, keeps the other tables of the file and replaces the
 /// file atomically with mode 0600.
 #[derive(Clone, Debug)]
 pub struct CredentialStore {
@@ -57,18 +59,28 @@ impl CredentialStore {
         .map(drop)
     }
 
-    /// Writes another table of the same file, such as the CLI's `[settings]`,
-    /// with the same 0600 atomic write. It cannot replace `[auth]`.
-    pub fn replace_table(&self, name: &str, table: &impl Serialize) -> Result<()> {
-        if name == AUTH_TABLE {
-            return Err(Error::Invalid {
-                what: "table name",
-                value: name.into(),
-            });
-        }
+    /// Read a typed settings table without returning any credential fields.
+    pub fn settings<T: DeserializeOwned + Default>(&self) -> Result<T> {
+        self.read_document()?
+            .remove(SETTINGS_TABLE)
+            .map(toml::Value::try_into)
+            .transpose()
+            .map(Option::unwrap_or_default)
+            .map_err(Into::into)
+    }
+
+    /// Set only the supplied settings under the file lock, preserving other
+    /// callers' preferences.
+    pub fn patch_settings(&self, changes: &impl Serialize) -> Result<()> {
         let _lock = private_file::lock(&self.path)?;
         let mut document = self.read_document()?;
-        document.insert(name.into(), toml::Value::try_from(table)?);
+        let mut settings: toml::Table = document
+            .remove(SETTINGS_TABLE)
+            .map(toml::Value::try_into)
+            .transpose()?
+            .unwrap_or_default();
+        settings.extend(toml::Table::try_from(changes)?);
+        document.insert(SETTINGS_TABLE.into(), toml::Value::Table(settings));
         self.write_document(&document)
     }
 
@@ -99,7 +111,7 @@ impl CredentialStore {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{KeyPair, KeySlot, LoginKey};
+    use crate::{KeyPair, KeySlot, LoginKey, error::Error};
     use secrecy::ExposeSecret;
 
     fn store_with(text: &str) -> (tempfile::TempDir, CredentialStore) {
@@ -188,9 +200,13 @@ mod tests {
     }
 
     #[test]
-    fn another_table_cannot_replace_the_keys() {
-        let (_dir, store) = store_with("");
-        assert!(store.replace_table("auth", &toml::Table::new()).is_err());
+    fn patching_setup_preferences_preserves_a_stored_update_opt_out() {
+        let (_dir, store) = store_with("[settings]\nupdate_check = false\n");
+        let changes = toml::Table::from_iter([("output".to_owned(), toml::Value::from("table"))]);
+        store.patch_settings(&changes).unwrap();
+        let settings: toml::Table = store.settings().unwrap();
+        assert_eq!(settings["update_check"].as_bool(), Some(false));
+        assert_eq!(settings["output"].as_str(), Some("table"));
     }
 
     #[test]
@@ -243,10 +259,10 @@ mod tests {
     }
 
     #[test]
-    fn another_table_is_written_beside_the_keys() {
+    fn patching_settings_preserves_the_keys_and_file_permissions() {
         let (_dir, store) = store_with("[auth]\napi_key = \"own-key\"\napi_secret = \"b3du\"\n");
         let settings: toml::Table = toml::from_str("output = \"json\"").unwrap();
-        store.replace_table("settings", &settings).unwrap();
+        store.patch_settings(&settings).unwrap();
 
         let text = fs::read_to_string(store.path()).unwrap();
         assert!(text.contains("output = \"json\""), "{text}");

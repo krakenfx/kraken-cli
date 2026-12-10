@@ -4,7 +4,7 @@ use crate::{
     spot::{Endpoint, Private, account::Order, sealed::Sealed},
 };
 use rust_decimal::Decimal;
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 use serde_with::skip_serializing_none;
 
 /// `POST /0/private/EditOrder`: cancels an order and places its replacement
@@ -19,7 +19,7 @@ pub struct EditOrder {
     pub pair: Option<Pair>,
 }
 
-/// Published as sent.
+/// A replacement order. Kraken does not always report the original exchange ID.
 #[skip_serializing_none]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OrderEdited {
@@ -34,10 +34,27 @@ pub struct OrderEdited {
     #[serde(default, with = "crate::decimal::string::option")]
     pub price2: Option<Decimal>,
     pub orders_cancelled: Option<u32>,
+    #[serde(default, deserialize_with = "optional_userref")]
     pub newuserref: Option<String>,
+    #[serde(default, deserialize_with = "optional_userref")]
     pub olduserref: Option<String>,
     pub error_message: Option<String>,
     pub descr: PlacedDescription,
+}
+
+/// Kraken can echo the same user reference as text or as an integer.
+fn optional_userref<'de, D: Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Wire {
+        Number(i32),
+        Text(String),
+    }
+
+    Ok(Option::<Wire>::deserialize(d)?.map(|value| match value {
+        Wire::Number(number) => number.to_string(),
+        Wire::Text(text) => text,
+    }))
 }
 
 impl Sealed for EditOrder {}
@@ -51,6 +68,21 @@ impl Endpoint for EditOrder {
 mod tests {
     use super::*;
     use crate::spot::envelope::decode_fixture;
+
+    #[test]
+    fn an_edit_publishes_text_for_numeric_or_string_user_references() {
+        let fixture = serde_json::json!({
+            "txid": "ONEW", "originaltxid": "OOLD", "descr": { "order": "buy" },
+            "olduserref": 42, "newuserref": "-7",
+        });
+        let edited: OrderEdited = serde_json::from_value(fixture).unwrap();
+        assert_eq!(edited.txid.as_str(), "ONEW");
+        assert_eq!(edited.olduserref.as_deref(), Some("42"));
+        assert_eq!(edited.newuserref.as_deref(), Some("-7"));
+        let published = serde_json::to_value(edited).unwrap();
+        assert_eq!(published["olduserref"], "42");
+        assert_eq!(published["newuserref"], "-7");
+    }
 
     #[test]
     fn decodes_the_replacement() {

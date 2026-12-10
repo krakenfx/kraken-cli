@@ -23,13 +23,16 @@ pub use export::{
 pub use ledger::{Ledger, LedgerEntry, LedgerQuery, QueriedLedger, QueryLedgerQuery};
 pub use level3::{Level3, Level3Order, Level3Query};
 pub use orders::{
-    CloseTime, ClosedOrders, ClosedOrdersQuery, OpenOrders, OpenOrdersQuery, Order,
-    OrderDescription, QueriedOrders, QueryOrdersQuery,
+    CloseTime, ClosedOrders, ClosedOrdersQuery, DescribedPrice, IdentifiedOrder, OpenOrders,
+    OpenOrdersQuery, Order, OrderDescription, QueriedOrders, QueryOrdersQuery,
 };
 pub use positions::{ConsolidatedPosition, OpenPositionsQuery, Position, Positions};
 use serde::Serialize;
 pub use trade_balance::{TradeBalance, TradeBalanceQuery};
-pub use trade_volume::{FeeTierStatus, TradeVolume, TradeVolumeInputs, TradeVolumeQuery};
+pub use trade_volume::{
+    DerivativeFeePair, FeePairs, FeeScheduleTier, FeeTierStatus, PairFeeSchedule, TradeVolume,
+    TradeVolumeInputs, TradeVolumeQuery,
+};
 pub use trades::{
     Fill, QueriedFills, QueryTradesQuery, TradeFilter, TradesHistory, TradesHistoryQuery,
 };
@@ -66,4 +69,12 @@ pub struct Window {
     pub ofs: Option<u64>,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub without_count: bool,
+}
+
+impl Window {
+    /// The reply's `count` as a total. Kraken answers a `without_count` query
+    /// with a placeholder (`0`, or `null` on `Ledgers`), which is none.
+    pub(crate) fn total(&self, count: Option<u64>) -> Option<u64> {
+        count.filter(|_| !self.without_count)
+    }
 }

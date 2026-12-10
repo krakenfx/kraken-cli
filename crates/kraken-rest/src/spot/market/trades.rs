@@ -1,8 +1,8 @@
 use super::pages::PairPage;
 use crate::{
     Delivery, Pair, UnixTime,
-    decimal::Wire,
-    spot::{Endpoint, Public, sealed::Sealed, vocabulary::AssetClass},
+    decimal::Number,
+    spot::{Endpoint, Public, sealed::Sealed, vocabulary::PairClass},
 };
 use kraken_core::OrderSide;
 use rust_decimal::Decimal;
@@ -17,7 +17,7 @@ pub struct TradesQuery {
     /// Exclusive lower bound: a previous page's `last`.
     pub since: Option<String>,
     pub count: Option<u32>,
-    pub asset_class: Option<AssetClass>,
+    pub asset_class: Option<PairClass>,
 }
 
 /// A page of public trades, oldest first. `pair` is Kraken's wire name until
@@ -71,9 +71,9 @@ impl From<WireSide> for OrderSide {
 
 impl<'de> Deserialize<'de> for Trade {
     fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-        let (Wire(price), Wire(volume), time, side, order_type, misc, trade_id): (
-            Wire,
-            Wire,
+        let (Number(price), Number(volume), time, side, order_type, misc, trade_id): (
+            Number,
+            Number,
             UnixTime,
             WireSide,
             TradeOrderType,

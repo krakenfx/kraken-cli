@@ -4,7 +4,7 @@
 //! string `session start --from` and sealed lab session plans accept.
 
 use super::Execute;
-use crate::{cli::AppContext, config, errors::Result, output::CommandOutput};
+use crate::{cli::AppContext, errors::Result, output::CommandOutput};
 use kraken_contract::tape::{List, TapeCommand};
 use kraken_recording::{
     TapeBackend, TapeEntry, TapeRef, TapeState, describe_tape, list_recordings,
@@ -16,12 +16,12 @@ impl Execute for List {
         // The shared library is global (never workspace-scoped); run tapes
         // belong to the active scope's journal, so its sessions ride along as
         // `session:s<n>` refs replayable from inside that scope.
-        let base = config::config_dir()?;
-        let mut tapes = list_recordings(&base)?;
+        let scope = ctx.scope()?;
+        let mut tapes = list_recordings(scope.root()?)?;
         // Session rows ride along best-effort: an unresolvable scope (a ghost
-        // workspace, a live refusal) must never hide the global library.
-        if let Ok((scope, _)) = super::session::scope_dir(ctx) {
-            tapes.extend(session_tapes(&scope)?);
+        // workspace) must never hide the global library.
+        if let Some(ledger) = scope.readable() {
+            tapes.extend(session_tapes(ledger.scope())?);
         }
         // Re-sort the merged catalog (session tapes were appended unsorted),
         // keyed the same way list_recordings orders its own rows.
@@ -64,7 +64,7 @@ fn output(tapes: Vec<TapeEntry>) -> Result<CommandOutput> {
     ]
     .map(String::from)
     .to_vec();
-    Ok(CommandOutput::new(data, headers, rows))
+    Ok(CommandOutput::records(data, headers, rows))
 }
 
 fn row(entry: &TapeEntry) -> Vec<String> {

@@ -1,6 +1,6 @@
 {
-  "schema_version": "2.0.0",
-  "cli_version": "0.5.1",
+  "schema_version": "2.1.0",
+  "cli_version": "0.6.0",
   "description": "Every command kraken-cli can run. `tool` names the MCP tool that calls it, `usage` gives the positional order, and `input_schema` is generated from the command's own Rust type, so it cannot drift from the arguments the command accepts. Its property names are the argument names a tool call takes. On the command line, the arguments `usage` lists are positional and every other property is a flag with hyphens for underscores (`min_fills` is `--min-fills`), except where `--help` spells it otherwise: `trade_type` and `ledger_type` are `--type`, `window` is `--for`, and `sessions` is `--session`. `constraints` states the cross-field requirements no schema keyword carries. Confirm any command with `dangerous: true`, and any `effect: local_or_live` one whose live argument is set (`--mode live`, `--real-account`): those reach the real account too. Route errors on the `error` field, never on message text (see agents/error-catalog.json).",
   "groups": {
     "account": "Private account data: balances, orders, history",
@@ -109,13 +109,13 @@
       "name": "auth-set",
       "command": "kraken auth set",
       "usage": "kraken auth set",
-      "reach": "interactive",
+      "reach": "withheld",
       "group": "auth",
       "description": "Save API credentials to the config file.\n\nThe API secret is resolved via the global `--api-secret-stdin`, `--api-secret-file`, or `--api-secret` flags. If none are provided, an interactive prompt is shown. Pass `--api-secret` directly here as a last resort (it exposes the secret in process listings).",
       "credentials": "none",
-      "dangerous": false,
+      "dangerous": true,
       "paper_safe": false,
-      "effect": "local",
+      "effect": "dangerous",
       "input_schema": {
         "type": "object",
         "properties": {
@@ -132,7 +132,7 @@
         "additionalProperties": false
       },
       "example": "kraken auth set --api-key <KEY> --api-secret-stdin",
-      "why": "needs a terminal: a secret typed in, or a prompt answered"
+      "why": "not offered: local credential surgery with no remote use"
     },
     {
       "name": "auth-show",
@@ -195,7 +195,7 @@
       "tool": "kraken_auth_test",
       "reach": "tool",
       "group": "auth",
-      "description": "Test authentication by calling the Balance endpoint.",
+      "description": "Test authentication by calling the Balance endpoint, and the Futures accounts endpoint when a Futures key is set in the environment or the config file.",
       "credentials": "spot",
       "dangerous": false,
       "paper_safe": false,
@@ -221,6 +221,11 @@
       "input_schema": {
         "type": "object",
         "properties": {
+          "hide_zero": {
+            "description": "Omit assets whose balances are exactly zero.",
+            "type": "boolean",
+            "default": false
+          },
           "rebase_multiplier": {
             "description": "Rebase multiplier for xstocks data (rebased or base).",
             "type": "string",
@@ -241,7 +246,7 @@
       "tool": "kraken_closed_orders",
       "reach": "tool",
       "group": "account",
-      "description": "Get closed orders.",
+      "description": "Get closed orders.\n\nFor a resting stop-loss or take-profit order, `descr.price` is the trigger and `descr.price2` is the limit for two-price orders. `stopprice` and `limitprice` can be zero before the trigger fires. A trailing stop reports signed offsets in `descr.price` and `descr.price2`; its current trigger and limit are in `stopprice` and `limitprice`.\n\nKraken can report `descr.aclass: \"forex\"` for regular spot pairs.",
       "credentials": "spot",
       "dangerous": false,
       "paper_safe": false,
@@ -249,6 +254,15 @@
       "input_schema": {
         "type": "object",
         "properties": {
+          "time_format": {
+            "description": "Add UTC *_iso fields beside the original Unix timestamps. Zero sentinels have no ISO field; original paging cursors remain usable.",
+            "type": "string",
+            "enum": [
+              "unix",
+              "iso8601"
+            ],
+            "default": "unix"
+          },
           "trades": {
             "description": "Include trade details.",
             "type": "boolean",
@@ -307,6 +321,90 @@
         },
         "additionalProperties": false
       },
+      "output_schema": {
+        "type": "object",
+        "properties": {
+          "closed": {
+            "type": "object",
+            "additionalProperties": {
+              "type": "object",
+              "properties": {
+                "order_id": {
+                  "type": "string",
+                  "description": "Spot transaction ID, e.g. `\"OBE25Z-GZRP2-6YWYZI\"`. Opaque wire token."
+                },
+                "order_type": {
+                  "type": "string",
+                  "enum": [
+                    "market",
+                    "limit",
+                    "iceberg",
+                    "stop-loss",
+                    "take-profit",
+                    "stop-loss-limit",
+                    "take-profit-limit",
+                    "trailing-stop",
+                    "trailing-stop-limit",
+                    "settle-position",
+                    "stop-loss-profit",
+                    "stop-loss-profit-limit",
+                    "stop-loss-and-limit",
+                    "liquidate-position"
+                  ],
+                  "description": "The execution type reported by the venue, including exchange-created types."
+                },
+                "opentm": {
+                  "type": "string",
+                  "description": "Opening time as Kraken's decimal Unix-second token."
+                },
+                "expiretm": {
+                  "type": "string",
+                  "description": "Expiry as Kraken's decimal Unix-second token, or zero when unset."
+                },
+                "starttm": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "closetm": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "opentm_iso": {
+                  "type": "string",
+                  "format": "date-time"
+                },
+                "closetm_iso": {
+                  "type": "string",
+                  "format": "date-time"
+                },
+                "starttm_iso": {
+                  "type": "string",
+                  "format": "date-time"
+                },
+                "expiretm_iso": {
+                  "type": "string",
+                  "format": "date-time"
+                }
+              },
+              "required": [
+                "order_id",
+                "order_type",
+                "opentm",
+                "expiretm"
+              ],
+              "description": "A Spot venue row. Its order ID also keys the enclosing map."
+            }
+          }
+        },
+        "required": [
+          "closed"
+        ],
+        "title": "ClosedOrders"
+      },
       "example": "kraken closed-orders --start 2025-01-01 -o json"
     },
     {
@@ -346,9 +444,9 @@
       "group": "funding",
       "description": "Get deposit addresses.",
       "credentials": "spot",
-      "dangerous": false,
+      "dangerous": true,
       "paper_safe": false,
-      "effect": "read_only",
+      "effect": "dangerous",
       "input_schema": {
         "type": "object",
         "properties": {
@@ -373,7 +471,8 @@
           },
           "amount": {
             "description": "Amount to deposit (required for Bitcoin Lightning).",
-            "type": "string"
+            "type": "string",
+            "pattern": "^[0-9]+(\\.[0-9]+)?$"
           }
         },
         "required": [
@@ -510,7 +609,8 @@
           },
           "amount": {
             "description": "Amount to allocate.",
-            "type": "string"
+            "type": "string",
+            "pattern": "^[0-9]+(\\.[0-9]+)?$"
           }
         },
         "required": [
@@ -603,7 +703,8 @@
           },
           "amount": {
             "description": "Amount to deallocate.",
-            "type": "string"
+            "type": "string",
+            "pattern": "^[0-9]+(\\.[0-9]+)?$"
           }
         },
         "required": [
@@ -661,10 +762,17 @@
             "type": "string"
           },
           "lock_type": {
-            "description": "Filter by lock type (flex, bonded, timed, instant). Can specify multiple.",
+            "description": "Filter by lock type. Can specify multiple.",
             "type": "array",
             "items": {
-              "type": "string"
+              "description": "How an Earn strategy locks the funds allocated to it.",
+              "type": "string",
+              "enum": [
+                "flex",
+                "bonded",
+                "timed",
+                "instant"
+              ]
             },
             "default": []
           },
@@ -750,9 +858,9 @@
       "group": "account",
       "description": "Request an export report.",
       "credentials": "spot",
-      "dangerous": false,
+      "dangerous": true,
       "paper_safe": false,
-      "effect": "read_only",
+      "effect": "dangerous",
       "input_schema": {
         "type": "object",
         "properties": {
@@ -885,7 +993,7 @@
       "tool": "kraken_feedback",
       "reach": "tool",
       "group": "feedback",
-      "description": "Submit product feedback (feature request, friction, or bug).\n\nSent to Kraken over HTTPS. The body comes from `--input-string` or `--input-file` and is capped at 8192 UTF-8 bytes.",
+      "description": "Submit product feedback (feature request, friction, or bug).\n\nSent to Kraken over HTTPS. The body comes from `--input-string` (or, on the command line only, `--input-file`) and is capped at 8192 UTF-8 bytes.",
       "credentials": "none",
       "dangerous": false,
       "paper_safe": false,
@@ -904,11 +1012,7 @@
             ]
           },
           "input_string": {
-            "description": "Inline feedback body (mutually exclusive with --input-file).",
-            "type": "string"
-          },
-          "input_file": {
-            "description": "Read the feedback body from a UTF-8 file (mutually exclusive with --input-string).",
+            "description": "Inline feedback body.",
             "type": "string"
           },
           "llm_model": {
@@ -917,13 +1021,517 @@
           }
         },
         "required": [
-          "feedback_type"
+          "feedback_type",
+          "input_string"
         ],
         "additionalProperties": false
       },
       "example": "kraken feedback bug --input-string \"order buy rejected with unclear error\" --llm-model claude-opus-4 -o json",
       "constraints": [
-        "give exactly one of `input_string`, `input_file`"
+        "give `input_string`"
+      ]
+    },
+    {
+      "name": "fees",
+      "command": "kraken fees",
+      "usage": "kraken fees [PAIRS...]",
+      "tool": "kraken_fees",
+      "reach": "tool",
+      "group": "account",
+      "description": "Get this account's fee rates: the maker and taker rate for each pair, and the next fee tier with how far each threshold is.\n\nRates are percent strings: `\"0.2000\"` is 0.20%. A negative maker rate is a rebate. The fee is charged on top of an order's cost, and `--oflags fciq` or `--oflags fcib` on an order picks the fee currency. A rate holds until the account's fee tier or a fee promotion changes; promotions are not reported. Covers spot pairs, xStocks and Kraken Futures perpetual rates. Use a Futures symbol such as `PF_XBTUSD` for its derivatives fee schedule. Order estimates are for spot only. Read-only: places no order. Without a pair, returns only the 30-day volume and the tier inputs (spot volume, futures volume, assets on platform); any one threshold reaches a tier.\n\nWith `--side` and `--volume` on one pair, also prices that order: a `cost` block with the fee and total as maker and as taker, the fee currency, and the likely role from the current book. Only a post-only order (`--oflags post`, limit orders only) is sure to pay the maker rate. The fee and total are what Kraken books for one fill, each in its currency's own decimals; an order filled in parts rounds each part.",
+      "credentials": "spot",
+      "dangerous": false,
+      "paper_safe": false,
+      "effect": "read_only",
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "pairs": {
+            "description": "Spot pairs such as `BTC/USD`, `XBTUSD` or `AAPLx/USD`, and perpetual symbols such as `PF_XBTUSD`. The output names each pair as given.",
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "default": []
+          },
+          "side": {
+            "description": "Price an order on the one pair given: `buy` or `sell`. Adds a `cost` block with the fee and total as maker and as taker.",
+            "type": "string",
+            "enum": [
+              "buy",
+              "sell"
+            ]
+          },
+          "volume": {
+            "description": "The order's volume in the base asset, above zero.",
+            "type": "string",
+            "pattern": "^([0-9]*[1-9][0-9]*(\\.[0-9]+)?|[0-9]+\\.[0-9]*[1-9][0-9]*)$"
+          },
+          "spend": {
+            "description": "Total quote-currency budget for a spot buy, including fees. Returns the base volume rounded down to a whole lot. Without --price, this quotes a market buy at the current ask, including market slippage in paper. A default paper limit buy uses the unadjusted ask. Give both commands the same --price to preview a limit buy. Market prices may move. The reserve for partial-fill rounding can leave funds unused. Outside a paper workspace this needs Query Funds.",
+            "type": "string",
+            "pattern": "^([0-9]*[1-9][0-9]*(\\.[0-9]+)?|[0-9]+\\.[0-9]*[1-9][0-9]*)$"
+          },
+          "price": {
+            "description": "The order's limit price, above zero. Without it, a buy prices at the best ask and a sell at the best bid, as a market order fills.",
+            "type": "string",
+            "pattern": "^([0-9]*[1-9][0-9]*(\\.[0-9]+)?|[0-9]+\\.[0-9]*[1-9][0-9]*)$"
+          },
+          "fee_currency": {
+            "description": "The currency the fee is charged in, as `--oflags fcib` (base) or `fciq` (quote) on the order. Default: quote, which Kraken charges on both sides when the order sets no flag.",
+            "type": "string",
+            "enum": [
+              "base",
+              "quote"
+            ]
+          }
+        },
+        "additionalProperties": false
+      },
+      "output_schema": {
+        "anyOf": [
+          {
+            "anyOf": [
+              {
+                "type": "object",
+                "properties": {
+                  "as_of": {
+                    "type": "string",
+                    "format": "date-time"
+                  },
+                  "volume_30d": {
+                    "type": "object",
+                    "properties": {
+                      "amount": {
+                        "type": "string",
+                        "pattern": "^-?\\d+(\\.\\d+)?$"
+                      },
+                      "currency": {
+                        "type": "string"
+                      }
+                    },
+                    "required": [
+                      "amount",
+                      "currency"
+                    ],
+                    "description": "An amount in one currency."
+                  },
+                  "tier_inputs": {
+                    "type": "object",
+                    "properties": {
+                      "spot_volume_30d": {
+                        "type": "string",
+                        "pattern": "^-?\\d+(\\.\\d+)?$"
+                      },
+                      "futures_volume_30d": {
+                        "type": "string",
+                        "pattern": "^-?\\d+(\\.\\d+)?$"
+                      },
+                      "assets_on_platform": {
+                        "type": "string",
+                        "pattern": "^-?\\d+(\\.\\d+)?$"
+                      }
+                    },
+                    "required": [
+                      "spot_volume_30d",
+                      "futures_volume_30d",
+                      "assets_on_platform"
+                    ],
+                    "description": "The account's value of each metric, summed over the account and its subaccounts, in the volume currency."
+                  },
+                  "pairs": {
+                    "type": "array",
+                    "items": {
+                      "description": "One pair's fees, under the pair as the user typed it.",
+                      "type": "object",
+                      "properties": {
+                        "pair": {
+                          "type": "string"
+                        },
+                        "maker_pct": {
+                          "description": "A fee in percent of the traded notional (`0.2000` is 0.20%). A negative maker rate is a rebate. Publishes as an exact decimal string: a JSON float would round it.",
+                          "type": "string",
+                          "pattern": "^-?\\d+(\\.\\d+)?$"
+                        },
+                        "taker_pct": {
+                          "description": "A fee in percent of the traded notional (`0.2000` is 0.20%). A negative maker rate is a rebate. Publishes as an exact decimal string: a JSON float would round it.",
+                          "type": "string",
+                          "pattern": "^-?\\d+(\\.\\d+)?$"
+                        },
+                        "next_tier": {
+                          "description": "The tier after the account's current one. Publishes as `null` at the top tier and as `\"not_reported\"` when the schedule cannot name it.",
+                          "anyOf": [
+                            {
+                              "type": "null"
+                            },
+                            {
+                              "description": "A pair's maker and taker rate.",
+                              "type": "object",
+                              "properties": {
+                                "maker_pct": {
+                                  "description": "A fee in percent of the traded notional (`0.2000` is 0.20%). A negative maker rate is a rebate. Publishes as an exact decimal string: a JSON float would round it.",
+                                  "type": "string",
+                                  "pattern": "^-?\\d+(\\.\\d+)?$"
+                                },
+                                "taker_pct": {
+                                  "description": "A fee in percent of the traded notional (`0.2000` is 0.20%). A negative maker rate is a rebate. Publishes as an exact decimal string: a JSON float would round it.",
+                                  "type": "string",
+                                  "pattern": "^-?\\d+(\\.\\d+)?$"
+                                },
+                                "reached_by": {
+                                  "description": "The thresholds that reach the next tier, any one of which is enough.",
+                                  "anyOf": [
+                                    {
+                                      "type": "array",
+                                      "items": {
+                                        "description": "How far one metric is from a next-tier threshold. `remaining` is zero once the threshold is met.",
+                                        "type": "object",
+                                        "properties": {
+                                          "metric": {
+                                            "description": "A value Kraken checks against each tier's thresholds.",
+                                            "type": "string",
+                                            "enum": [
+                                              "spot_volume_30d",
+                                              "futures_volume_30d",
+                                              "assets_on_platform"
+                                            ]
+                                          },
+                                          "threshold": {
+                                            "type": "string",
+                                            "pattern": "^-?\\d+(\\.\\d+)?$"
+                                          },
+                                          "current": {
+                                            "type": "string",
+                                            "pattern": "^-?\\d+(\\.\\d+)?$"
+                                          },
+                                          "remaining": {
+                                            "type": "string",
+                                            "pattern": "^-?\\d+(\\.\\d+)?$"
+                                          }
+                                        },
+                                        "required": [
+                                          "metric",
+                                          "threshold",
+                                          "current",
+                                          "remaining"
+                                        ]
+                                      }
+                                    },
+                                    {
+                                      "description": "The tier lists no threshold the public API documents.",
+                                      "type": "string",
+                                      "enum": [
+                                        "not_reported"
+                                      ]
+                                    }
+                                  ]
+                                }
+                              },
+                              "required": [
+                                "maker_pct",
+                                "taker_pct",
+                                "reached_by"
+                              ]
+                            },
+                            {
+                              "description": "What an agent reads where the public API reports nothing: `\"not_reported\"`, never a guess.",
+                              "type": "string",
+                              "enum": [
+                                "not_reported"
+                              ]
+                            }
+                          ]
+                        },
+                        "promotion": {
+                          "description": "The public API has no fee-promotion data.",
+                          "type": "string",
+                          "enum": [
+                            "not_reported"
+                          ]
+                        }
+                      },
+                      "required": [
+                        "pair",
+                        "maker_pct",
+                        "taker_pct",
+                        "next_tier",
+                        "promotion"
+                      ]
+                    }
+                  },
+                  "cost": {
+                    "type": "object",
+                    "properties": {
+                      "price": {
+                        "type": "string",
+                        "pattern": "^-?\\d+(\\.\\d+)?$"
+                      },
+                      "price_source": {
+                        "oneOf": [
+                          {
+                            "type": "string",
+                            "const": "limit",
+                            "description": "The order's limit price."
+                          },
+                          {
+                            "type": "string",
+                            "const": "best_ask",
+                            "description": "No limit given: a buy prices at the best ask, as a market order fills."
+                          },
+                          {
+                            "type": "string",
+                            "const": "best_bid",
+                            "description": "No limit given: a sell prices at the best bid."
+                          }
+                        ],
+                        "description": "Where the estimate's price came from."
+                      },
+                      "fee_if_maker": {
+                        "type": "string",
+                        "pattern": "^-?\\d+(\\.\\d+)?$"
+                      },
+                      "fee_if_taker": {
+                        "type": "string",
+                        "pattern": "^-?\\d+(\\.\\d+)?$"
+                      },
+                      "fee_currency": {
+                        "type": "string"
+                      },
+                      "total_if_maker": {
+                        "type": "string",
+                        "pattern": "^-?\\d+(\\.\\d+)?$"
+                      },
+                      "total_if_taker": {
+                        "type": "string",
+                        "pattern": "^-?\\d+(\\.\\d+)?$"
+                      },
+                      "total_currency": {
+                        "type": "string"
+                      },
+                      "likely_role": {
+                        "type": "string",
+                        "enum": [
+                          "maker",
+                          "taker"
+                        ],
+                        "description": "The order's side of the book: resting makes it the maker, filling at once the taker."
+                      }
+                    },
+                    "required": [
+                      "price",
+                      "price_source",
+                      "fee_if_maker",
+                      "fee_if_taker",
+                      "fee_currency",
+                      "total_if_maker",
+                      "total_if_taker",
+                      "total_currency",
+                      "likely_role"
+                    ],
+                    "description": "Only when an order was priced."
+                  },
+                  "volume": {
+                    "type": "string",
+                    "pattern": "^-?\\d+(\\.\\d+)?$"
+                  }
+                },
+                "required": [
+                  "as_of",
+                  "volume_30d",
+                  "tier_inputs",
+                  "pairs"
+                ],
+                "description": "The account's fee picture at `as_of`.",
+                "dependentRequired": {
+                  "volume": [
+                    "cost"
+                  ]
+                }
+              },
+              {
+                "type": "object",
+                "properties": {
+                  "workspace": {
+                    "type": "string"
+                  },
+                  "volume": {
+                    "type": "string",
+                    "pattern": "^-?\\d+(\\.\\d+)?$"
+                  },
+                  "cost": {
+                    "type": "object",
+                    "properties": {
+                      "price": {
+                        "type": "string",
+                        "pattern": "^-?\\d+(\\.\\d+)?$"
+                      },
+                      "price_source": {
+                        "oneOf": [
+                          {
+                            "type": "string",
+                            "const": "limit",
+                            "description": "The order's limit price."
+                          },
+                          {
+                            "type": "string",
+                            "const": "best_ask",
+                            "description": "No limit given: a buy prices at the best ask, as a market order fills."
+                          },
+                          {
+                            "type": "string",
+                            "const": "best_bid",
+                            "description": "No limit given: a sell prices at the best bid."
+                          }
+                        ],
+                        "description": "Where the estimate's price came from."
+                      },
+                      "fee_if_maker": {
+                        "type": "string",
+                        "pattern": "^-?\\d+(\\.\\d+)?$"
+                      },
+                      "fee_if_taker": {
+                        "type": "string",
+                        "pattern": "^-?\\d+(\\.\\d+)?$"
+                      },
+                      "fee_currency": {
+                        "type": "string"
+                      },
+                      "total_if_maker": {
+                        "type": "string",
+                        "pattern": "^-?\\d+(\\.\\d+)?$"
+                      },
+                      "total_if_taker": {
+                        "type": "string",
+                        "pattern": "^-?\\d+(\\.\\d+)?$"
+                      },
+                      "total_currency": {
+                        "type": "string"
+                      },
+                      "likely_role": {
+                        "type": "string",
+                        "enum": [
+                          "maker",
+                          "taker"
+                        ],
+                        "description": "The order's side of the book: resting makes it the maker, filling at once the taker."
+                      }
+                    },
+                    "required": [
+                      "price",
+                      "price_source",
+                      "fee_if_maker",
+                      "fee_if_taker",
+                      "fee_currency",
+                      "total_if_maker",
+                      "total_if_taker",
+                      "total_currency",
+                      "likely_role"
+                    ],
+                    "description": "An order's fee and total both ways, as the ledger books one fill: each extra fill rounds on its own. `total_*` is what the order debits (buy) or credits (sell) in the quote currency."
+                  }
+                },
+                "required": [
+                  "workspace",
+                  "volume",
+                  "cost"
+                ],
+                "additionalProperties": false
+              }
+            ],
+            "description": "A venue fee report or a spend quote sized from a paper workspace's rates."
+          },
+          {
+            "type": "object",
+            "properties": {
+              "error": {
+                "type": "string",
+                "enum": [
+                  "api",
+                  "auth",
+                  "network",
+                  "rate_limit",
+                  "validation",
+                  "config",
+                  "websocket",
+                  "io",
+                  "timeout",
+                  "parse"
+                ]
+              },
+              "message": {
+                "type": "string"
+              },
+              "code": {
+                "type": "string"
+              },
+              "retryable": {
+                "type": "boolean"
+              },
+              "verify_first": {
+                "type": "boolean"
+              },
+              "suggestion": {
+                "type": "string"
+              },
+              "docs_url": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "error",
+              "message"
+            ]
+          }
+        ],
+        "description": "A tool that exposes recovery details in MCP structured content can return either its normal object or the standard error envelope. Each error category may add facts alongside the common fields.",
+        "type": "object",
+        "title": "OutputOrError"
+      },
+      "example": "kraken fees BTC/USD AAPLx/USD -o json",
+      "constraints": [
+        "give `spend` alone, or any of `volume` without it"
+      ]
+    },
+    {
+      "name": "fees-paid",
+      "command": "kraken fees paid",
+      "usage": "kraken fees paid [ORDERS...]",
+      "tool": "kraken_fees_paid",
+      "reach": "tool",
+      "group": "account",
+      "description": "Read actual Spot fees from the account ledger by order ID or time range. Returns fee totals by currency and maker and taker base volume per order. Each receipt budgets 15 points for private API reads. Order ID lookups fit at most three separate fill windows. Extra ledger pages or asset classes can reduce that limit. Split filled orders across receipts. For a single filled order, use shorter time ranges and select the order in each result. Completed index lookups report the fill span on a budget error.",
+      "credentials": "spot",
+      "dangerous": false,
+      "paper_safe": false,
+      "effect": "read_only",
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "orders": {
+            "description": "Kraken order IDs. Looks up their fills directly and reads their ledger entries. Omit when giving a time range.",
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "default": []
+          },
+          "start": {
+            "description": "Starting Unix timestamp in seconds, exclusive. Supply both bounds.",
+            "type": "integer",
+            "format": "int64"
+          },
+          "end": {
+            "description": "Ending Unix timestamp in seconds, inclusive. An end of 100 includes a fill at 100.000 and excludes one at 100.250. A future end includes fills through the instant the receipt starts.",
+            "type": "integer",
+            "format": "int64"
+          }
+        },
+        "additionalProperties": false
+      },
+      "example": "kraken fees paid --start 1735689600 --end 1735776000 -o json",
+      "constraints": [
+        "give exactly one of `orders`, `start`",
+        "give exactly one of `orders`, `end`"
       ]
     },
     {
@@ -978,7 +1586,7 @@
         "type": "object",
         "properties": {
           "orders_json": {
-            "description": "Orders as JSON array or path to JSON file (prefix with @).",
+            "description": "At least one instruction, as a JSON array or a `{\"batchOrder\":[...]}` object. Use `@path` to read a file containing either form; kraken-mcp reads one only when started with `--allow-local-files`.",
             "type": "string"
           }
         },
@@ -987,7 +1595,32 @@
         ],
         "additionalProperties": false
       },
-      "example": "kraken futures batch-order futures-orders.json"
+      "output_schema": {
+        "type": "object",
+        "properties": {
+          "batchStatus": {
+            "type": "array",
+            "items": {
+              "description": "A receipt that can also describe validation, an unresolved client ID or a refused batch row. Only use an order ID when one was identified.",
+              "type": "object",
+              "properties": {
+                "order_id": {
+                  "description": "An order ID in its own backend. Live Spot uses transaction IDs such as `OBE25Z-GZRP2-6YWYZI`, Futures uses UUIDs, and simulators use IDs such as `PAPER-00001` and `FP-00001`. Workspaces mirror live exchange IDs.",
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                }
+              }
+            }
+          }
+        },
+        "required": [
+          "batchStatus"
+        ],
+        "title": "FuturesBatch"
+      },
+      "example": "kraken futures batch-order @futures-orders.json"
     },
     {
       "name": "futures-cancel",
@@ -1015,9 +1648,38 @@
         },
         "additionalProperties": false
       },
+      "output_schema": {
+        "type": "object",
+        "properties": {
+          "order_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "An order ID in its own backend. Live Spot uses transaction IDs such as `OBE25Z-GZRP2-6YWYZI`, Futures uses UUIDs, and simulators use IDs such as `PAPER-00001` and `FP-00001`. Workspaces mirror live exchange IDs."
+          },
+          "cancelStatus": {
+            "type": "object",
+            "properties": {
+              "status": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "status"
+            ]
+          }
+        },
+        "required": [
+          "order_id",
+          "cancelStatus"
+        ],
+        "description": "The exchange order ID beside the operation-specific receipt fields. Validation or a client-ID-only acknowledgement can leave the ID unknown.",
+        "title": "OrderReply"
+      },
       "example": "kraken futures cancel --order-id abc123",
       "constraints": [
-        "give at least one of `order_id`, `cli_ord_id`"
+        "give exactly one of `order_id`, `cli_ord_id`"
       ]
     },
     {
@@ -1094,15 +1756,18 @@
           },
           "size": {
             "description": "New order size.",
-            "type": "string"
+            "type": "string",
+            "pattern": "^[0-9]+(\\.[0-9]+)?$"
           },
           "price": {
             "description": "New limit price.",
-            "type": "string"
+            "type": "string",
+            "pattern": "^[0-9]+(\\.[0-9]+)?$"
           },
           "stop_price": {
             "description": "New stop price.",
-            "type": "string"
+            "type": "string",
+            "pattern": "^[0-9]+(\\.[0-9]+)?$"
           }
         },
         "required": [
@@ -1110,7 +1775,39 @@
         ],
         "additionalProperties": false
       },
-      "example": "kraken futures edit-order --order-id abc123 --price 52000"
+      "output_schema": {
+        "type": "object",
+        "properties": {
+          "order_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "An order ID in its own backend. Live Spot uses transaction IDs such as `OBE25Z-GZRP2-6YWYZI`, Futures uses UUIDs, and simulators use IDs such as `PAPER-00001` and `FP-00001`. Workspaces mirror live exchange IDs."
+          },
+          "editStatus": {
+            "type": "object",
+            "properties": {
+              "status": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "status"
+            ]
+          }
+        },
+        "required": [
+          "order_id",
+          "editStatus"
+        ],
+        "description": "The exchange order ID beside the operation-specific receipt fields. Validation or a client-ID-only acknowledgement can leave the ID unknown.",
+        "title": "OrderReply"
+      },
+      "example": "kraken futures edit-order --order-id abc123 --price 52000",
+      "constraints": [
+        "give at least one of `size`, `price`, `stop_price`"
+      ]
     },
     {
       "name": "futures-fee-schedule-volumes",
@@ -1119,7 +1816,7 @@
       "tool": "kraken_futures_fee_schedule_volumes",
       "reach": "tool",
       "group": "futures",
-      "description": "Get fee schedule volumes (auth required).",
+      "description": "Get fee schedule volumes (auth required). Kraken deprecated this endpoint, and its values no longer match what Kraken charges: do not quote them as fee rates. Use `kraken fees PF_XBTUSD` for current perpetual rates.",
       "credentials": "futures",
       "dangerous": false,
       "paper_safe": false,
@@ -1137,7 +1834,7 @@
       "tool": "kraken_futures_feeschedules",
       "reach": "tool",
       "group": "futures",
-      "description": "Get fee schedules (volumes and fees per contract).",
+      "description": "Get fee schedules (volumes and fees per contract). Kraken deprecated this endpoint, and its values no longer match what Kraken charges: do not quote them as fee rates. Use `kraken fees PF_XBTUSD` for current perpetual rates.",
       "credentials": "none",
       "dangerous": false,
       "paper_safe": false,
@@ -1458,6 +2155,42 @@
         "type": "object",
         "additionalProperties": false
       },
+      "output_schema": {
+        "type": "object",
+        "properties": {
+          "openOrders": {
+            "type": "array",
+            "items": {
+              "description": "A row in an order list that carries its own ID.",
+              "type": "object",
+              "properties": {
+                "order_id": {
+                  "description": "An order ID in its own backend. Live Spot uses transaction IDs such as `OBE25Z-GZRP2-6YWYZI`, Futures uses UUIDs, and simulators use IDs such as `PAPER-00001` and `FP-00001`. Workspaces mirror live exchange IDs.",
+                  "type": "string"
+                },
+                "order_type": {
+                  "description": "The order type in the backend's published spelling.",
+                  "type": "string",
+                  "enum": [
+                    "limit",
+                    "stop",
+                    "take-profit",
+                    "trailing-stop"
+                  ]
+                }
+              },
+              "required": [
+                "order_id",
+                "order_type"
+              ]
+            }
+          }
+        },
+        "required": [
+          "openOrders"
+        ],
+        "title": "FuturesOpenOrders"
+      },
       "example": "kraken futures open-orders"
     },
     {
@@ -1481,7 +2214,8 @@
           },
           "size": {
             "description": "Order size.",
-            "type": "string"
+            "type": "string",
+            "pattern": "^[0-9]+(\\.[0-9]+)?$"
           },
           "type": {
             "description": "Order type.",
@@ -1500,11 +2234,13 @@
           },
           "price": {
             "description": "Limit price.",
-            "type": "string"
+            "type": "string",
+            "pattern": "^[0-9]+(\\.[0-9]+)?$"
           },
           "stop_price": {
             "description": "Stop price (for stop and take-profit orders).",
-            "type": "string"
+            "type": "string",
+            "pattern": "^[0-9]+(\\.[0-9]+)?$"
           },
           "trigger_signal": {
             "description": "Trigger signal: mark, index, or last.",
@@ -1525,8 +2261,9 @@
             "default": false
           },
           "trailing_stop_max_deviation": {
-            "description": "Trailing stop max deviation.",
-            "type": "string"
+            "description": "Trailing stop max deviation: 0.1 to 50 in percent, as Kraken accepts; any positive amount in quote currency.",
+            "type": "string",
+            "pattern": "^[0-9]+(\\.[0-9]+)?$"
           },
           "trailing_stop_deviation_unit": {
             "description": "Trailing stop deviation unit.",
@@ -1542,6 +2279,28 @@
           "size"
         ],
         "additionalProperties": false
+      },
+      "output_schema": {
+        "type": "object",
+        "properties": {
+          "order_id": {
+            "type": "string",
+            "description": "An order ID in its own backend. Live Spot uses transaction IDs such as `OBE25Z-GZRP2-6YWYZI`, Futures uses UUIDs, and simulators use IDs such as `PAPER-00001` and `FP-00001`. Workspaces mirror live exchange IDs."
+          },
+          "result": {
+            "type": "string"
+          },
+          "status": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "order_id",
+          "result",
+          "status"
+        ],
+        "description": "A live Futures placement. A venue reply without an ID publishes \"-\".",
+        "title": "FuturesPlacement"
       },
       "example": "kraken futures order buy PF_XBTUSD 1 --type limit --price 50000"
     },
@@ -1566,7 +2325,8 @@
           },
           "size": {
             "description": "Order size.",
-            "type": "string"
+            "type": "string",
+            "pattern": "^[0-9]+(\\.[0-9]+)?$"
           },
           "type": {
             "description": "Order type.",
@@ -1585,11 +2345,13 @@
           },
           "price": {
             "description": "Limit price.",
-            "type": "string"
+            "type": "string",
+            "pattern": "^[0-9]+(\\.[0-9]+)?$"
           },
           "stop_price": {
             "description": "Stop price (for stop and take-profit orders).",
-            "type": "string"
+            "type": "string",
+            "pattern": "^[0-9]+(\\.[0-9]+)?$"
           },
           "trigger_signal": {
             "description": "Trigger signal: mark, index, or last.",
@@ -1610,8 +2372,9 @@
             "default": false
           },
           "trailing_stop_max_deviation": {
-            "description": "Trailing stop max deviation.",
-            "type": "string"
+            "description": "Trailing stop max deviation: 0.1 to 50 in percent, as Kraken accepts; any positive amount in quote currency.",
+            "type": "string",
+            "pattern": "^[0-9]+(\\.[0-9]+)?$"
           },
           "trailing_stop_deviation_unit": {
             "description": "Trailing stop deviation unit.",
@@ -1627,6 +2390,28 @@
           "size"
         ],
         "additionalProperties": false
+      },
+      "output_schema": {
+        "type": "object",
+        "properties": {
+          "order_id": {
+            "type": "string",
+            "description": "An order ID in its own backend. Live Spot uses transaction IDs such as `OBE25Z-GZRP2-6YWYZI`, Futures uses UUIDs, and simulators use IDs such as `PAPER-00001` and `FP-00001`. Workspaces mirror live exchange IDs."
+          },
+          "result": {
+            "type": "string"
+          },
+          "status": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "order_id",
+          "result",
+          "status"
+        ],
+        "description": "A live Futures placement. A venue reply without an ID publishes \"-\".",
+        "title": "FuturesPlacement"
       },
       "example": "kraken futures order sell PF_XBTUSD 1 --type limit --price 100000"
     },
@@ -1657,6 +2442,32 @@
           "order_ids"
         ],
         "additionalProperties": false
+      },
+      "output_schema": {
+        "type": "object",
+        "properties": {
+          "orders": {
+            "type": "array",
+            "items": {
+              "description": "A submission, edit, or cancellation identifying one order.",
+              "type": "object",
+              "properties": {
+                "order_id": {
+                  "description": "An order ID in its own backend. Live Spot uses transaction IDs such as `OBE25Z-GZRP2-6YWYZI`, Futures uses UUIDs, and simulators use IDs such as `PAPER-00001` and `FP-00001`. Workspaces mirror live exchange IDs.",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "order_id"
+              ]
+            }
+          }
+        },
+        "required": [
+          "orders"
+        ],
+        "description": "A status lookup may return several orders, each identified by its exchange ID.",
+        "title": "FuturesOrderStatus"
       },
       "example": "kraken futures order-status abc123 def456",
       "constraints": [
@@ -1724,7 +2535,7 @@
         "type": "object",
         "properties": {
           "orders_json": {
-            "description": "Orders as JSON array or path to JSON file (prefix with @). Each row takes `side` (buy or sell) and the `futures paper buy` arguments by name: `symbol`, `size`, `type`, `price`, `leverage` and so on.",
+            "description": "At least one order, as a JSON array, or `@path` to a JSON file holding one; kraken-mcp reads a file only when started with `--allow-local-files`. Each row takes `side` (buy or sell) and the `futures paper buy` arguments by name: `symbol`, `size`, `type`, `price`, `leverage` and so on.",
             "type": "string"
           }
         },
@@ -1732,6 +2543,33 @@
           "orders_json"
         ],
         "additionalProperties": false
+      },
+      "output_schema": {
+        "type": "object",
+        "properties": {
+          "results": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "order_id": {
+                  "description": "An order ID in its own backend. Live Spot uses transaction IDs such as `OBE25Z-GZRP2-6YWYZI`, Futures uses UUIDs, and simulators use IDs such as `PAPER-00001` and `FP-00001`. Workspaces mirror live exchange IDs.",
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                }
+              },
+              "required": [
+                "order_id"
+              ]
+            }
+          }
+        },
+        "required": [
+          "results"
+        ],
+        "title": "PaperFuturesBatch"
       },
       "example": "kraken futures paper batch-order '[{\"symbol\":\"PF_XBTUSD\",\"side\":\"buy\",\"size\":1,\"type\":\"limit\",\"price\":50000,\"leverage\":10}]'"
     },
@@ -1756,7 +2594,8 @@
           },
           "size": {
             "description": "Order size.",
-            "type": "string"
+            "type": "string",
+            "pattern": "^[0-9]+(\\.[0-9]+)?$"
           },
           "type": {
             "description": "Order type (default: limit).",
@@ -1775,11 +2614,13 @@
           },
           "price": {
             "description": "Limit price.",
-            "type": "string"
+            "type": "string",
+            "pattern": "^[0-9]+(\\.[0-9]+)?$"
           },
           "stop_price": {
-            "description": "Stop/trigger price.",
-            "type": "string"
+            "description": "Stop price (for stop and take-profit orders).",
+            "type": "string",
+            "pattern": "^[0-9]+(\\.[0-9]+)?$"
           },
           "trigger_signal": {
             "description": "Trigger signal: mark, index, or last.",
@@ -1801,15 +2642,21 @@
           },
           "leverage": {
             "description": "Leverage override for this order.",
-            "type": "string"
+            "type": "string",
+            "pattern": "^[0-9]+(\\.[0-9]+)?$"
           },
           "trailing_stop_max_deviation": {
-            "description": "Trailing stop max deviation.",
-            "type": "string"
+            "description": "Trailing stop max deviation: 0.1 to 50 in percent, as Kraken accepts; any positive amount in quote currency.",
+            "type": "string",
+            "pattern": "^[0-9]+(\\.[0-9]+)?$"
           },
           "trailing_stop_deviation_unit": {
-            "description": "Trailing stop deviation unit (percent or quote_currency).",
-            "type": "string"
+            "description": "Trailing stop deviation unit (default: percent).",
+            "type": "string",
+            "enum": [
+              "percent",
+              "quote_currency"
+            ]
           }
         },
         "required": [
@@ -1817,6 +2664,20 @@
           "size"
         ],
         "additionalProperties": false
+      },
+      "output_schema": {
+        "type": "object",
+        "properties": {
+          "order_id": {
+            "type": "string",
+            "description": "An order ID in its own backend. Live Spot uses transaction IDs such as `OBE25Z-GZRP2-6YWYZI`, Futures uses UUIDs, and simulators use IDs such as `PAPER-00001` and `FP-00001`. Workspaces mirror live exchange IDs."
+          }
+        },
+        "required": [
+          "order_id"
+        ],
+        "description": "A submission, edit, or cancellation identifying one order.",
+        "title": "IdentifiedOrder"
       },
       "example": "kraken futures paper buy PF_XBTUSD 1 --leverage 10 --type market"
     },
@@ -1846,9 +2707,23 @@
         },
         "additionalProperties": false
       },
+      "output_schema": {
+        "type": "object",
+        "properties": {
+          "order_id": {
+            "type": "string",
+            "description": "An order ID in its own backend. Live Spot uses transaction IDs such as `OBE25Z-GZRP2-6YWYZI`, Futures uses UUIDs, and simulators use IDs such as `PAPER-00001` and `FP-00001`. Workspaces mirror live exchange IDs."
+          }
+        },
+        "required": [
+          "order_id"
+        ],
+        "description": "A submission, edit, or cancellation identifying one order.",
+        "title": "IdentifiedOrder"
+      },
       "example": "kraken futures paper cancel --order-id abc123",
       "constraints": [
-        "give at least one of `order_id`, `cli_ord_id`"
+        "give exactly one of `order_id`, `cli_ord_id`"
       ]
     },
     {
@@ -1896,15 +2771,18 @@
           },
           "size": {
             "description": "New order size.",
-            "type": "string"
+            "type": "string",
+            "pattern": "^[0-9]+(\\.[0-9]+)?$"
           },
           "price": {
             "description": "New limit price.",
-            "type": "string"
+            "type": "string",
+            "pattern": "^[0-9]+(\\.[0-9]+)?$"
           },
           "stop_price": {
             "description": "New stop price.",
-            "type": "string"
+            "type": "string",
+            "pattern": "^[0-9]+(\\.[0-9]+)?$"
           }
         },
         "required": [
@@ -1912,7 +2790,24 @@
         ],
         "additionalProperties": false
       },
-      "example": "kraken futures paper edit-order --order-id abc123 --size 2 --price 51000"
+      "output_schema": {
+        "type": "object",
+        "properties": {
+          "order_id": {
+            "type": "string",
+            "description": "An order ID in its own backend. Live Spot uses transaction IDs such as `OBE25Z-GZRP2-6YWYZI`, Futures uses UUIDs, and simulators use IDs such as `PAPER-00001` and `FP-00001`. Workspaces mirror live exchange IDs."
+          }
+        },
+        "required": [
+          "order_id"
+        ],
+        "description": "A submission, edit, or cancellation identifying one order.",
+        "title": "IdentifiedOrder"
+      },
+      "example": "kraken futures paper edit-order --order-id abc123 --size 2 --price 51000",
+      "constraints": [
+        "give at least one of `size`, `price`, `stop_price`"
+      ]
     },
     {
       "name": "futures-paper-fills",
@@ -1967,12 +2862,9 @@
         "properties": {
           "balance": {
             "description": "Starting collateral balance (default: 10000).",
-            "type": [
-              "string",
-              "number"
-            ],
-            "pattern": "^-?\\d+(\\.\\d+)?([eE]\\d+)?$",
-            "default": 10000.0
+            "type": "string",
+            "pattern": "^[0-9]+(\\.[0-9]+)?$",
+            "default": "10000"
           },
           "currency": {
             "description": "Collateral currency (default: USD).",
@@ -1980,17 +2872,17 @@
             "default": "USD"
           },
           "fee_rate": {
-            "description": "Fee rate as a decimal (default: 0.0005 = 0.05%).",
-            "type": [
-              "string",
-              "number"
-            ],
-            "pattern": "^-?\\d+(\\.\\d+)?([eE]\\d+)?$"
+            "description": "Simulated fee on each fill, as a fraction of notional.",
+            "type": "string",
+            "pattern": "^[0-9]+(\\.[0-9]+)?$"
           }
         },
+        "required": [
+          "fee_rate"
+        ],
         "additionalProperties": false
       },
-      "example": "kraken futures paper init --balance 10000 --currency USD"
+      "example": "kraken futures paper init --fee-rate 0.001 --balance 10000 --currency USD"
     },
     {
       "name": "futures-paper-leverage",
@@ -2040,6 +2932,35 @@
         ],
         "additionalProperties": false
       },
+      "output_schema": {
+        "type": "object",
+        "properties": {
+          "order_id": {
+            "type": "string",
+            "description": "An order ID in its own backend. Live Spot uses transaction IDs such as `OBE25Z-GZRP2-6YWYZI`, Futures uses UUIDs, and simulators use IDs such as `PAPER-00001` and `FP-00001`. Workspaces mirror live exchange IDs."
+          },
+          "order_type": {
+            "type": "string",
+            "enum": [
+              "market",
+              "limit",
+              "post",
+              "stop",
+              "take-profit",
+              "ioc",
+              "trailing-stop",
+              "fok"
+            ],
+            "description": "The order type in the backend's published spelling."
+          }
+        },
+        "required": [
+          "order_id",
+          "order_type"
+        ],
+        "description": "A row in an order list that carries its own ID.",
+        "title": "IdentifiedOrderRow"
+      },
       "example": "kraken futures paper order-status abc123"
     },
     {
@@ -2057,6 +2978,52 @@
       "input_schema": {
         "type": "object",
         "additionalProperties": false
+      },
+      "output_schema": {
+        "type": "object",
+        "properties": {
+          "open_orders": {
+            "type": "array",
+            "items": {
+              "description": "A row in an order list that carries its own ID.",
+              "type": "object",
+              "properties": {
+                "order_id": {
+                  "description": "An order ID in its own backend. Live Spot uses transaction IDs such as `OBE25Z-GZRP2-6YWYZI`, Futures uses UUIDs, and simulators use IDs such as `PAPER-00001` and `FP-00001`. Workspaces mirror live exchange IDs.",
+                  "type": "string"
+                },
+                "order_type": {
+                  "description": "The order type in the backend's published spelling.",
+                  "type": "string",
+                  "enum": [
+                    "market",
+                    "limit",
+                    "post",
+                    "stop",
+                    "take-profit",
+                    "ioc",
+                    "trailing-stop",
+                    "fok"
+                  ]
+                }
+              },
+              "required": [
+                "order_id",
+                "order_type"
+              ]
+            }
+          },
+          "count": {
+            "type": "integer",
+            "format": "uint",
+            "minimum": 0
+          }
+        },
+        "required": [
+          "open_orders",
+          "count"
+        ],
+        "title": "PaperOpenOrders"
       },
       "example": "kraken futures paper orders"
     },
@@ -2094,21 +3061,16 @@
         "type": "object",
         "properties": {
           "balance": {
-            "type": [
-              "string",
-              "number"
-            ],
-            "pattern": "^-?\\d+(\\.\\d+)?([eE]\\d+)?$"
+            "type": "string",
+            "pattern": "^[0-9]+(\\.[0-9]+)?$"
           },
           "currency": {
             "type": "string"
           },
           "fee_rate": {
-            "type": [
-              "string",
-              "number"
-            ],
-            "pattern": "^-?\\d+(\\.\\d+)?([eE]\\d+)?$"
+            "description": "Simulated fee as a fraction of notional. Omit to retain the stored rate. Required when recovering an unreadable account.",
+            "type": "string",
+            "pattern": "^[0-9]+(\\.[0-9]+)?$"
           }
         },
         "additionalProperties": false
@@ -2136,7 +3098,8 @@
           },
           "size": {
             "description": "Order size.",
-            "type": "string"
+            "type": "string",
+            "pattern": "^[0-9]+(\\.[0-9]+)?$"
           },
           "type": {
             "description": "Order type (default: limit).",
@@ -2155,11 +3118,13 @@
           },
           "price": {
             "description": "Limit price.",
-            "type": "string"
+            "type": "string",
+            "pattern": "^[0-9]+(\\.[0-9]+)?$"
           },
           "stop_price": {
-            "description": "Stop/trigger price.",
-            "type": "string"
+            "description": "Stop price (for stop and take-profit orders).",
+            "type": "string",
+            "pattern": "^[0-9]+(\\.[0-9]+)?$"
           },
           "trigger_signal": {
             "description": "Trigger signal: mark, index, or last.",
@@ -2181,15 +3146,21 @@
           },
           "leverage": {
             "description": "Leverage override for this order.",
-            "type": "string"
+            "type": "string",
+            "pattern": "^[0-9]+(\\.[0-9]+)?$"
           },
           "trailing_stop_max_deviation": {
-            "description": "Trailing stop max deviation.",
-            "type": "string"
+            "description": "Trailing stop max deviation: 0.1 to 50 in percent, as Kraken accepts; any positive amount in quote currency.",
+            "type": "string",
+            "pattern": "^[0-9]+(\\.[0-9]+)?$"
           },
           "trailing_stop_deviation_unit": {
-            "description": "Trailing stop deviation unit (percent or quote_currency).",
-            "type": "string"
+            "description": "Trailing stop deviation unit (default: percent).",
+            "type": "string",
+            "enum": [
+              "percent",
+              "quote_currency"
+            ]
           }
         },
         "required": [
@@ -2197,6 +3168,20 @@
           "size"
         ],
         "additionalProperties": false
+      },
+      "output_schema": {
+        "type": "object",
+        "properties": {
+          "order_id": {
+            "type": "string",
+            "description": "An order ID in its own backend. Live Spot uses transaction IDs such as `OBE25Z-GZRP2-6YWYZI`, Futures uses UUIDs, and simulators use IDs such as `PAPER-00001` and `FP-00001`. Workspaces mirror live exchange IDs."
+          }
+        },
+        "required": [
+          "order_id"
+        ],
+        "description": "A submission, edit, or cancellation identifying one order.",
+        "title": "IdentifiedOrder"
       },
       "example": "kraken futures paper sell PF_ETHUSD 5 --leverage 20 --type market"
     },
@@ -2221,7 +3206,8 @@
           },
           "leverage": {
             "description": "Max leverage value.",
-            "type": "string"
+            "type": "string",
+            "pattern": "^[0-9]+(\\.[0-9]+)?$"
           }
         },
         "required": [
@@ -2307,7 +3293,8 @@
           },
           "leverage": {
             "description": "Max leverage value (omit to use cross margin).",
-            "type": "string"
+            "type": "string",
+            "pattern": "^[0-9]+(\\.[0-9]+)?$"
           }
         },
         "required": [
@@ -2521,7 +3508,8 @@
         "properties": {
           "amount": {
             "description": "Amount.",
-            "type": "string"
+            "type": "string",
+            "pattern": "^[0-9]+(\\.[0-9]+)?$"
           },
           "currency": {
             "description": "Currency (e.g. USD, XBT).",
@@ -2601,7 +3589,8 @@
           },
           "amount": {
             "description": "Amount to transfer.",
-            "type": "string"
+            "type": "string",
+            "pattern": "^[0-9]+(\\.[0-9]+)?$"
           }
         },
         "required": [
@@ -2897,7 +3886,7 @@
               "string",
               "number"
             ],
-            "pattern": "^-?\\d+(\\.\\d+)?([eE]\\d+)?$"
+            "pattern": "^-?[0-9]+(\\.[0-9]+)?$"
           },
           "max_drawdown_pct": {
             "description": "Success: worst drop relative to its peak (max percentage drawdown) of at most this percent.",
@@ -2905,7 +3894,7 @@
               "string",
               "number"
             ],
-            "pattern": "^-?\\d+(\\.\\d+)?([eE]\\d+)?$"
+            "pattern": "^-?[0-9]+(\\.[0-9]+)?$"
           },
           "min_fills": {
             "description": "Success: at least this many fills (guards a pass-by-not-trading).",
@@ -3028,13 +4017,38 @@
       "input_schema": {
         "type": "object",
         "properties": {
+          "time_format": {
+            "description": "Add UTC *_iso fields beside the original Unix timestamps. Zero sentinels have no ISO field; original paging cursors remain usable.",
+            "type": "string",
+            "enum": [
+              "unix",
+              "iso8601"
+            ],
+            "default": "unix"
+          },
           "asset": {
             "description": "Filter by asset or comma-delimited list of assets.",
             "type": "string"
           },
           "ledger_type": {
             "description": "Type of ledger to retrieve.",
-            "type": "string"
+            "type": "string",
+            "enum": [
+              "all",
+              "trade",
+              "deposit",
+              "withdrawal",
+              "transfer",
+              "margin",
+              "adjustment",
+              "rollover",
+              "credit",
+              "settled",
+              "staking",
+              "dividend",
+              "sale",
+              "nft_rebate"
+            ]
           },
           "asset_class": {
             "description": "Filter by asset class.",
@@ -3099,13 +4113,24 @@
           "interval": {
             "description": "Candle interval in minutes (1, 5, 15, 30, 60, 240, 1440, 10080, 21600).",
             "type": "integer",
-            "format": "uint32",
-            "minimum": 0,
+            "enum": [
+              1,
+              5,
+              15,
+              30,
+              60,
+              240,
+              1440,
+              10080,
+              21600
+            ],
             "default": 60
           },
           "since": {
             "description": "Unix timestamp to fetch data since.",
-            "type": "string"
+            "type": "integer",
+            "format": "uint64",
+            "minimum": 0
           },
           "asset_class": {
             "description": "Asset class filter.",
@@ -3131,7 +4156,7 @@
       "tool": "kraken_open_orders",
       "reach": "tool",
       "group": "account",
-      "description": "Get currently open orders.",
+      "description": "Get currently open orders.\n\nFor a resting stop-loss or take-profit order, `descr.price` is the trigger and `descr.price2` is the limit for two-price orders. `stopprice` and `limitprice` can be zero before the trigger fires. A trailing stop reports signed offsets in `descr.price` and `descr.price2`; its current trigger and limit are in `stopprice` and `limitprice`.\n\nKraken can report `descr.aclass: \"forex\"` for regular spot pairs.",
       "credentials": "spot",
       "dangerous": false,
       "paper_safe": false,
@@ -3139,6 +4164,15 @@
       "input_schema": {
         "type": "object",
         "properties": {
+          "time_format": {
+            "description": "Add UTC *_iso fields beside the original Unix timestamps. Zero sentinels have no ISO field; original paging cursors remain usable.",
+            "type": "string",
+            "enum": [
+              "unix",
+              "iso8601"
+            ],
+            "default": "unix"
+          },
           "trades": {
             "description": "Include trade details.",
             "type": "boolean",
@@ -3163,6 +4197,143 @@
           }
         },
         "additionalProperties": false
+      },
+      "output_schema": {
+        "anyOf": [
+          {
+            "type": "object",
+            "properties": {
+              "open": {
+                "type": "object",
+                "additionalProperties": {
+                  "type": "object",
+                  "properties": {
+                    "order_id": {
+                      "type": "string",
+                      "description": "Spot transaction ID, e.g. `\"OBE25Z-GZRP2-6YWYZI\"`. Opaque wire token."
+                    },
+                    "order_type": {
+                      "type": "string",
+                      "enum": [
+                        "market",
+                        "limit",
+                        "iceberg",
+                        "stop-loss",
+                        "take-profit",
+                        "stop-loss-limit",
+                        "take-profit-limit",
+                        "trailing-stop",
+                        "trailing-stop-limit",
+                        "settle-position",
+                        "stop-loss-profit",
+                        "stop-loss-profit-limit",
+                        "stop-loss-and-limit",
+                        "liquidate-position"
+                      ],
+                      "description": "The execution type reported by the venue, including exchange-created types."
+                    },
+                    "opentm": {
+                      "type": "string",
+                      "description": "Opening time as Kraken's decimal Unix-second token."
+                    },
+                    "expiretm": {
+                      "type": "string",
+                      "description": "Expiry as Kraken's decimal Unix-second token, or zero when unset."
+                    },
+                    "starttm": {
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    },
+                    "closetm": {
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    },
+                    "opentm_iso": {
+                      "type": "string",
+                      "format": "date-time"
+                    },
+                    "closetm_iso": {
+                      "type": "string",
+                      "format": "date-time"
+                    },
+                    "starttm_iso": {
+                      "type": "string",
+                      "format": "date-time"
+                    },
+                    "expiretm_iso": {
+                      "type": "string",
+                      "format": "date-time"
+                    }
+                  },
+                  "required": [
+                    "order_id",
+                    "order_type",
+                    "opentm",
+                    "expiretm"
+                  ],
+                  "description": "A Spot venue row. Its order ID also keys the enclosing map."
+                }
+              }
+            },
+            "required": [
+              "open"
+            ]
+          },
+          {
+            "type": "object",
+            "properties": {
+              "open_orders": {
+                "type": "array",
+                "items": {
+                  "description": "A row in an order list that carries its own ID.",
+                  "type": "object",
+                  "properties": {
+                    "order_id": {
+                      "description": "An order ID in its own backend. Live Spot uses transaction IDs such as `OBE25Z-GZRP2-6YWYZI`, Futures uses UUIDs, and simulators use IDs such as `PAPER-00001` and `FP-00001`. Workspaces mirror live exchange IDs.",
+                      "type": "string"
+                    },
+                    "order_type": {
+                      "description": "The order type in the backend's published spelling.",
+                      "type": "string",
+                      "enum": [
+                        "limit",
+                        "market",
+                        "iceberg",
+                        "stop-loss",
+                        "stop-loss-limit",
+                        "take-profit",
+                        "take-profit-limit",
+                        "trailing-stop",
+                        "trailing-stop-limit",
+                        "settle-position"
+                      ]
+                    }
+                  },
+                  "required": [
+                    "order_id",
+                    "order_type"
+                  ]
+                }
+              },
+              "count": {
+                "type": "integer",
+                "format": "uint",
+                "minimum": 0
+              }
+            },
+            "required": [
+              "open_orders",
+              "count"
+            ]
+          }
+        ],
+        "description": "Spot open orders come from the venue or the active workspace ledger.",
+        "type": "object",
+        "title": "OpenOrders"
       },
       "example": "kraken open-orders -o json"
     },
@@ -3191,19 +4362,23 @@
           },
           "order_qty": {
             "description": "New order quantity in base asset.",
-            "type": "string"
+            "type": "string",
+            "pattern": "^[0-9]+(\\.[0-9]+)?$"
           },
           "display_qty": {
             "description": "New display quantity for iceberg orders (min 1/15 of remaining quantity).",
-            "type": "string"
+            "type": "string",
+            "pattern": "^[0-9]+(\\.[0-9]+)?$"
           },
           "limit_price": {
-            "description": "New limit price (supports +/- relative and % suffix).",
-            "type": "string"
+            "description": "New limit price: absolute, or relative as +10/-10 or +1.5%/-2%.",
+            "type": "string",
+            "pattern": "^([0-9]+(\\.[0-9]+)?|[+-][0-9]+(\\.[0-9]+)?%?)$"
           },
           "trigger_price": {
-            "description": "New trigger price for triggered order types (supports +/- relative and % suffix).",
-            "type": "string"
+            "description": "New trigger price for triggered order types, in --limit-price's forms.",
+            "type": "string",
+            "pattern": "^([0-9]+(\\.[0-9]+)?|[+-][0-9]+(\\.[0-9]+)?%?)$"
           },
           "pair": {
             "description": "Trading pair (required for non-crypto pairs, e.g. xstocks).",
@@ -3221,6 +4396,28 @@
         },
         "additionalProperties": false
       },
+      "output_schema": {
+        "type": "object",
+        "properties": {
+          "order_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Spot transaction ID, e.g. `\"OBE25Z-GZRP2-6YWYZI\"`. Opaque wire token."
+          },
+          "amend_id": {
+            "type": "string",
+            "description": "The amendment reference, distinct from the order ID."
+          }
+        },
+        "required": [
+          "order_id",
+          "amend_id"
+        ],
+        "description": "The exchange order ID beside the operation-specific receipt fields. Validation or a client-ID-only acknowledgement can leave the ID unknown.",
+        "title": "OrderReply"
+      },
       "example": "kraken order amend --txid OABC12-DEFG3-HIJKL4 --limit-price 51000"
     },
     {
@@ -3230,7 +4427,7 @@
       "tool": "kraken_order_batch",
       "reach": "tool",
       "group": "trade",
-      "description": "Submit batch orders from a JSON file (2-15 orders).",
+      "description": "Submit batch orders from a JSON file (2-15 orders). It has no inline form, so kraken-mcp can run it only when started with `--allow-local-files`.",
       "credentials": "spot",
       "dangerous": true,
       "paper_safe": false,
@@ -3239,16 +4436,21 @@
         "type": "object",
         "properties": {
           "json_file": {
-            "description": "Path to JSON file containing order array.",
+            "description": "Path to JSON file containing order array, in Kraken's AddOrderBatch field names without `pair`. kraken-mcp reads it only when started with `--allow-local-files`.",
             "type": "string"
           },
           "pair": {
-            "description": "Asset pair (overrides pair from JSON; required if not in JSON).",
+            "description": "Asset pair every order in the batch is placed on.",
             "type": "string"
           },
           "asset_class": {
             "description": "Asset class (required for non-crypto pairs, e.g. tokenized_asset for xstocks).",
-            "type": "string"
+            "type": "string",
+            "enum": [
+              "currency",
+              "tokenized_asset",
+              "forex"
+            ]
           },
           "deadline": {
             "description": "RFC3339 deadline for the batch to reach the matching engine.",
@@ -3261,20 +4463,49 @@
           }
         },
         "required": [
-          "json_file"
+          "json_file",
+          "pair"
         ],
         "additionalProperties": false
       },
-      "example": "kraken order batch orders.json --validate"
+      "output_schema": {
+        "type": "object",
+        "properties": {
+          "orders": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "order_id": {
+                  "description": "Spot transaction ID, e.g. `\"OBE25Z-GZRP2-6YWYZI\"`. Opaque wire token.",
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                }
+              },
+              "required": [
+                "order_id"
+              ]
+            }
+          }
+        },
+        "required": [
+          "orders"
+        ],
+        "description": "A batch gives an ID per row when available. A refusal can have no ID.",
+        "title": "SpotBatch"
+      },
+      "example": "kraken order batch orders.json --pair BTC/USD --validate"
     },
     {
       "name": "order-buy",
       "command": "kraken order buy",
-      "usage": "kraken order buy <PAIR> <VOLUME>",
+      "usage": "kraken order buy <PAIR> [VOLUME]",
       "tool": "kraken_order_buy",
       "reach": "tool",
       "group": "trade",
-      "description": "Place a buy order.\n\nRouted by workspace mode: fills on the paper journal inside a paper workspace, trades the real account otherwise. Inside a live workspace, an order spending beyond what the allocation ledger holds free of resting orders is refused before the venue (a validation envelope); the order that pays the allocated asset back in is never refused.",
+      "description": "Place a buy order.\n\nRouted by workspace mode: fills on the paper journal inside a paper workspace, trades the real account otherwise. Inside a live workspace, an order spending beyond what the allocation ledger holds free of resting orders is refused before the venue (a validation envelope), the order that pays the allocated asset back in included; an over-allocated or unverified allocation never refuses that one.",
       "credentials": "spot",
       "dangerous": true,
       "paper_safe": true,
@@ -3286,26 +4517,25 @@
             "description": "Trading pair (e.g. XBTUSD).",
             "type": "string"
           },
-          "volume": {
-            "description": "Order volume.",
-            "type": "string"
-          },
           "type": {
             "description": "Order type (market, limit, iceberg, stop-loss, take-profit, stop-loss-limit, take-profit-limit, trailing-stop, trailing-stop-limit, settle-position).",
             "type": "string",
             "default": "limit"
           },
           "price": {
-            "description": "Price (required for non-market orders).",
-            "type": "string"
+            "description": "Price (required for non-market orders): absolute (50000), or relative to the last trade as +10/-10 or +1.5%/-2%. A trailing stop takes only an offset written with +: its distance from the market price.",
+            "type": "string",
+            "pattern": "^([0-9]+(\\.[0-9]+)?|[+-][0-9]+(\\.[0-9]+)?%?)$"
           },
           "price2": {
-            "description": "Limit price for stop-loss-limit, take-profit-limit, and trailing-stop-limit orders.",
-            "type": "string"
+            "description": "Limit price for stop-loss-limit, take-profit-limit, and trailing-stop-limit orders, in --price's forms.",
+            "type": "string",
+            "pattern": "^([0-9]+(\\.[0-9]+)?|[+-][0-9]+(\\.[0-9]+)?%?)$"
           },
           "displayvol": {
             "description": "Display volume for iceberg orders (visible portion in the order book).",
-            "type": "string"
+            "type": "string",
+            "pattern": "^[0-9]+(\\.[0-9]+)?$"
           },
           "trigger": {
             "description": "Price signal for triggered orders (last or index). Applies to stop-loss, stop-loss-limit, take-profit, take-profit-limit, trailing-stop, trailing-stop-limit.",
@@ -3313,7 +4543,10 @@
           },
           "leverage": {
             "description": "Leverage.",
-            "type": "string"
+            "type": "integer",
+            "format": "uint8",
+            "minimum": 0,
+            "maximum": 255
           },
           "reduce_only": {
             "description": "Reduce-only flag.",
@@ -3350,16 +4583,18 @@
             "type": "string"
           },
           "close_ordertype": {
-            "description": "Conditional close order type (limit, stop-loss, take-profit, stop-loss-limit, take-profit-limit).",
+            "description": "Conditional close order type (limit, stop-loss, take-profit, stop-loss-limit, take-profit-limit, trailing-stop, trailing-stop-limit).",
             "type": "string"
           },
           "close_price": {
-            "description": "Conditional close order price.",
-            "type": "string"
+            "description": "Conditional close order price, in --price's forms.",
+            "type": "string",
+            "pattern": "^([0-9]+(\\.[0-9]+)?|[+-][0-9]+(\\.[0-9]+)?%?)$"
           },
           "close_price2": {
-            "description": "Conditional close order secondary price.",
-            "type": "string"
+            "description": "Conditional close order secondary price, in --price's forms.",
+            "type": "string",
+            "pattern": "^([0-9]+(\\.[0-9]+)?|[+-][0-9]+(\\.[0-9]+)?%?)$"
           },
           "deadline": {
             "description": "RFC3339 deadline for the order to reach the matching engine.",
@@ -3372,20 +4607,96 @@
           },
           "asset_class": {
             "description": "Asset class (required for non-crypto pairs, e.g. tokenized_asset for xstocks).",
-            "type": "string"
+            "type": "string",
+            "enum": [
+              "currency",
+              "tokenized_asset",
+              "forex"
+            ]
           },
           "reason": {
             "description": "Rationale to record in the decision log: the active session's when one is recording, else the workspace's, or the real account's outside one.",
             "type": "string"
+          },
+          "volume": {
+            "description": "Order volume in the base asset.",
+            "type": "string",
+            "pattern": "^[0-9]+(\\.[0-9]+)?$"
+          },
+          "spend": {
+            "description": "Total quote-currency budget including the fee. Live sizing requires Query Funds, including for validation. A limit buy defaults to the ask unless post-only, which requires a price. The limit budget covers rounding on each fill and can leave funds unused. A market price can move.",
+            "type": "string",
+            "pattern": "^([0-9]*[1-9][0-9]*(\\.[0-9]+)?|[0-9]+\\.[0-9]*[1-9][0-9]*)$"
           }
         },
         "required": [
-          "pair",
-          "volume"
+          "pair"
         ],
         "additionalProperties": false
       },
-      "example": "kraken order buy BTC/USD 0.001 --type limit --price 50000 --validate"
+      "output_schema": {
+        "type": "object",
+        "properties": {
+          "mode": {
+            "type": "string"
+          },
+          "status": {
+            "type": "string"
+          },
+          "pair": {
+            "type": "string"
+          },
+          "side": {
+            "type": "string",
+            "enum": [
+              "buy",
+              "sell"
+            ],
+            "description": "Order side. Shared by order requests and the `trade` channel."
+          },
+          "type": {
+            "type": "string",
+            "enum": [
+              "limit",
+              "market",
+              "iceberg",
+              "stop-loss",
+              "stop-loss-limit",
+              "take-profit",
+              "take-profit-limit",
+              "trailing-stop",
+              "trailing-stop-limit",
+              "settle-position"
+            ],
+            "description": "Order type — the ten execution models the `add_order` schema accepts (<https://docs.kraken.com/api/docs/websocket-v2/add_order>). Also decodes the `trade` channel's taker `ord_type`, where only `limit`/`market` occur."
+          },
+          "volume": {
+            "type": "string",
+            "description": "Base volume as a decimal string."
+          },
+          "order_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "An order ID in its own backend. Live Spot uses transaction IDs such as `OBE25Z-GZRP2-6YWYZI`, Futures uses UUIDs, and simulators use IDs such as `PAPER-00001` and `FP-00001`. Workspaces mirror live exchange IDs."
+          }
+        },
+        "required": [
+          "mode",
+          "status",
+          "pair",
+          "side",
+          "type",
+          "volume"
+        ],
+        "description": "The common Spot receipt in live, workspace and validation modes.",
+        "title": "SpotPlacement"
+      },
+      "example": "kraken order buy BTC/USD 0.001 --type limit --price 50000 --validate",
+      "constraints": [
+        "give exactly one of `volume`, `spend`"
+      ]
     },
     {
       "name": "order-cancel",
@@ -3403,7 +4714,7 @@
         "type": "object",
         "properties": {
           "txids": {
-            "description": "Transaction ID(s) or userref (comma-separated for multiple).",
+            "description": "Transaction ID(s) or userref (comma-separated for multiple). Kraken matches only a positive userref here; cancel orders with a negative userref with `order cancel-batch`.",
             "type": "array",
             "items": {
               "type": "string"
@@ -3420,6 +4731,87 @@
           }
         },
         "additionalProperties": false
+      },
+      "output_schema": {
+        "oneOf": [
+          {
+            "type": "object",
+            "properties": {
+              "mode": {
+                "type": "string",
+                "const": "live"
+              },
+              "count": {
+                "type": "integer",
+                "format": "uint64",
+                "minimum": 0,
+                "description": "Number of orders matched by the venue, including pending cancellations."
+              },
+              "pending": {
+                "type": [
+                  "boolean",
+                  "null"
+                ],
+                "description": "True when the venue has accepted a cancellation and completion is pending."
+              },
+              "cancelled": {
+                "type": [
+                  "array",
+                  "null"
+                ],
+                "items": {
+                  "description": "Spot transaction ID, e.g. `\"OBE25Z-GZRP2-6YWYZI\"`. Opaque wire token.",
+                  "type": "string"
+                },
+                "description": "Exchange IDs individually confirmed as canceled. Any requested exchange ID absent from both this list and `already_gone_at_venue` is unconfirmed. Check its order status before retrying."
+              },
+              "already_gone_at_venue": {
+                "type": [
+                  "array",
+                  "null"
+                ],
+                "items": {
+                  "description": "Spot transaction ID, e.g. `\"OBE25Z-GZRP2-6YWYZI\"`. Opaque wire token.",
+                  "type": "string"
+                },
+                "description": "Workspace order IDs the venue reported were already gone."
+              },
+              "order_id": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "description": "Spot transaction ID, e.g. `\"OBE25Z-GZRP2-6YWYZI\"`. Opaque wire token."
+              }
+            },
+            "required": [
+              "mode",
+              "count"
+            ],
+            "description": "A receipt that can also describe validation, an unresolved client ID or a refused batch row. Only use an order ID when one was identified."
+          },
+          {
+            "type": "object",
+            "properties": {
+              "mode": {
+                "type": "string",
+                "const": "paper"
+              },
+              "order_id": {
+                "type": "string",
+                "description": "An order ID in its own backend. Live Spot uses transaction IDs such as `OBE25Z-GZRP2-6YWYZI`, Futures uses UUIDs, and simulators use IDs such as `PAPER-00001` and `FP-00001`. Workspaces mirror live exchange IDs."
+              }
+            },
+            "required": [
+              "mode",
+              "order_id"
+            ],
+            "description": "A submission, edit, or cancellation identifying one order."
+          }
+        ],
+        "description": "A live cancellation reports how many orders the venue matched. A paper cancellation identifies the one order removed from the simulator.",
+        "type": "object",
+        "title": "SpotCancel"
       },
       "example": "kraken order cancel OABC12-DEFG3-HIJKL4"
     },
@@ -3459,7 +4851,7 @@
       "tool": "kraken_order_cancel_all",
       "reach": "tool",
       "group": "trade",
-      "description": "Cancel all open orders.\n\nRouted by workspace mode: inside a paper workspace it cancels on the workspace journal. Against the real account it sends Kraken's account-wide CancelAll and returns the `count` Kraken reports, then records every open order the local journal knows as cancelled. Inside a live workspace it reconciles first and cancels only the order IDs that workspace recorded, one CancelOrder each, never the account-wide CancelAll; a sweep that only partly succeeds exits 1 with an `api` envelope carrying `cancelled` and `failed` lists.",
+      "description": "Cancel all open orders.\n\nRouted by workspace mode: inside a paper workspace it cancels on the workspace journal. Against the real account it sends Kraken's account-wide CancelAll and returns the `count` Kraken reports. A pending reply leaves locally open orders and their reservations in place. Otherwise it checks those orders with Kraken even when `count` is zero. The journal records confirmed zero-fill cancellations and releases reservations for terminal orders with fills. Other orders stay open with their reservations. Inside a live workspace it reconciles first and cancels only the order IDs that workspace recorded, one CancelOrder each, never the account-wide CancelAll; a sweep that only partly succeeds exits 1 with an `api` envelope carrying `cancelled` and `failed` lists.",
       "credentials": "spot",
       "dangerous": true,
       "paper_safe": true,
@@ -3477,7 +4869,7 @@
       "tool": "kraken_order_cancel_batch",
       "reach": "tool",
       "group": "trade",
-      "description": "Cancel a batch of orders (max 50 total across txids and cl-ord-ids).",
+      "description": "Cancel orders in one request: 2 to 50 distinct txids, userrefs and client order IDs. For one order, use `order cancel`.",
       "credentials": "spot",
       "dangerous": true,
       "paper_safe": false,
@@ -3486,7 +4878,7 @@
         "type": "object",
         "properties": {
           "txids": {
-            "description": "Transaction IDs or user references (up to 50).",
+            "description": "Transaction IDs or user references; a comma list counts as several. Counted with the client order IDs: 2 to 50 distinct ids per batch. On the command line, give a negative userref its own argument (`-7 -42`).",
             "type": "array",
             "items": {
               "type": "string"
@@ -3494,7 +4886,7 @@
             "default": []
           },
           "cl_ord_ids": {
-            "description": "Client order IDs to cancel (up to 50 total combined with txids).",
+            "description": "Client order IDs to cancel, counted with the txids.",
             "type": "array",
             "items": {
               "type": "string"
@@ -3527,11 +4919,13 @@
           },
           "volume": {
             "description": "New volume.",
-            "type": "string"
+            "type": "string",
+            "pattern": "^[0-9]+(\\.[0-9]+)?$"
           },
           "price": {
-            "description": "New price.",
-            "type": "string"
+            "description": "New price: absolute, or relative as +10/-10 or +1.5%/-2%.",
+            "type": "string",
+            "pattern": "^([0-9]+(\\.[0-9]+)?|[+-][0-9]+(\\.[0-9]+)?%?)$"
           },
           "pair": {
             "description": "Trading pair.",
@@ -3543,6 +4937,25 @@
         ],
         "additionalProperties": false
       },
+      "output_schema": {
+        "type": "object",
+        "properties": {
+          "order_id": {
+            "type": "string",
+            "description": "Spot transaction ID, e.g. `\"OBE25Z-GZRP2-6YWYZI\"`. Opaque wire token."
+          },
+          "txid": {
+            "type": "string",
+            "description": "Spot transaction ID, e.g. `\"OBE25Z-GZRP2-6YWYZI\"`. Opaque wire token."
+          }
+        },
+        "required": [
+          "order_id",
+          "txid"
+        ],
+        "description": "The replacement ID identifies the edited Spot order. The original ID, when reported, remains in `originaltxid`.",
+        "title": "SpotEdit"
+      },
       "example": "kraken order edit OABC12-DEFG3-HIJKL4 --price 52000"
     },
     {
@@ -3552,7 +4965,7 @@
       "tool": "kraken_order_sell",
       "reach": "tool",
       "group": "trade",
-      "description": "Place a sell order.\n\nRouted by workspace mode: fills on the paper journal inside a paper workspace, trades the real account otherwise. Inside a live workspace, an order spending beyond what the allocation ledger holds free of resting orders is refused before the venue (a validation envelope); the order that pays the allocated asset back in is never refused.",
+      "description": "Place a sell order.\n\nRouted by workspace mode: fills on the paper journal inside a paper workspace, trades the real account otherwise. Inside a live workspace, an order spending beyond what the allocation ledger holds free of resting orders is refused before the venue (a validation envelope), the order that pays the allocated asset back in included; an over-allocated or unverified allocation never refuses that one.",
       "credentials": "spot",
       "dangerous": true,
       "paper_safe": true,
@@ -3564,26 +4977,25 @@
             "description": "Trading pair (e.g. XBTUSD).",
             "type": "string"
           },
-          "volume": {
-            "description": "Order volume.",
-            "type": "string"
-          },
           "type": {
             "description": "Order type (market, limit, iceberg, stop-loss, take-profit, stop-loss-limit, take-profit-limit, trailing-stop, trailing-stop-limit, settle-position).",
             "type": "string",
             "default": "limit"
           },
           "price": {
-            "description": "Price (required for non-market orders).",
-            "type": "string"
+            "description": "Price (required for non-market orders): absolute (50000), or relative to the last trade as +10/-10 or +1.5%/-2%. A trailing stop takes only an offset written with +: its distance from the market price.",
+            "type": "string",
+            "pattern": "^([0-9]+(\\.[0-9]+)?|[+-][0-9]+(\\.[0-9]+)?%?)$"
           },
           "price2": {
-            "description": "Limit price for stop-loss-limit, take-profit-limit, and trailing-stop-limit orders.",
-            "type": "string"
+            "description": "Limit price for stop-loss-limit, take-profit-limit, and trailing-stop-limit orders, in --price's forms.",
+            "type": "string",
+            "pattern": "^([0-9]+(\\.[0-9]+)?|[+-][0-9]+(\\.[0-9]+)?%?)$"
           },
           "displayvol": {
             "description": "Display volume for iceberg orders (visible portion in the order book).",
-            "type": "string"
+            "type": "string",
+            "pattern": "^[0-9]+(\\.[0-9]+)?$"
           },
           "trigger": {
             "description": "Price signal for triggered orders (last or index). Applies to stop-loss, stop-loss-limit, take-profit, take-profit-limit, trailing-stop, trailing-stop-limit.",
@@ -3591,7 +5003,10 @@
           },
           "leverage": {
             "description": "Leverage.",
-            "type": "string"
+            "type": "integer",
+            "format": "uint8",
+            "minimum": 0,
+            "maximum": 255
           },
           "reduce_only": {
             "description": "Reduce-only flag.",
@@ -3628,16 +5043,18 @@
             "type": "string"
           },
           "close_ordertype": {
-            "description": "Conditional close order type (limit, stop-loss, take-profit, stop-loss-limit, take-profit-limit).",
+            "description": "Conditional close order type (limit, stop-loss, take-profit, stop-loss-limit, take-profit-limit, trailing-stop, trailing-stop-limit).",
             "type": "string"
           },
           "close_price": {
-            "description": "Conditional close order price.",
-            "type": "string"
+            "description": "Conditional close order price, in --price's forms.",
+            "type": "string",
+            "pattern": "^([0-9]+(\\.[0-9]+)?|[+-][0-9]+(\\.[0-9]+)?%?)$"
           },
           "close_price2": {
-            "description": "Conditional close order secondary price.",
-            "type": "string"
+            "description": "Conditional close order secondary price, in --price's forms.",
+            "type": "string",
+            "pattern": "^([0-9]+(\\.[0-9]+)?|[+-][0-9]+(\\.[0-9]+)?%?)$"
           },
           "deadline": {
             "description": "RFC3339 deadline for the order to reach the matching engine.",
@@ -3650,11 +5067,21 @@
           },
           "asset_class": {
             "description": "Asset class (required for non-crypto pairs, e.g. tokenized_asset for xstocks).",
-            "type": "string"
+            "type": "string",
+            "enum": [
+              "currency",
+              "tokenized_asset",
+              "forex"
+            ]
           },
           "reason": {
             "description": "Rationale to record in the decision log: the active session's when one is recording, else the workspace's, or the real account's outside one.",
             "type": "string"
+          },
+          "volume": {
+            "description": "Order volume.",
+            "type": "string",
+            "pattern": "^[0-9]+(\\.[0-9]+)?$"
           }
         },
         "required": [
@@ -3662,6 +5089,65 @@
           "volume"
         ],
         "additionalProperties": false
+      },
+      "output_schema": {
+        "type": "object",
+        "properties": {
+          "mode": {
+            "type": "string"
+          },
+          "status": {
+            "type": "string"
+          },
+          "pair": {
+            "type": "string"
+          },
+          "side": {
+            "type": "string",
+            "enum": [
+              "buy",
+              "sell"
+            ],
+            "description": "Order side. Shared by order requests and the `trade` channel."
+          },
+          "type": {
+            "type": "string",
+            "enum": [
+              "limit",
+              "market",
+              "iceberg",
+              "stop-loss",
+              "stop-loss-limit",
+              "take-profit",
+              "take-profit-limit",
+              "trailing-stop",
+              "trailing-stop-limit",
+              "settle-position"
+            ],
+            "description": "Order type — the ten execution models the `add_order` schema accepts (<https://docs.kraken.com/api/docs/websocket-v2/add_order>). Also decodes the `trade` channel's taker `ord_type`, where only `limit`/`market` occur."
+          },
+          "volume": {
+            "type": "string",
+            "description": "Base volume as a decimal string."
+          },
+          "order_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "An order ID in its own backend. Live Spot uses transaction IDs such as `OBE25Z-GZRP2-6YWYZI`, Futures uses UUIDs, and simulators use IDs such as `PAPER-00001` and `FP-00001`. Workspaces mirror live exchange IDs."
+          }
+        },
+        "required": [
+          "mode",
+          "status",
+          "pair",
+          "side",
+          "type",
+          "volume"
+        ],
+        "description": "The common Spot receipt in live, workspace and validation modes.",
+        "title": "SpotPlacement"
       },
       "example": "kraken order sell BTC/USD 0.001 --type limit --price 100000 --validate"
     },
@@ -3685,10 +5171,10 @@
             "type": "string"
           },
           "count": {
-            "description": "Number of price levels (max 500).",
+            "description": "Number of price levels (1 to 500).",
             "type": "integer",
-            "format": "uint32",
-            "minimum": 0,
+            "minimum": 1,
+            "maximum": 500,
             "default": 25
           },
           "asset_class": {
@@ -3770,7 +5256,7 @@
       "tool": "kraken_orderbook_l3",
       "reach": "tool",
       "group": "account",
-      "description": "Get L3 (per-order) order book via the authenticated Level3 endpoint.\n\nAuthenticated market data: it needs credentials, so it lives with the account handlers rather than the unauthenticated `market` path.",
+      "description": "Get the L3 order book. Each timestamp is Unix nanoseconds: a decimal string in MCP, an integer in CLI JSON.\n\nAuthenticated market data: it needs credentials, so it lives with the account handlers rather than the unauthenticated `market` path.",
       "credentials": "spot",
       "dangerous": false,
       "paper_safe": false,
@@ -3801,6 +5287,77 @@
         ],
         "additionalProperties": false
       },
+      "output_schema": {
+        "type": "object",
+        "properties": {
+          "pair": {
+            "type": "string"
+          },
+          "bids": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "price": {
+                  "type": "string"
+                },
+                "qty": {
+                  "type": "string"
+                },
+                "order_id": {
+                  "type": "string"
+                },
+                "timestamp": {
+                  "description": "Unix nanoseconds as decimal digits, including values above 2^53.",
+                  "type": "string",
+                  "pattern": "^[0-9]+$"
+                }
+              },
+              "required": [
+                "price",
+                "qty",
+                "order_id",
+                "timestamp"
+              ]
+            }
+          },
+          "asks": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "price": {
+                  "type": "string"
+                },
+                "qty": {
+                  "type": "string"
+                },
+                "order_id": {
+                  "type": "string"
+                },
+                "timestamp": {
+                  "description": "Unix nanoseconds as decimal digits, including values above 2^53.",
+                  "type": "string",
+                  "pattern": "^[0-9]+$"
+                }
+              },
+              "required": [
+                "price",
+                "qty",
+                "order_id",
+                "timestamp"
+              ]
+            }
+          }
+        },
+        "required": [
+          "pair",
+          "bids",
+          "asks"
+        ],
+        "description": "Individual orders at both sides of one Spot market.",
+        "title": "Book"
+      },
       "example": "kraken orderbook-l3 BTC/USD --depth 100"
     },
     {
@@ -3823,8 +5380,14 @@
             "type": "string"
           },
           "info": {
-            "description": "Info level: info, leverage, fees, margin.",
-            "type": "string"
+            "description": "Info level.",
+            "type": "string",
+            "enum": [
+              "info",
+              "leverage",
+              "fees",
+              "margin"
+            ]
           },
           "asset_class": {
             "description": "Asset class filter.",
@@ -3833,6 +5396,14 @@
               "currency",
               "tokenized_asset",
               "forex"
+            ]
+          },
+          "execution_venue": {
+            "description": "Execution venue to list. Use `bitnomial_exchange` for US retail margin pairs. Kraken defaults to `international` when omitted.",
+            "type": "string",
+            "enum": [
+              "international",
+              "bitnomial_exchange"
             ]
           }
         },
@@ -3848,7 +5419,7 @@
       "reach": "tool",
       "group": "paper",
       "description": "Workspace balances — `kraken workspace balance` under another name.",
-      "credentials": "none",
+      "credentials": "spot_when_live",
       "dangerous": false,
       "paper_safe": false,
       "effect": "read_only",
@@ -3858,6 +5429,11 @@
           "name": {
             "description": "Workspace name (defaults to the active workspace, else the global paper account).",
             "type": "string"
+          },
+          "hide_zero": {
+            "description": "Omit assets whose balances are exactly zero.",
+            "type": "boolean",
+            "default": false
           }
         },
         "additionalProperties": false
@@ -3885,7 +5461,8 @@
           },
           "volume": {
             "description": "Order volume.",
-            "type": "string"
+            "type": "string",
+            "pattern": "^[0-9]+(\\.[0-9]+)?$"
           },
           "type": {
             "description": "Order type: market (default) or limit.",
@@ -3894,7 +5471,8 @@
           },
           "price": {
             "description": "Limit price (required for limit orders).",
-            "type": "string"
+            "type": "string",
+            "pattern": "^[0-9]+(\\.[0-9]+)?$"
           },
           "reason": {
             "description": "Rationale to record in the decision log: the active session's when one is recording, else the workspace's.",
@@ -3906,6 +5484,20 @@
           "volume"
         ],
         "additionalProperties": false
+      },
+      "output_schema": {
+        "type": "object",
+        "properties": {
+          "order_id": {
+            "type": "string",
+            "description": "An order ID in its own backend. Live Spot uses transaction IDs such as `OBE25Z-GZRP2-6YWYZI`, Futures uses UUIDs, and simulators use IDs such as `PAPER-00001` and `FP-00001`. Workspaces mirror live exchange IDs."
+          }
+        },
+        "required": [
+          "order_id"
+        ],
+        "description": "A submission, edit, or cancellation identifying one order.",
+        "title": "IdentifiedOrder"
       },
       "example": "kraken paper buy BTC/USD 0.01 --type limit --price 50000"
     },
@@ -3933,6 +5525,20 @@
           "order_id"
         ],
         "additionalProperties": false
+      },
+      "output_schema": {
+        "type": "object",
+        "properties": {
+          "order_id": {
+            "type": "string",
+            "description": "An order ID in its own backend. Live Spot uses transaction IDs such as `OBE25Z-GZRP2-6YWYZI`, Futures uses UUIDs, and simulators use IDs such as `PAPER-00001` and `FP-00001`. Workspaces mirror live exchange IDs."
+          }
+        },
+        "required": [
+          "order_id"
+        ],
+        "description": "A submission, edit, or cancellation identifying one order.",
+        "title": "IdentifiedOrder"
       },
       "example": "kraken paper cancel abc123"
     },
@@ -3979,8 +5585,8 @@
       "tool": "kraken_paper_init",
       "reach": "tool",
       "group": "paper",
-      "description": "Create AND fund a paper workspace — `kraken workspace create --mode paper` under another name.\n\nOne implementation, two spellings. Takes the workspace name positionally or from `KRAKEN_WORKSPACE`; with neither it funds the global paper account and says so on stderr. `--balance` is an alias for `--capital`.",
-      "credentials": "none",
+      "description": "Create AND fund a paper workspace — `kraken workspace create --mode paper` under another name.\n\nOne implementation, two spellings. Takes the workspace name positionally or from `KRAKEN_WORKSPACE`; with neither it funds the global paper account and says so on stderr. `--balance` is an alias for `--capital`. Give a flat fee rate, both maker and taker rates, or a Spot pair to copy the account's fee rates from.",
+      "credentials": "spot_when_live",
       "dangerous": false,
       "paper_safe": false,
       "effect": "local",
@@ -3993,12 +5599,9 @@
           },
           "capital": {
             "description": "Starting capital (default: 10000).",
-            "type": [
-              "string",
-              "number"
-            ],
-            "pattern": "^-?\\d+(\\.\\d+)?([eE]\\d+)?$",
-            "default": 10000.0
+            "type": "string",
+            "pattern": "^[0-9]+(\\.[0-9]+)?$",
+            "default": "10000"
           },
           "currency": {
             "description": "Capital currency.",
@@ -4006,25 +5609,37 @@
             "default": "USD"
           },
           "fee_rate": {
-            "description": "Fee rate as a decimal (default: 0.0026 = 0.26% Kraken Starter tier).",
-            "type": [
-              "string",
-              "number"
-            ],
-            "pattern": "^-?\\d+(\\.\\d+)?([eE]\\d+)?$"
+            "description": "One fee rate for maker and taker fills, as a decimal of the traded notional.",
+            "type": "string",
+            "pattern": "^[0-9]+(\\.[0-9]+)?$"
+          },
+          "maker_fee_rate": {
+            "description": "Fee rate a resting limit order pays when it fills, as a decimal of the traded notional. On paper creation give both role rates. On reset, omitting a role keeps its rate.",
+            "type": "string",
+            "pattern": "^[0-9]+(\\.[0-9]+)?$"
+          },
+          "taker_fee_rate": {
+            "description": "Fee rate a market order, or a limit order that crosses the book when placed, pays, as a decimal of the traded notional. On paper creation give both role rates. On reset, omitting a role keeps its rate.",
+            "type": "string",
+            "pattern": "^[0-9]+(\\.[0-9]+)?$"
+          },
+          "fee_rates_from": {
+            "description": "Copy this Spot pair's current account rates once. Requires Spot Query Funds credentials. Both rates stay fixed until the next explicit reset.",
+            "type": "string"
           },
           "slippage_rate": {
             "description": "Slippage rate as a decimal (default: 0.0 = no slippage simulation).",
-            "type": [
-              "string",
-              "number"
-            ],
-            "pattern": "^-?\\d+(\\.\\d+)?([eE]\\d+)?$"
+            "type": "string",
+            "pattern": "^[0-9]+(\\.[0-9]+)?$"
           }
         },
         "additionalProperties": false
       },
-      "example": "kraken paper init sandbox --capital 10000 -o json"
+      "example": "kraken paper init sandbox --capital 10000 --fee-rates-from BTC/USD -o json",
+      "constraints": [
+        "give `fee_rate` alone, or any of `maker_fee_rate`, `taker_fee_rate` without it",
+        "give `fee_rates_from` alone, or any of `fee_rate`, `maker_fee_rate`, `taker_fee_rate` without it"
+      ]
     },
     {
       "name": "paper-orders",
@@ -4042,6 +5657,54 @@
         "type": "object",
         "additionalProperties": false
       },
+      "output_schema": {
+        "type": "object",
+        "properties": {
+          "open_orders": {
+            "type": "array",
+            "items": {
+              "description": "A row in an order list that carries its own ID.",
+              "type": "object",
+              "properties": {
+                "order_id": {
+                  "description": "An order ID in its own backend. Live Spot uses transaction IDs such as `OBE25Z-GZRP2-6YWYZI`, Futures uses UUIDs, and simulators use IDs such as `PAPER-00001` and `FP-00001`. Workspaces mirror live exchange IDs.",
+                  "type": "string"
+                },
+                "order_type": {
+                  "description": "The order type in the backend's published spelling.",
+                  "type": "string",
+                  "enum": [
+                    "limit",
+                    "market",
+                    "iceberg",
+                    "stop-loss",
+                    "stop-loss-limit",
+                    "take-profit",
+                    "take-profit-limit",
+                    "trailing-stop",
+                    "trailing-stop-limit",
+                    "settle-position"
+                  ]
+                }
+              },
+              "required": [
+                "order_id",
+                "order_type"
+              ]
+            }
+          },
+          "count": {
+            "type": "integer",
+            "format": "uint",
+            "minimum": 0
+          }
+        },
+        "required": [
+          "open_orders",
+          "count"
+        ],
+        "title": "PaperOpenOrders"
+      },
       "example": "kraken paper orders"
     },
     {
@@ -4052,7 +5715,7 @@
       "reach": "tool",
       "group": "paper",
       "description": "Return the workspace to its starting capital — `kraken workspace reset` under another name.",
-      "credentials": "none",
+      "credentials": "spot_when_live",
       "dangerous": true,
       "paper_safe": false,
       "effect": "dangerous",
@@ -4065,36 +5728,45 @@
           },
           "capital": {
             "description": "Re-parameterize on reset: new starting capital (public-compatible alias: --balance).",
-            "type": [
-              "string",
-              "number"
-            ],
-            "pattern": "^-?\\d+(\\.\\d+)?([eE]\\d+)?$"
+            "type": "string",
+            "pattern": "^[0-9]+(\\.[0-9]+)?$"
           },
           "currency": {
             "description": "New capital currency.",
             "type": "string"
           },
           "fee_rate": {
-            "description": "New fee rate as a decimal.",
-            "type": [
-              "string",
-              "number"
-            ],
-            "pattern": "^-?\\d+(\\.\\d+)?([eE]\\d+)?$"
+            "description": "One fee rate for maker and taker fills, as a decimal of the traded notional.",
+            "type": "string",
+            "pattern": "^[0-9]+(\\.[0-9]+)?$"
+          },
+          "maker_fee_rate": {
+            "description": "Fee rate a resting limit order pays when it fills, as a decimal of the traded notional. On paper creation give both role rates. On reset, omitting a role keeps its rate.",
+            "type": "string",
+            "pattern": "^[0-9]+(\\.[0-9]+)?$"
+          },
+          "taker_fee_rate": {
+            "description": "Fee rate a market order, or a limit order that crosses the book when placed, pays, as a decimal of the traded notional. On paper creation give both role rates. On reset, omitting a role keeps its rate.",
+            "type": "string",
+            "pattern": "^[0-9]+(\\.[0-9]+)?$"
+          },
+          "fee_rates_from": {
+            "description": "Copy this Spot pair's current account rates once. Requires Spot Query Funds credentials. Both rates stay fixed until the next explicit reset.",
+            "type": "string"
           },
           "slippage_rate": {
             "description": "New slippage rate as a decimal.",
-            "type": [
-              "string",
-              "number"
-            ],
-            "pattern": "^-?\\d+(\\.\\d+)?([eE]\\d+)?$"
+            "type": "string",
+            "pattern": "^[0-9]+(\\.[0-9]+)?$"
           }
         },
         "additionalProperties": false
       },
-      "example": "kraken paper reset sandbox -o json"
+      "example": "kraken paper reset sandbox -o json",
+      "constraints": [
+        "give `fee_rate` alone, or any of `maker_fee_rate`, `taker_fee_rate` without it",
+        "give `fee_rates_from` alone, or any of `fee_rate`, `maker_fee_rate`, `taker_fee_rate` without it"
+      ]
     },
     {
       "name": "paper-sell",
@@ -4117,7 +5789,8 @@
           },
           "volume": {
             "description": "Order volume.",
-            "type": "string"
+            "type": "string",
+            "pattern": "^[0-9]+(\\.[0-9]+)?$"
           },
           "type": {
             "description": "Order type: market (default) or limit.",
@@ -4126,7 +5799,8 @@
           },
           "price": {
             "description": "Limit price (required for limit orders).",
-            "type": "string"
+            "type": "string",
+            "pattern": "^[0-9]+(\\.[0-9]+)?$"
           },
           "reason": {
             "description": "Rationale to record in the decision log: the active session's when one is recording, else the workspace's.",
@@ -4139,6 +5813,20 @@
         ],
         "additionalProperties": false
       },
+      "output_schema": {
+        "type": "object",
+        "properties": {
+          "order_id": {
+            "type": "string",
+            "description": "An order ID in its own backend. Live Spot uses transaction IDs such as `OBE25Z-GZRP2-6YWYZI`, Futures uses UUIDs, and simulators use IDs such as `PAPER-00001` and `FP-00001`. Workspaces mirror live exchange IDs."
+          }
+        },
+        "required": [
+          "order_id"
+        ],
+        "description": "A submission, edit, or cancellation identifying one order.",
+        "title": "IdentifiedOrder"
+      },
       "example": "kraken paper sell BTC/USD 0.01 --type market"
     },
     {
@@ -4149,7 +5837,7 @@
       "reach": "tool",
       "group": "paper",
       "description": "Workspace summary with P&L — `kraken workspace status` under another name.",
-      "credentials": "none",
+      "credentials": "spot_when_live",
       "dangerous": false,
       "paper_safe": false,
       "effect": "read_only",
@@ -4171,7 +5859,7 @@
       "usage": "kraken playground",
       "reach": "stream",
       "group": "workspace",
-      "description": "One-command demo: a recorded session in the `playground` paper workspace.",
+      "description": "Run a recorded session in the `playground` paper workspace. Create that workspace with explicit fees first.",
       "credentials": "none",
       "dangerous": false,
       "paper_safe": false,
@@ -4192,6 +5880,13 @@
           "template": {
             "description": "The template (recipe skill) driving the demo; recorded as the session's strategy label so scoring can attribute it.",
             "type": "string",
+            "enum": [
+              "recipe-playground-dca",
+              "recipe-playground-dca-triggered",
+              "recipe-playground-price-alert",
+              "recipe-playground-rebalance",
+              "recipe-playground-webhook"
+            ],
             "default": "recipe-playground-dca"
           },
           "window": {
@@ -4289,6 +5984,15 @@
       "input_schema": {
         "type": "object",
         "properties": {
+          "time_format": {
+            "description": "Add UTC *_iso fields beside the original Unix timestamps. Zero sentinels have no ISO field; original paging cursors remain usable.",
+            "type": "string",
+            "enum": [
+              "unix",
+              "iso8601"
+            ],
+            "default": "unix"
+          },
           "txid": {
             "description": "Filter by TXIDs.",
             "type": "array",
@@ -4334,6 +6038,15 @@
       "input_schema": {
         "type": "object",
         "properties": {
+          "time_format": {
+            "description": "Add UTC *_iso fields beside the original Unix timestamps. Zero sentinels have no ISO field; original paging cursors remain usable.",
+            "type": "string",
+            "enum": [
+              "unix",
+              "iso8601"
+            ],
+            "default": "unix"
+          },
           "ids": {
             "description": "Ledger IDs (comma-delimited, up to 20).",
             "type": "array",
@@ -4363,11 +6076,11 @@
     {
       "name": "query-orders",
       "command": "kraken query-orders",
-      "usage": "kraken query-orders [TXIDS...]",
+      "usage": "kraken query-orders <TXIDS...>",
       "tool": "kraken_query_orders",
       "reach": "tool",
       "group": "account",
-      "description": "Query specific orders by TXID.",
+      "description": "Query specific orders by TXID.\n\nFor a resting stop-loss or take-profit order, `descr.price` is the trigger and `descr.price2` is the limit for two-price orders. `stopprice` and `limitprice` can be zero before the trigger fires. A trailing stop reports signed offsets in `descr.price` and `descr.price2`; its current trigger and limit are in `stopprice` and `limitprice`.\n\nKraken can report `descr.aclass: \"forex\"` for regular spot pairs.",
       "credentials": "spot",
       "dangerous": false,
       "paper_safe": false,
@@ -4375,6 +6088,15 @@
       "input_schema": {
         "type": "object",
         "properties": {
+          "time_format": {
+            "description": "Add UTC *_iso fields beside the original Unix timestamps. Zero sentinels have no ISO field; original paging cursors remain usable.",
+            "type": "string",
+            "enum": [
+              "unix",
+              "iso8601"
+            ],
+            "default": "unix"
+          },
           "txids": {
             "description": "Transaction IDs (comma-delimited, up to 50).",
             "type": "array",
@@ -4407,9 +6129,91 @@
             ]
           }
         },
-        "additionalProperties": false
+        "additionalProperties": false,
+        "required": [
+          "txids"
+        ]
       },
-      "example": "kraken query-orders OABC12-DEFG3-HIJKL4"
+      "output_schema": {
+        "type": "object",
+        "additionalProperties": {
+          "type": "object",
+          "properties": {
+            "order_id": {
+              "type": "string",
+              "description": "Spot transaction ID, e.g. `\"OBE25Z-GZRP2-6YWYZI\"`. Opaque wire token."
+            },
+            "order_type": {
+              "type": "string",
+              "enum": [
+                "market",
+                "limit",
+                "iceberg",
+                "stop-loss",
+                "take-profit",
+                "stop-loss-limit",
+                "take-profit-limit",
+                "trailing-stop",
+                "trailing-stop-limit",
+                "settle-position",
+                "stop-loss-profit",
+                "stop-loss-profit-limit",
+                "stop-loss-and-limit",
+                "liquidate-position"
+              ],
+              "description": "The execution type reported by the venue, including exchange-created types."
+            },
+            "opentm": {
+              "type": "string",
+              "description": "Opening time as Kraken's decimal Unix-second token."
+            },
+            "expiretm": {
+              "type": "string",
+              "description": "Expiry as Kraken's decimal Unix-second token, or zero when unset."
+            },
+            "starttm": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "closetm": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "opentm_iso": {
+              "type": "string",
+              "format": "date-time"
+            },
+            "closetm_iso": {
+              "type": "string",
+              "format": "date-time"
+            },
+            "starttm_iso": {
+              "type": "string",
+              "format": "date-time"
+            },
+            "expiretm_iso": {
+              "type": "string",
+              "format": "date-time"
+            }
+          },
+          "required": [
+            "order_id",
+            "order_type",
+            "opentm",
+            "expiretm"
+          ],
+          "description": "A Spot venue row. Its order ID also keys the enclosing map."
+        },
+        "title": "Map_from_TxId_to_SpotOrderRow"
+      },
+      "example": "kraken query-orders OABC12-DEFG3-HIJKL4",
+      "constraints": [
+        "`txids` must list at least one value"
+      ]
     },
     {
       "name": "query-trades",
@@ -4426,6 +6230,15 @@
       "input_schema": {
         "type": "object",
         "properties": {
+          "time_format": {
+            "description": "Add UTC *_iso fields beside the original Unix timestamps. Zero sentinels have no ISO field; original paging cursors remain usable.",
+            "type": "string",
+            "enum": [
+              "unix",
+              "iso8601"
+            ],
+            "default": "unix"
+          },
           "txids": {
             "description": "Transaction IDs (comma-delimited, up to 20).",
             "type": "array",
@@ -4521,8 +6334,8 @@
       "usage": "kraken recipe run <NAME>",
       "reach": "stream",
       "group": "workspace",
-      "description": "Run a recipe: provision (or reuse) its paper workspace and start the session it records.",
-      "credentials": "none",
+      "description": "Run a recipe in the paper workspace named after it and start the session it records. Create the workspace with explicit fees first.",
+      "credentials": "spot_when_live",
       "dangerous": false,
       "paper_safe": false,
       "effect": "local_or_live",
@@ -4914,7 +6727,7 @@
       "reach": "stream",
       "group": "workspace",
       "description": "Open a session window on the account journal and record its market tape.",
-      "credentials": "none",
+      "credentials": "spot_when_live",
       "dangerous": false,
       "paper_safe": false,
       "effect": "local",
@@ -5161,8 +6974,8 @@
       "tool": "kraken_session_stop",
       "reach": "tool",
       "group": "workspace",
-      "description": "Stop a session's recorder, reconcile (real account), and close its window.\n\nAgainst the real account it first reconciles the journal from venue history — fills the mirror missed enter under their venue txids, idempotently — and adopts the venue balance snapshot. Idempotent on an already-stopped session.",
-      "credentials": "none",
+      "description": "Stop a session's recorder, reconcile (real account), and close its window.\n\nAgainst the real account it first reconciles the journal from venue history — fills the mirror missed enter under their venue txids, idempotently — and adopts the venue balance snapshot. Idempotent on an already-stopped session. In a paper workspace, an aborted session started with `--experiment` is refused, so a crashed run never counts toward a lab plan.",
+      "credentials": "spot_when_live",
       "dangerous": false,
       "paper_safe": false,
       "effect": "local",
@@ -5212,6 +7025,15 @@
       "input_schema": {
         "type": "object",
         "properties": {
+          "time_format": {
+            "description": "Add UTC *_iso fields beside the original Unix timestamps. Zero sentinels have no ISO field; original paging cursors remain usable.",
+            "type": "string",
+            "enum": [
+              "unix",
+              "iso8601"
+            ],
+            "default": "unix"
+          },
           "pair": {
             "description": "Trading pair.",
             "type": "string"
@@ -5431,7 +7253,8 @@
           },
           "amount": {
             "description": "Amount to transfer.",
-            "type": "string"
+            "type": "string",
+            "pattern": "^[0-9]+(\\.[0-9]+)?$"
           },
           "from": {
             "description": "IIBAN of the source account.",
@@ -5443,7 +7266,12 @@
           },
           "asset_class": {
             "description": "Asset class (currency or tokenized_asset for xstocks).",
-            "type": "string"
+            "type": "string",
+            "enum": [
+              "currency",
+              "tokenized_asset",
+              "forex"
+            ]
           }
         },
         "required": [
@@ -5498,7 +7326,7 @@
             "default": []
           },
           "all": {
-            "description": "Every tradable pair (currency + tokenized_asset; forex pairs are not enumerable upstream and need explicit pairs).",
+            "description": "Every tradable pair (currency + tokenized_asset; forex pairs are not enumerable upstream and need explicit pairs). A key ending in `:BTNL` is a Bitnomial market with its own order book, priced apart from the pair without the suffix; `pairs --execution-venue bitnomial_exchange` lists them under display names (`BTC/USD:BTNL`).",
             "type": "boolean",
             "default": false
           },
@@ -5566,6 +7394,15 @@
       "input_schema": {
         "type": "object",
         "properties": {
+          "time_format": {
+            "description": "Add UTC *_iso fields beside the original Unix timestamps. Zero sentinels have no ISO field; original paging cursors remain usable.",
+            "type": "string",
+            "enum": [
+              "unix",
+              "iso8601"
+            ],
+            "default": "unix"
+          },
           "pair": {
             "description": "Trading pair.",
             "type": "string"
@@ -5613,6 +7450,15 @@
       "input_schema": {
         "type": "object",
         "properties": {
+          "time_format": {
+            "description": "Add UTC *_iso fields beside the original Unix timestamps. Zero sentinels have no ISO field; original paging cursors remain usable.",
+            "type": "string",
+            "enum": [
+              "unix",
+              "iso8601"
+            ],
+            "default": "unix"
+          },
           "trade_type": {
             "description": "Trade type filter.",
             "type": "string",
@@ -5678,7 +7524,7 @@
       "tool": "kraken_volume",
       "reach": "tool",
       "group": "account",
-      "description": "Get trade volume and fee info.",
+      "description": "Get 30-day trade volume and Kraken's raw fee-tier rows, keyed by Kraken's pair names. For the account's fee rates per pair, use `fees`.",
       "credentials": "spot",
       "dangerous": false,
       "paper_safe": false,
@@ -5728,14 +7574,15 @@
           },
           "amount": {
             "description": "Amount.",
-            "type": "string"
+            "type": "string",
+            "pattern": "^[0-9]+(\\.[0-9]+)?$"
           },
           "from": {
-            "description": "Source wallet.",
+            "description": "Source wallet, named as Kraken names it: \"Spot Wallet\".",
             "type": "string"
           },
           "to": {
-            "description": "Destination wallet.",
+            "description": "Destination wallet, named as Kraken names it: \"Futures Wallet\".",
             "type": "string"
           }
         },
@@ -5747,7 +7594,194 @@
         ],
         "additionalProperties": false
       },
-      "example": "kraken wallet-transfer USD 1000 --from Spot --to Futures"
+      "example": "kraken wallet-transfer USD 1000 --from \"Spot Wallet\" --to \"Futures Wallet\""
+    },
+    {
+      "name": "whats-new",
+      "command": "kraken whats-new",
+      "usage": "kraken whats-new",
+      "tool": "kraken_whats_new",
+      "reach": "tool",
+      "group": "market",
+      "description": "Show the installed and latest CLI versions, the upgrade command, and notes and links for newer stable GitHub Releases. Includes commands, order types, markets and active fee promotions when the announcements explicitly list them. Read-only and keyless. If GitHub is unavailable, the latest version is unknown.",
+      "credentials": "none",
+      "dangerous": false,
+      "paper_safe": false,
+      "effect": "read_only",
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "skill_cli_version": {
+            "description": "The active skill's `metadata.kraken_cli_version`. Checks whether that skill was shipped with an older CLI. With update checks disabled, the comparison runs locally and the latest release version stays unknown.",
+            "type": "string",
+            "pattern": "^(0|[1-9]\\d*)\\.(0|[1-9]\\d*)\\.(0|[1-9]\\d*)(?:-((?:0|[1-9]\\d*|\\d*[a-zA-Z-][0-9a-zA-Z-]*)(?:\\.(?:0|[1-9]\\d*|\\d*[a-zA-Z-][0-9a-zA-Z-]*))*))?(?:\\+([0-9a-zA-Z-]+(?:\\.[0-9a-zA-Z-]+)*))?$"
+          }
+        },
+        "additionalProperties": false
+      },
+      "output_schema": {
+        "type": "object",
+        "properties": {
+          "installed_version": {
+            "type": "string",
+            "pattern": "^(0|[1-9]\\d*)\\.(0|[1-9]\\d*)\\.(0|[1-9]\\d*)(?:-((?:0|[1-9]\\d*|\\d*[a-zA-Z-][0-9a-zA-Z-]*)(?:\\.(?:0|[1-9]\\d*|\\d*[a-zA-Z-][0-9a-zA-Z-]*))*))?(?:\\+([0-9a-zA-Z-]+(?:\\.[0-9a-zA-Z-]+)*))?$"
+          },
+          "latest_version": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "pattern": "^(0|[1-9]\\d*)\\.(0|[1-9]\\d*)\\.(0|[1-9]\\d*)(?:-((?:0|[1-9]\\d*|\\d*[a-zA-Z-][0-9a-zA-Z-]*)(?:\\.(?:0|[1-9]\\d*|\\d*[a-zA-Z-][0-9a-zA-Z-]*))*))?(?:\\+([0-9a-zA-Z-]+(?:\\.[0-9a-zA-Z-]+)*))?$",
+            "description": "Latest published stable version, or null when unknown."
+          },
+          "upgrade_command": {
+            "type": "string",
+            "description": "The published installer command. The human chooses whether to run it."
+          },
+          "releases": {
+            "type": "array",
+            "items": {
+              "description": "A release and the details explicitly listed in its announcement.",
+              "type": "object",
+              "properties": {
+                "version": {
+                  "type": "string",
+                  "pattern": "^(0|[1-9]\\d*)\\.(0|[1-9]\\d*)\\.(0|[1-9]\\d*)(?:-((?:0|[1-9]\\d*|\\d*[a-zA-Z-][0-9a-zA-Z-]*)(?:\\.(?:0|[1-9]\\d*|\\d*[a-zA-Z-][0-9a-zA-Z-]*))*))?(?:\\+([0-9a-zA-Z-]+(?:\\.[0-9a-zA-Z-]+)*))?$"
+                },
+                "published_on": {
+                  "type": "string",
+                  "format": "date"
+                },
+                "url": {
+                  "description": "Public GitHub release page.",
+                  "type": "string",
+                  "format": "uri"
+                },
+                "notes": {
+                  "description": "Published Markdown notes, or null when absent or too large to include. The release URL always links to the complete announcement.",
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "commands": {
+                  "type": "array",
+                  "items": {
+                    "type": "string"
+                  }
+                },
+                "order_types": {
+                  "type": "array",
+                  "items": {
+                    "type": "string"
+                  }
+                },
+                "markets": {
+                  "type": "array",
+                  "items": {
+                    "type": "string"
+                  }
+                }
+              },
+              "required": [
+                "version",
+                "published_on",
+                "url",
+                "notes"
+              ]
+            },
+            "description": "Published stable releases newer than the installed version, newest first. For very large histories, follow the release links for details."
+          },
+          "active_fee_promotions": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "description": "Calendar dates are inclusive and use UTC.",
+              "type": "object",
+              "properties": {
+                "name": {
+                  "type": "string"
+                },
+                "starts_on": {
+                  "type": "string",
+                  "format": "date"
+                },
+                "ends_on": {
+                  "type": "string",
+                  "format": "date"
+                },
+                "source_url": {
+                  "description": "Published terms for this offer.",
+                  "type": "string",
+                  "format": "uri"
+                }
+              },
+              "required": [
+                "name",
+                "starts_on",
+                "ends_on",
+                "source_url"
+              ]
+            },
+            "description": "Active offers with explicit UTC dates and public terms in an announcement. Null when no active offer is reported."
+          },
+          "details_omitted": {
+            "type": "boolean",
+            "description": "True when the report's size limit omitted releases, notes, structured changes or promotions. The GitHub announcements contain the full details."
+          },
+          "human_note": {
+            "type": "string"
+          },
+          "skill": {
+            "type": [
+              "object",
+              "null"
+            ],
+            "properties": {
+              "cli_version": {
+                "type": "string",
+                "pattern": "^(0|[1-9]\\d*)\\.(0|[1-9]\\d*)\\.(0|[1-9]\\d*)(?:-((?:0|[1-9]\\d*|\\d*[a-zA-Z-][0-9a-zA-Z-]*)(?:\\.(?:0|[1-9]\\d*|\\d*[a-zA-Z-][0-9a-zA-Z-]*))*))?(?:\\+([0-9a-zA-Z-]+(?:\\.[0-9a-zA-Z-]+)*))?$"
+              },
+              "status": {
+                "type": "string",
+                "enum": [
+                  "older",
+                  "current",
+                  "newer"
+                ]
+              },
+              "warning": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "description": "Present only when the active skill predates the local CLI."
+              }
+            },
+            "required": [
+              "cli_version",
+              "status",
+              "warning"
+            ],
+            "description": "Compatibility of the active skill with the installed CLI, or null when the caller supplied no skill version stamp."
+          }
+        },
+        "required": [
+          "installed_version",
+          "latest_version",
+          "upgrade_command",
+          "releases",
+          "active_fee_promotions",
+          "details_omitted",
+          "human_note",
+          "skill"
+        ],
+        "description": "A machine-readable summary for the installed CLI, including offline use.",
+        "title": "WhatsNew"
+      },
+      "example": "kraken whats-new -o json"
     },
     {
       "name": "withdraw",
@@ -5774,7 +7808,8 @@
           },
           "amount": {
             "description": "Amount to withdraw.",
-            "type": "string"
+            "type": "string",
+            "pattern": "^[0-9]+(\\.[0-9]+)?$"
           },
           "asset_class": {
             "description": "Asset class (currency or tokenized_asset for xstocks).",
@@ -5791,7 +7826,8 @@
           },
           "max_fee": {
             "description": "Max fee — fails if processed fee exceeds this.",
-            "type": "string"
+            "type": "string",
+            "pattern": "^[0-9]+(\\.[0-9]+)?$"
           },
           "rebase_multiplier": {
             "description": "Rebase multiplier for xstocks data (rebased or base).",
@@ -5909,7 +7945,8 @@
             "type": "string"
           },
           "amount": {
-            "type": "string"
+            "type": "string",
+            "pattern": "^[0-9]+(\\.[0-9]+)?$"
           }
         },
         "required": [
@@ -6035,7 +8072,7 @@
       "reach": "tool",
       "group": "workspace",
       "description": "Account balances, folded from the workspace journal.",
-      "credentials": "none",
+      "credentials": "spot_when_live",
       "dangerous": false,
       "paper_safe": false,
       "effect": "read_only",
@@ -6045,6 +8082,11 @@
           "name": {
             "description": "Workspace name (defaults to the active workspace, else `default`).",
             "type": "string"
+          },
+          "hide_zero": {
+            "description": "Omit assets whose balances are exactly zero.",
+            "type": "boolean",
+            "default": false
           }
         },
         "additionalProperties": false
@@ -6058,8 +8100,8 @@
       "tool": "kraken_workspace_create",
       "reach": "tool",
       "group": "workspace",
-      "description": "Create a workspace and seed its local capital journal.\n\nWrites the contract (`workspace.json`) and seeds the journal with the capital epoch, in one step. Paper mode simulates fills locally and needs no credentials. Live mode allocates part of the configured Kraken account: it needs working credentials, checks the requested allocation against the real balance minus what other live workspaces already claim, and refuses an allocation the account cannot cover. Capital is fixed at create. Refuses the name `default`.",
-      "credentials": "none",
+      "description": "Create a workspace and seed its local capital journal.\n\nWrites the contract (`workspace.json`) and seeds the journal with the capital epoch, in one step. Paper mode requires a flat fee rate, both maker and taker rates, or a Spot pair to copy the account's rates from. Only the last option needs Spot credentials. Live mode allocates part of the configured Kraken account: it needs working credentials, checks the requested allocation against the real balance minus what other live workspaces already claim, and refuses an allocation the account cannot cover. Capital is fixed at create. Refuses the name `default`.",
+      "credentials": "spot_when_live",
       "dangerous": false,
       "paper_safe": false,
       "effect": "local_or_live",
@@ -6072,11 +8114,8 @@
           },
           "capital": {
             "description": "Starting capital, or the live workspace's logical allocation.",
-            "type": [
-              "string",
-              "number"
-            ],
-            "pattern": "^-?\\d+(\\.\\d+)?([eE]\\d+)?$"
+            "type": "string",
+            "pattern": "^[0-9]+(\\.[0-9]+)?$"
           },
           "currency": {
             "description": "Capital currency, as the modern Kraken asset code (`BTC`, not `XBT`; `USD`, not `ZUSD`) — a workspace must key what its fills key.",
@@ -6092,20 +8131,28 @@
             ]
           },
           "fee_rate": {
-            "description": "Fee rate as a decimal (default: 0.0026 = 0.26% Kraken Starter tier).",
-            "type": [
-              "string",
-              "number"
-            ],
-            "pattern": "^-?\\d+(\\.\\d+)?([eE]\\d+)?$"
+            "description": "One fee rate for maker and taker fills, as a decimal of the traded notional.",
+            "type": "string",
+            "pattern": "^[0-9]+(\\.[0-9]+)?$"
+          },
+          "maker_fee_rate": {
+            "description": "Fee rate a resting limit order pays when it fills, as a decimal of the traded notional. On paper creation give both role rates. On reset, omitting a role keeps its rate.",
+            "type": "string",
+            "pattern": "^[0-9]+(\\.[0-9]+)?$"
+          },
+          "taker_fee_rate": {
+            "description": "Fee rate a market order, or a limit order that crosses the book when placed, pays, as a decimal of the traded notional. On paper creation give both role rates. On reset, omitting a role keeps its rate.",
+            "type": "string",
+            "pattern": "^[0-9]+(\\.[0-9]+)?$"
+          },
+          "fee_rates_from": {
+            "description": "Copy this Spot pair's current account rates once. Requires Spot Query Funds credentials. Both rates stay fixed until the next explicit reset.",
+            "type": "string"
           },
           "slippage_rate": {
             "description": "Slippage rate as a decimal (default: 0.0 = no slippage simulation).",
-            "type": [
-              "string",
-              "number"
-            ],
-            "pattern": "^-?\\d+(\\.\\d+)?([eE]\\d+)?$"
+            "type": "string",
+            "pattern": "^[0-9]+(\\.[0-9]+)?$"
           },
           "allow_pairs": {
             "description": "Restrict trading to these pairs (comma-separated) — the paper analogue of API-key pair permissions. Omit = unrestricted; an empty value = deny-all.",
@@ -6122,7 +8169,11 @@
         ],
         "additionalProperties": false
       },
-      "example": "kraken workspace create btc-momentum --capital 10000 --mode paper -o json"
+      "example": "kraken workspace create btc-momentum --capital 10000 --mode paper --fee-rates-from BTC/USD -o json",
+      "constraints": [
+        "give `fee_rate` alone, or any of `maker_fee_rate`, `taker_fee_rate` without it",
+        "give `fee_rates_from` alone, or any of `fee_rate`, `maker_fee_rate`, `taker_fee_rate` without it"
+      ]
     },
     {
       "name": "workspace-list",
@@ -6150,7 +8201,7 @@
       "reach": "tool",
       "group": "workspace",
       "description": "Evaluate the paper→live promotion checklist and switch the workspace to live execution on the real account when it passes.\n\nThe journal and history are preserved and the paper era is marked with a `fill_source_changed` event, so simulated history stays distinguishable from real history. Promotion also verifies that the account can cover the workspace's allocation, then requires explicit confirmation. Subsequent real spot orders use the normal configured credentials and are reconciled back into this workspace's ledger.",
-      "credentials": "none",
+      "credentials": "spot_when_live",
       "dangerous": true,
       "paper_safe": false,
       "effect": "dangerous",
@@ -6174,7 +8225,7 @@
       "reach": "tool",
       "group": "workspace",
       "description": "Account-first report of every session's outcome.\n\nOne row per session with opening and closing equity, P&L, fills, and the verdict taken verbatim from the scorecard anchor (never recomputed), plus the manual segment, reset epochs, venue drift, and digit-exact totals. A session that cannot be scored is a named error row, never an omission; a still-recording session is disclosed and excluded from every sum.",
-      "credentials": "none",
+      "credentials": "spot_when_live",
       "dangerous": false,
       "paper_safe": false,
       "effect": "read_only",
@@ -6198,7 +8249,7 @@
       "reach": "tool",
       "group": "workspace",
       "description": "Return a paper workspace to its starting capital.\n\nA new reset epoch on the journal: history survives, but open orders and balances are superseded — destructive, and confirmed.",
-      "credentials": "none",
+      "credentials": "spot_when_live",
       "dangerous": true,
       "paper_safe": false,
       "effect": "dangerous",
@@ -6211,36 +8262,45 @@
           },
           "capital": {
             "description": "Re-parameterize on reset: new starting capital (updates the contract; omit to return to the created capital).",
-            "type": [
-              "string",
-              "number"
-            ],
-            "pattern": "^-?\\d+(\\.\\d+)?([eE]\\d+)?$"
+            "type": "string",
+            "pattern": "^[0-9]+(\\.[0-9]+)?$"
           },
           "currency": {
             "description": "New capital currency.",
             "type": "string"
           },
           "fee_rate": {
-            "description": "New fee rate as a decimal.",
-            "type": [
-              "string",
-              "number"
-            ],
-            "pattern": "^-?\\d+(\\.\\d+)?([eE]\\d+)?$"
+            "description": "One fee rate for maker and taker fills, as a decimal of the traded notional.",
+            "type": "string",
+            "pattern": "^[0-9]+(\\.[0-9]+)?$"
+          },
+          "maker_fee_rate": {
+            "description": "Fee rate a resting limit order pays when it fills, as a decimal of the traded notional. On paper creation give both role rates. On reset, omitting a role keeps its rate.",
+            "type": "string",
+            "pattern": "^[0-9]+(\\.[0-9]+)?$"
+          },
+          "taker_fee_rate": {
+            "description": "Fee rate a market order, or a limit order that crosses the book when placed, pays, as a decimal of the traded notional. On paper creation give both role rates. On reset, omitting a role keeps its rate.",
+            "type": "string",
+            "pattern": "^[0-9]+(\\.[0-9]+)?$"
+          },
+          "fee_rates_from": {
+            "description": "Copy this Spot pair's current account rates once. Requires Spot Query Funds credentials. Both rates stay fixed until the next explicit reset.",
+            "type": "string"
           },
           "slippage_rate": {
             "description": "New slippage rate as a decimal.",
-            "type": [
-              "string",
-              "number"
-            ],
-            "pattern": "^-?\\d+(\\.\\d+)?([eE]\\d+)?$"
+            "type": "string",
+            "pattern": "^[0-9]+(\\.[0-9]+)?$"
           }
         },
         "additionalProperties": false
       },
-      "example": "kraken workspace reset btc-momentum -o json"
+      "example": "kraken workspace reset btc-momentum -o json",
+      "constraints": [
+        "give `fee_rate` alone, or any of `maker_fee_rate`, `taker_fee_rate` without it",
+        "give `fee_rates_from` alone, or any of `fee_rate`, `maker_fee_rate`, `taker_fee_rate` without it"
+      ]
     },
     {
       "name": "workspace-show",
@@ -6250,7 +8310,7 @@
       "reach": "tool",
       "group": "workspace",
       "description": "Show a workspace's contract.",
-      "credentials": "none",
+      "credentials": "spot_when_live",
       "dangerous": false,
       "paper_safe": false,
       "effect": "read_only",
@@ -6274,7 +8334,7 @@
       "reach": "tool",
       "group": "workspace",
       "description": "Account summary with marked equity and P&L.",
-      "credentials": "none",
+      "credentials": "spot_when_live",
       "dangerous": false,
       "paper_safe": false,
       "effect": "read_only",
@@ -6330,26 +8390,20 @@
           },
           "order_qty": {
             "description": "Order quantity in base asset (mutually exclusive with --cash-order-qty).",
-            "type": [
-              "string",
-              "number"
-            ],
-            "pattern": "^-?\\d+(\\.\\d+)?([eE]\\d+)?$"
+            "type": "string",
+            "pattern": "^[0-9]+(\\.[0-9]+)?$"
           },
           "symbol": {
             "description": "Trading pair symbol (e.g. BTC/USD).",
             "type": "string"
           },
           "limit_price": {
-            "description": "Limit price.",
-            "type": [
-              "string",
-              "number"
-            ],
-            "pattern": "^-?\\d+(\\.\\d+)?([eE]\\d+)?$"
+            "description": "Limit price: absolute (50000), or relative to the last trade as +10/-10 or +1.5%/-2%.",
+            "type": "string",
+            "pattern": "^([0-9]+(\\.[0-9]+)?|[+-][0-9]+(\\.[0-9]+)?%?)$"
           },
           "time_in_force": {
-            "description": "Time-in-force: gtc (default), gtd, ioc.",
+            "description": "Time-in-force: gtc (default), gtd, ioc, fok.",
             "type": "string",
             "enum": [
               "gtc",
@@ -6382,21 +8436,9 @@
             ]
           },
           "trigger_price": {
-            "description": "Trigger price.",
-            "type": [
-              "string",
-              "number"
-            ],
-            "pattern": "^-?\\d+(\\.\\d+)?([eE]\\d+)?$"
-          },
-          "trigger_price_type": {
-            "description": "Trigger price type: static, pct, quote.",
+            "description": "Trigger price, in --limit-price's forms.",
             "type": "string",
-            "enum": [
-              "static",
-              "pct",
-              "quote"
-            ]
+            "pattern": "^([0-9]+(\\.[0-9]+)?|[+-][0-9]+(\\.[0-9]+)?%?)$"
           },
           "effective_time": {
             "description": "Effective time (RFC3339).",
@@ -6415,25 +8457,20 @@
             "type": "string"
           },
           "order_userref": {
-            "description": "Numeric client order reference (signed 32-bit, per the API).",
+            "description": "Numeric client order reference, 0 to 2147483647: Kraken's WebSocket API refuses a negative or larger one.",
             "type": "integer",
-            "format": "int32"
+            "minimum": 0,
+            "maximum": 2147483647
           },
           "cash_order_qty": {
             "description": "Order volume in quote currency (buy market orders without margin).",
-            "type": [
-              "string",
-              "number"
-            ],
-            "pattern": "^-?\\d+(\\.\\d+)?([eE]\\d+)?$"
+            "type": "string",
+            "pattern": "^[0-9]+(\\.[0-9]+)?$"
           },
           "display_qty": {
             "description": "Display quantity for iceberg orders.",
-            "type": [
-              "string",
-              "number"
-            ],
-            "pattern": "^-?\\d+(\\.\\d+)?([eE]\\d+)?$"
+            "type": "string",
+            "pattern": "^[0-9]+(\\.[0-9]+)?$"
           },
           "fee_preference": {
             "description": "Fee preference: base or quote.",
@@ -6492,27 +8529,18 @@
           },
           "order_qty": {
             "description": "New order quantity.",
-            "type": [
-              "string",
-              "number"
-            ],
-            "pattern": "^-?\\d+(\\.\\d+)?([eE]\\d+)?$"
+            "type": "string",
+            "pattern": "^[0-9]+(\\.[0-9]+)?$"
           },
           "limit_price": {
-            "description": "New limit price.",
-            "type": [
-              "string",
-              "number"
-            ],
-            "pattern": "^-?\\d+(\\.\\d+)?([eE]\\d+)?$"
+            "description": "New limit price: absolute, or relative as +10/-10 or +1.5%/-2%.",
+            "type": "string",
+            "pattern": "^([0-9]+(\\.[0-9]+)?|[+-][0-9]+(\\.[0-9]+)?%?)$"
           },
           "trigger_price": {
-            "description": "New trigger price (triggered order types).",
-            "type": [
-              "string",
-              "number"
-            ],
-            "pattern": "^-?\\d+(\\.\\d+)?([eE]\\d+)?$"
+            "description": "New trigger price (triggered order types), in --limit-price's forms.",
+            "type": "string",
+            "pattern": "^([0-9]+(\\.[0-9]+)?|[+-][0-9]+(\\.[0-9]+)?%?)$"
           },
           "post_only": {
             "description": "Reject the amend if the new limit price cannot post passively.",
@@ -6521,11 +8549,8 @@
           },
           "display_qty": {
             "description": "New display quantity (iceberg).",
-            "type": [
-              "string",
-              "number"
-            ],
-            "pattern": "^-?\\d+(\\.\\d+)?([eE]\\d+)?$"
+            "type": "string",
+            "pattern": "^[0-9]+(\\.[0-9]+)?$"
           },
           "deadline": {
             "description": "Deadline (RFC3339).",
@@ -6627,7 +8652,7 @@
       "usage": "kraken ws batch-cancel",
       "reach": "stream",
       "group": "websocket",
-      "description": "Batch cancel orders via WebSocket (2-50 orders, auth required).",
+      "description": "Batch cancel orders via WebSocket (2 to 50 distinct ids, auth required).",
       "credentials": "spot",
       "dangerous": true,
       "paper_safe": false,
@@ -6636,14 +8661,14 @@
         "type": "object",
         "properties": {
           "orders": {
-            "description": "Order IDs or user refs to cancel (required).",
+            "description": "Order IDs or user refs to cancel; a comma list counts as several (required). Give a negative userref its own argument (`--orders OABC -7 -42`).",
             "type": "array",
             "items": {
               "type": "string"
             }
           },
           "cl_ord_id": {
-            "description": "Additional client order IDs to cancel.",
+            "description": "Additional client order IDs to cancel, counted with the order IDs.",
             "type": "array",
             "items": {
               "type": "string"

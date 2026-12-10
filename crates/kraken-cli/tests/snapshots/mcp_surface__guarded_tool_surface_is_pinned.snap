@@ -1,6 +1,5 @@
 ---
 source: crates/kraken-cli/tests/mcp_surface.rs
-assertion_line: 135
 expression: "lines.join(\"\\n\")"
 ---
 kraken_assets                            market       -
@@ -9,7 +8,7 @@ kraken_auth_test                         auth         -
 kraken_balance                           account      -
 kraken_closed_orders                     account      -
 kraken_credit_lines                      account      -
-kraken_deposit_addresses                 funding      -
+kraken_deposit_addresses                 funding      DANGEROUS ack-required
 kraken_deposit_methods                   funding      -
 kraken_deposit_status                    funding      -
 kraken_earn_allocate                     earn         DANGEROUS ack-required
@@ -20,11 +19,13 @@ kraken_earn_deallocate_status            earn         -
 kraken_earn_strategies                   earn         -
 kraken_explain_pnl                       paper        -
 kraken_export_delete                     account      DANGEROUS ack-required
-kraken_export_report                     account      -
+kraken_export_report                     account      DANGEROUS ack-required
 kraken_export_retrieve                   account      DANGEROUS ack-required
 kraken_export_status                     account      -
 kraken_extended_balance                  account      -
 kraken_feedback                          feedback     -
+kraken_fees                              account      -
+kraken_fees_paid                         account      -
 kraken_futures_accounts                  futures      -
 kraken_futures_assignment_programs       futures      -
 kraken_futures_batch_order               futures      DANGEROUS ack-required
@@ -141,6 +142,7 @@ kraken_trades                            market       -
 kraken_trades_history                    account      -
 kraken_volume                            account      -
 kraken_wallet_transfer                   funding      DANGEROUS ack-required
+kraken_whats_new                         market       -
 kraken_withdraw                          funding      DANGEROUS ack-required
 kraken_withdrawal_addresses              funding      -
 kraken_withdrawal_cancel                 funding      DANGEROUS ack-required

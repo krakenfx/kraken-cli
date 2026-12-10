@@ -3,6 +3,7 @@ name: kraken-ws-streaming
 version: 1.0.0
 description: "Real-time data streaming via WebSocket for spot and futures."
 metadata:
+  kraken_cli_version: "0.6.0"
   openclaw:
     category: "finance"
   requires:
@@ -10,6 +11,8 @@ metadata:
 ---
 
 # kraken-ws-streaming
+
+Once per session for each distinct `metadata.kraken_cli_version`, pass this skill's stamp to `kraken whats-new --skill-cli-version <version>` or to `kraken_whats_new` as `skill_cli_version`. If the option is unavailable, compare the stamp with `kraken --version` or MCP `serverInfo.version`.
 
 Use this skill for:
 - streaming live price, trade, and order book data
@@ -162,6 +165,8 @@ kraken ws batch-cancel --orders OABC12 ODEF34 -o json 2>/dev/null
 
 `batch-add` takes 2 to 15 orders and `batch-cancel` 2 to 50 IDs.
 
+A Spot write over REST or WebSocket can return `rate_limit` or `auth` with `verify_first: true`. A rate-limit `suggestion` then asks for a state check. For a placement, check both `open-orders` and `closed-orders` with the original `--cl-ord-id` as in Duplicate Order Prevention in `kraken-error-recovery`. A multi-ID `cancel-order` can partly succeed. Check each uncertain target before retrying and leave confirmed cancellations alone.
+
 Dead man's switch over WebSocket:
 
 ```bash
@@ -193,5 +198,5 @@ For multi-feed agents, run each stream in a background process and merge events.
 
 - WebSocket order mutations are flagged as dangerous. Require human approval.
 - Never treat NDJSON stream output as a single JSON document.
-- Handle stream disconnects gracefully. Spot `kraken ws` streams reconnect with paced exponential backoff until interrupted, and print a `"type":"reconnected"` line before the fresh snapshot. `kraken futures ws` streams print no such line and exit with a `websocket` error after 12 reconnects in a row that never stay up for 30 seconds.
+- Handle stream disconnects gracefully. Spot `kraken ws` streams reconnect with paced exponential backoff, up to 12 times in a row without a stable 60-second session (then they exit with an error), and print a `"type":"reconnected"` line before the fresh snapshot. `kraken futures ws` streams print no such line and exit with a `websocket` error after 12 reconnects in a row that never stay up for 30 seconds. A live `kraken session start` whose stream gave up ends aborted. Outside a lab plan, `kraken session stop` seals it, with the stop time as the window end, not the give-up time. In a paper workspace, a session started with `--experiment` is refused instead, so a crashed run never counts as evidence: start a fresh run. On the real account or a live workspace it still stops, to reconcile the venue's fills.
 - If you hit a mismatch between what you are trying to do and the CLI's interface or responses — including a mismatch between this skill and the installed CLI version's contract — feel free to submit feedback with `kraken feedback`.

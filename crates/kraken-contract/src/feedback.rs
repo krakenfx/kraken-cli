@@ -43,7 +43,7 @@ pub struct Feedback {
     #[arg(value_enum)]
     pub feedback_type: FeedbackType,
 
-    /// Inline feedback body (mutually exclusive with --input-file).
+    /// Inline feedback body.
     #[arg(
         long,
         required_unless_present = "input_file",
@@ -58,6 +58,8 @@ pub struct Feedback {
         required_unless_present = "input_string",
         conflicts_with = "input_string"
     )]
+    // Command line only: a tool call must not pick a local file to upload.
+    #[serde(skip)]
     pub input_file: Option<PathBuf>,
 
     /// Optional LLM / agent model identity (e.g. claude-opus-4, gpt-5).
@@ -65,25 +67,44 @@ pub struct Feedback {
     pub llm_model: Option<String>,
 }
 
-pub const LONG_ABOUT: &str = "\
+/// The most a feedback body may carry, in UTF-8 bytes after trimming.
+pub const MAX_BODY_BYTES: usize = 8192;
+
+/// The tool description, built here because a doc comment cannot name
+/// [`MAX_BODY_BYTES`].
+pub(crate) fn description() -> String {
+    format!(
+        "Submit product feedback (feature request, friction, or bug).\n\nSent to Kraken over \
+         HTTPS. The body comes from `--input-string` (or, on the command line only, \
+         `--input-file`) and is capped at {MAX_BODY_BYTES} UTF-8 bytes."
+    )
+}
+
+/// `kraken feedback --help`: the structure recommendations a tool call's
+/// description does not pay for.
+pub(crate) fn long_about() -> String {
+    format!(
+        "\
 Submit product feedback so we can continuously improve kraken-cli and adapt it to what users and \
-                              agents need.
+         agents need.
 
 Submitting uploads the feedback text (and metadata such as CLI version, instance id, and optional \
-                              --llm-model) to Kraken over HTTPS. Do not include API keys, \
-                              secrets, passwords, or personal data in the body.
+         --llm-model) to Kraken over HTTPS. Do not include API keys, secrets, passwords, or \
+         personal data in the body.
 
 Types (soft recommendations for the body; only a string is required):
   feature-request  Desired outcome, why it matters, and any current workaround.
   friction         What you tried, what felt wrong, and expected vs actual.
   bug              Description, steps to reproduce, and versions (CLI via `kraken --version`, OS, \
-                              skill name/version if relevant). Prefer --llm-model for the model \
-                              identity instead of burying it only in the body.
+         skill name/version if relevant). Prefer --llm-model for the model identity instead of \
+         burying it only in the body.
 
 Examples:
   kraken feedback bug --input-string \"order buy rejected with unclear error\" -o json
   kraken feedback friction --input-file ./notes.txt --llm-model claude-opus-4 -o json
 
-The body must be non-empty after trim and at most 8192 UTF-8 bytes. A failed upload fails the \
-                              command.
-";
+The body must be non-empty after trim and at most {MAX_BODY_BYTES} UTF-8 bytes. A failed upload \
+         fails the command.
+"
+    )
+}

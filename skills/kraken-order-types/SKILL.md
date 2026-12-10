@@ -3,6 +3,7 @@ name: kraken-order-types
 version: 1.0.0
 description: "Complete reference for all spot and futures order types and modifiers."
 metadata:
+  kraken_cli_version: "0.6.0"
   openclaw:
     category: "finance"
   requires:
@@ -10,6 +11,8 @@ metadata:
 ---
 
 # kraken-order-types
+
+Once per session for each distinct `metadata.kraken_cli_version`, pass this skill's stamp to `kraken whats-new --skill-cli-version <version>` or to `kraken_whats_new` as `skill_cli_version`. If the option is unavailable, compare the stamp with `kraken --version` or MCP `serverInfo.version`.
 
 Use this skill for:
 - choosing the right order type for a given scenario
@@ -83,6 +86,10 @@ Trailing stop that triggers a limit order instead of market.
 ```bash
 kraken order sell BTCUSD 0.001 --type trailing-stop-limit --price +500 --price2=-100 -o json 2>/dev/null
 ```
+
+### Resting Stops in Order Reads
+
+In `open-orders`, `closed-orders`, and `query-orders`, `order_type` (the Type column in a table) identifies the order type. For a resting stop-loss or take-profit, the trigger is in `descr.price`. For the two-price variants, the resulting limit is in `descr.price2`. `stopprice` and `limitprice` can be zero before the trigger fires. A trailing stop reports signed offsets in `descr.price` and `descr.price2`; its current trigger and limit are in `stopprice` and `limitprice`.
 
 ## Spot Order Modifiers
 

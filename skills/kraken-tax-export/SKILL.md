@@ -3,6 +3,7 @@ name: kraken-tax-export
 version: 1.0.0
 description: "Export trade history, ledgers, and cost basis data for tax reporting."
 metadata:
+  kraken_cli_version: "0.6.0"
   openclaw:
     category: "finance"
   requires:
@@ -11,6 +12,8 @@ metadata:
 ---
 
 # kraken-tax-export
+
+Once per session for each distinct `metadata.kraken_cli_version`, pass this skill's stamp to `kraken whats-new --skill-cli-version <version>` or to `kraken_whats_new` as `skill_cli_version`. If the option is unavailable, compare the stamp with `kraken --version` or MCP `serverInfo.version`.
 
 Use this skill for:
 - exporting trades and ledgers for tax preparation
@@ -107,7 +110,7 @@ kraken ledgers --type staking --start 1704067200 --end 1735689600 -o json 2>/dev
 
 ## Hard Rules
 
-- Requesting and reading exports is read-only, but `export-retrieve` (writes to disk) and `export-delete` (irreversible) are flagged dangerous. Never delete a report without explicit human approval.
+- Checking export status is read-only, but `export-report` (queues an export on the account), `export-retrieve` (writes to disk) and `export-delete` (irreversible) are flagged dangerous. Never request or delete a report without explicit human approval.
 - Verify export completeness by checking trade counts against `trades-history` totals.
 - Keep exports secure; they contain full trading history.
 - Futures and spot exports are separate; ensure both are included.

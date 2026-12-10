@@ -1,14 +1,16 @@
 //! `kraken record`.
 
 use crate::{
-    subscription::{CHANNEL_OPTIONS_NOTE, SubscriptionOptions},
+    subscription::{
+        RECORDING_OPTIONS_NOTE, RecordableChannels, SubscriptionOptions, recording_help,
+    },
     value_types::SinkTarget,
 };
 use clap::Args;
 use kraken_core::SubscribableChannel;
 
 #[derive(Debug, Args, serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
-#[command(after_help = CHANNEL_OPTIONS_NOTE)]
+#[command(after_help = RECORDING_OPTIONS_NOTE, mut_args(recording_help))]
 pub struct RecordCommand {
     /// Comma-separated trading pairs to record (e.g. BTC/USD,ETH/USD);
     /// repeatable.
@@ -16,7 +18,7 @@ pub struct RecordCommand {
     #[serde(default)]
     pub symbols: Vec<String>,
     /// Comma-separated channels to capture (e.g. trades,book,ohlc); repeatable.
-    #[arg(long, value_delimiter = ',', ignore_case = true)]
+    #[arg(long, value_delimiter = ',', ignore_case = true, value_parser = RecordableChannels)]
     #[serde(default)]
     pub channels: Vec<SubscribableChannel>,
     /// Per-channel subscribe options, shared with `kraken streamd`.

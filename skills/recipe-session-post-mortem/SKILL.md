@@ -3,6 +3,7 @@ name: recipe-session-post-mortem
 version: 1.0.0
 description: "Narrate a recorded session's post-mortem: replay the window, explain the P&L decomposition in plain terms, and deliver a presentation-ready summary."
 metadata:
+  kraken_cli_version: "0.6.0"
   openclaw:
     category: "recipe"
     domain: "sessions"
@@ -12,6 +13,8 @@ metadata:
 ---
 
 # Session Post-Mortem
+
+Once per session for each distinct `metadata.kraken_cli_version`, pass this skill's stamp to `kraken whats-new --skill-cli-version <version>` or to `kraken_whats_new` as `skill_cli_version`. If the option is unavailable, compare the stamp with `kraken --version` or MCP `serverInfo.version`.
 
 > **PREREQUISITE:** Load `kraken-playground` to understand what a session is and where it lives.
 
@@ -39,9 +42,9 @@ One JSON object. The parts that drive the narrative:
 - `anchor`: `starting_balance`, `final_value`, `total_pnl`, `currency` — the headline numbers.
 - `components[]`: the waterfall. Each entry has `kind`, `amount`, and a ready-made plain-terms `explanation`:
   - `price_movement` — position changes valued at mid-market, before any costs
-  - `fees` — what the fee rate took across all fills
-  - `spread` — the half-spread paid by market fills (and limit-fill timing)
-  - `slippage` — simulated slippage on market fills
+  - `fees` — what the maker and taker rates took across all fills
+  - `spread` — the half-spread paid by taker fills (and resting limit-fill timing)
+  - `slippage` — simulated slippage on taker fills
   - `residual` — the reconciliation gap; **components + residual always sum to `total_pnl`**
 - `trades[]`: per-fill attribution (`side`, `volume`, `price`, `notional`, `fees`, `spread`, `price_movement`) **plus the recorded `reason`** — the agent's own words for why it traded.
 - `window.symbols[]`: what the market did (`first_mid`, `last_mid`, `move_pct`, `avg_spread`, `frames`).

@@ -24,9 +24,11 @@ if kraken workspace show -o json >/dev/null 2>&1; then
   # --yes: the reset only touches this script's own paper workspace.
   kraken paper reset --balance "$INITIAL_BALANCE" --yes -o json 2>/dev/null | jq '.'
 else
-  kraken paper init --balance "$INITIAL_BALANCE" -o json 2>/dev/null | jq '.'
+  kraken paper init --fee-rate "${PAPER_FEE_RATE:?set the flat fee fraction to simulate}" --balance "$INITIAL_BALANCE" -o json 2>/dev/null | jq '.'
 fi
-FEE_RATE=$(kraken workspace show -o json 2>/dev/null | jq -r '.fee_rate')
+# The legs are market buys, so they pay the workspace's taker rate.
+FEE_RATE=$(kraken workspace show -o json 2>/dev/null | jq -r '.taker_fee_rate // empty')
+[ -n "$FEE_RATE" ] || { echo "Error: Could not read the paper taker rate." && exit 1; }
 echo ""
 
 # Market buys fill at the ask, so size the legs on it.
@@ -47,9 +49,10 @@ INVESTABLE=$(echo "scale=2; $INITIAL_BALANCE * (100 - $CASH_BUFFER_PCT) / 100" |
 BTC_ALLOC=$(echo "scale=2; $INVESTABLE * $TARGET_BTC / 100" | bc -l)
 ETH_ALLOC=$(echo "scale=2; $INVESTABLE * $TARGET_ETH / 100" | bc -l)
 SOL_ALLOC=$(echo "scale=2; $INVESTABLE * $TARGET_SOL / 100" | bc -l)
-BTC_VOL=$(echo "scale=6; $BTC_ALLOC / ($BTC_PRICE * (1 + $FEE_RATE))" | bc -l)
-ETH_VOL=$(echo "scale=6; $ETH_ALLOC / ($ETH_PRICE * (1 + $FEE_RATE))" | bc -l)
-SOL_VOL=$(echo "scale=6; $SOL_ALLOC / ($SOL_PRICE * (1 + $FEE_RATE))" | bc -l)
+# bc prints .074805; printf adds the leading zero an amount needs.
+BTC_VOL=$(LC_ALL=C printf '%.6f' "$(echo "scale=6; $BTC_ALLOC / ($BTC_PRICE * (1 + $FEE_RATE))" | bc -l)")
+ETH_VOL=$(LC_ALL=C printf '%.6f' "$(echo "scale=6; $ETH_ALLOC / ($ETH_PRICE * (1 + $FEE_RATE))" | bc -l)")
+SOL_VOL=$(LC_ALL=C printf '%.6f' "$(echo "scale=6; $SOL_ALLOC / ($SOL_PRICE * (1 + $FEE_RATE))" | bc -l)")
 echo "  BTC: \$$BTC_ALLOC -> ${BTC_VOL} BTC"
 echo "  ETH: \$$ETH_ALLOC -> ${ETH_VOL} ETH"
 echo "  SOL: \$$SOL_ALLOC -> ${SOL_VOL} SOL"

@@ -4,8 +4,10 @@
 //! manageable through the standard command surface.
 
 use super::Execute;
-use crate::{cli::AppContext, errors::Result, output::CommandOutput};
-use kraken_contract::playground::PlaygroundCommand;
+use crate::{cli::AppContext, errors::Result, logging::HANDOFF_TARGET, output::CommandOutput};
+use kraken_contract::{
+    command::Command, playground::PlaygroundCommand, session::SessionCommand, value_types::CliWire,
+};
 use rust_decimal::Decimal;
 use rust_decimal_macros::dec;
 
@@ -28,36 +30,36 @@ impl Execute for PlaygroundCommand {
     }
 }
 
-/// Provision-or-reuse the demo workspace, say how to watch, and start the
-/// demo session in it. Composes existing seams only: no new state, no engine.
+/// Run in the user's prepared demo workspace so its fee model is explicit.
 pub(crate) async fn demo(args: &PlaygroundCommand, ctx: &AppContext) -> Result<()> {
     let name: kraken_workspace::WorkspaceName = PLAYGROUND_WORKSPACE.parse()?;
-    super::workspace::provision_paper_workspace(
-        ctx,
-        &name,
-        PLAYGROUND_CAPITAL,
-        PLAYGROUND_CURRENCY,
-    )?;
+    super::workspace::require_paper_workspace(ctx, &name, PLAYGROUND_CAPITAL, PLAYGROUND_CURRENCY)?;
 
-    // The demo's guidance goes to stderr — stdout carries the session's own
+    // The demo's guidance is a stderr log event — stdout carries the session's own
     // machine-parseable stream: the lifecycle lines (session_started /
     // session_stopped) and the live tape echo between them. The trade example
     // names the first recorded symbol: a fill on an unrecorded pair would
     // leave the window without marks to score it by.
     let symbol = args.symbols.first().map_or("BTC/USD", String::as_str);
-    eprintln!("watch it:   export KRAKEN_WORKSPACE={PLAYGROUND_WORKSPACE}");
-    eprintln!("            kraken session show       # window, status, valuation");
-    eprintln!("            kraken workspace status   # the account itself");
-    eprintln!("trade it:   kraken order buy {symbol} 0.001 --type market --reason \"...\"");
-    eprintln!("stop early: kraken session stop");
+    tracing::info!(
+        target: HANDOFF_TARGET,
+        workspace = PLAYGROUND_WORKSPACE,
+        watch = super::recipe::WATCH_HINT,
+        status = super::recipe::STATUS_HINT,
+        trade = %format_args!("kraken order buy {symbol} 0.001 --type market --reason \"...\""),
+        stop = super::recipe::STOP_HINT,
+        "playground handoff: set KRAKEN_WORKSPACE to the workspace to watch or trade the session"
+    );
 
     let start = kraken_contract::session::Start::demo(
         args.symbols.clone(),
-        args.template.clone(),
+        args.template.as_wire(),
         args.window.clone(),
     );
     // The demo threads its workspace explicitly — no env required — by
     // rescoping the context exactly like a `--workspace playground` line.
-    let scoped = ctx.rescope(Some(PLAYGROUND_WORKSPACE.to_string()));
-    super::session::start(&start, &scoped).await
+    let scoped = ctx.rescoped(Some(PLAYGROUND_WORKSPACE.to_string()));
+    super::executor::admit_composed(&scoped, Command::Session(SessionCommand::Start(start)))
+        .await?;
+    Ok(())
 }

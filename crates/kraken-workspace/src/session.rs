@@ -2,21 +2,27 @@
 //! a workspace or the config root for the real account. The artifact itself
 //! (layout, `session.json`, the windowed reader) lives in
 //! `kraken_session::run`; here is what the artifact cannot know: how ordinals
-//! allocate, what a session ref resolves to, which run is active, and the pure
-//! reconciliation core that heals a live journal from venue history.
+//! allocate, what a session ref resolves to, which run is active, and the
+//! reconciliation that heals a live journal from venue history.
 
-use crate::{Result, WorkspaceError};
+use crate::{Result, WorkspaceError, ledger::Heal};
 use chrono::{DateTime, Utc};
 use kraken_core::OrderSide;
-use kraken_paper::{BALANCE_DUST, PaperTrade};
+use kraken_paper::{
+    FillId, OrderId,
+    spot::{
+        AccountEvent, BALANCE_DUST, PaperOrder, PaperTrade, VenueSnapshot, account::PaperAccount,
+    },
+};
 use kraken_session::{
     manifest::SessionManifest,
     session::{parse_ordinal, session_dir, session_file_path, sessions_root},
 };
+use kraken_types::{SymbolError, VenuePair};
 use rust_decimal::Decimal;
 use serde::Serialize;
 use std::{
-    collections::{BTreeMap, HashMap, HashSet},
+    collections::{BTreeMap, BTreeSet, HashSet},
     fmt,
     path::Path,
     str::FromStr,
@@ -91,7 +97,7 @@ pub enum SessionStatus {
     /// Window closed by `session stop`.
     Stopped,
     /// Window open but no recorder holds the tape — a crash or kill. Never
-    /// blocks the next `run start`.
+    /// blocks the next `session start`.
     Aborted,
     /// An unreadable `session.json`; described, never dropped from the listing.
     Damaged,
@@ -118,7 +124,7 @@ pub struct SessionRecord {
 ///
 /// Caller contract: hold the scope journal's writer lock (the open
 /// `PaperAccount`) across allocate → provision → start-marker append. That
-/// lock is what serializes two concurrent `run start`s — this function only
+/// lock is what serializes two concurrent `session start`s — this function only
 /// scans.
 pub fn allocate(scope: &Path, label: Option<&str>) -> Result<SessionId> {
     if let Some((active, _)) = active(scope)? {
@@ -272,6 +278,19 @@ fn status_of(scope: &Path, run: SessionId, manifest: &SessionManifest) -> Sessio
     }
 }
 
+/// True when a window anchored at or before `live_since` held simulated
+/// fills. Anchor on its end, or its start if never sealed: promotion refuses
+/// only recording sessions, so an unsealed earlier window is a paper run.
+pub fn predates_live(
+    window_anchor: Option<DateTime<Utc>>,
+    live_since: Option<DateTime<Utc>>,
+) -> bool {
+    match (window_anchor, live_since) {
+        (Some(anchor), Some(live)) => anchor <= live,
+        _ => false,
+    }
+}
+
 /// One venue trade as `session stop` reconciliation consumes it — parsed by the
 /// binary from `TradesHistory`, joined here by txid.
 #[derive(Debug, Clone)]
@@ -290,15 +309,180 @@ pub struct VenueFill {
     pub time: DateTime<Utc>,
 }
 
-/// The venue fills the journal has not seen: keyed on venue txid ==
-/// `PaperTrade.id`, so appending the result and reconciling again yields
-/// nothing — a second `session stop` appends nothing.
-pub fn missing_fills<'v>(known: &[PaperTrade], venue: &'v [VenueFill]) -> Vec<&'v VenueFill> {
+/// The instants a session window covers, both ends included: its start and
+/// stop markers are stamped at them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FillWindow {
+    pub from: DateTime<Utc>,
+    pub to: DateTime<Utc>,
+}
+
+impl FillWindow {
+    pub fn contains(&self, at: DateTime<Utc>) -> bool {
+        self.from <= at && at <= self.to
+    }
+}
+
+/// The venue fills inside `window` the journal has not seen, keyed on venue
+/// txid == `PaperTrade.id` so a second `session stop` appends nothing. Kraken
+/// bounds its history in whole seconds, so `venue` may hold fills outside it.
+pub fn missing_fills<'v>(
+    known: &[PaperTrade],
+    venue: &'v [VenueFill],
+    window: FillWindow,
+) -> Vec<&'v VenueFill> {
     let seen: HashSet<&str> = known.iter().map(|t| t.id.as_str()).collect();
     venue
         .iter()
-        .filter(|fill| !seen.contains(fill.txid.as_str()))
+        .filter(|fill| window.contains(fill.time) && !seen.contains(fill.txid.as_str()))
         .collect()
+}
+
+/// Append the venue fills inside `window` the journal has not seen, at their
+/// venue instants, then adopt the venue's balances as one `Reconciled`
+/// snapshot at the window's end. One durable batch.
+pub fn heal_window(
+    account: &mut PaperAccount,
+    fills: &[VenueFill],
+    snapshot: VenueSnapshot,
+    window: FillWindow,
+) -> Result<()> {
+    let known = account.state()?.filled_trades();
+    let mut records = Vec::new();
+    for fill in missing_fills(known, fills, window) {
+        let trade = match PaperTrade::try_from(fill) {
+            Ok(trade) => trade,
+            Err(err) => {
+                tracing::warn!(txid = %fill.txid, pair = %fill.pair, %err, "venue fill not mappable; left visible in drift");
+                continue;
+            }
+        };
+        records.extend(account.stamp_at(vec![AccountEvent::OrderFilled { trade }], fill.time));
+    }
+    // `Reconciled` adopts the balances wholesale, so an incomplete snapshot
+    // would durably close the window at near-zero equity. Recovered fills stay
+    // (additive, idempotent); the balance truth waits for a reachable venue.
+    if snapshot.complete {
+        records.extend(account.stamp_at(vec![AccountEvent::Reconciled(snapshot)], window.to));
+    }
+    Ok(account.append(&records)?)
+}
+
+/// A venue fill in the journal's trade shape, joined by txid like the mirror's
+/// submissions: `id` = venue trade txid, `order_id` = order txid.
+impl TryFrom<&VenueFill> for PaperTrade {
+    type Error = SymbolError;
+
+    fn try_from(fill: &VenueFill) -> std::result::Result<Self, SymbolError> {
+        let pair: VenuePair = fill.pair.parse()?;
+        let symbol = pair.symbol();
+        Ok(Self {
+            id: FillId::from(fill.txid.as_str()),
+            order_id: OrderId::from(fill.order_txid.as_str()),
+            pair: pair.venue().to_owned(),
+            base: symbol.base().to_owned(),
+            quote: symbol.quote().to_owned(),
+            side: fill.side,
+            volume: fill.volume,
+            price: fill.price,
+            fee: fill.fee,
+            cost: fill.cost,
+            filled_at: fill.time,
+            reference_quote: None,
+            order_type: None,
+        })
+    }
+}
+
+/// One venue order as a live workspace's fold reads it — parsed by the binary
+/// from `QueryOrders`, joined by txid like [`VenueFill`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct VenueOrder {
+    pub progress: OrderProgress,
+    pub volume_executed: Decimal,
+    pub cost: Decimal,
+    pub fee: Decimal,
+    /// The average fill price; Kraken reports 0 while nothing has filled.
+    pub price: Decimal,
+}
+
+/// The ledger event a closed venue order implies, and the instant to stamp it.
+#[derive(Debug, Clone)]
+pub struct VenueOutcome {
+    pub event: AccountEvent,
+    /// The venue's close instant, or the fold's wall clock when it named none.
+    pub closed_at: DateTime<Utc>,
+}
+
+impl Heal {
+    /// For a terminal order with executed volume, [`Heal::TradeHistory`]
+    /// releases its reservation and [`Heal::TxidFold`] books its aggregate
+    /// fill.
+    pub fn order_outcome(self, order: &PaperOrder, state: &VenueOrder) -> Option<VenueOutcome> {
+        let OrderProgress::Done { closed_at } = state.progress else {
+            return None;
+        };
+        // A negative execution is malformed evidence for either a fill or a
+        // cancellation.
+        if state.volume_executed < Decimal::ZERO {
+            return None;
+        }
+        let closed_at = closed_at.unwrap_or_else(Utc::now);
+        let event = if state.volume_executed > Decimal::ZERO {
+            match self {
+                Self::TradeHistory => AccountEvent::OrderReservationReleased {
+                    order_id: order.id.clone(),
+                },
+                Self::TxidFold => AccountEvent::OrderFilled {
+                    trade: state.fill_of(order, closed_at),
+                },
+            }
+        } else {
+            AccountEvent::OrderCancelled {
+                order: order.clone(),
+            }
+        };
+        Some(VenueOutcome { event, closed_at })
+    }
+}
+
+impl VenueOrder {
+    fn fill_of(&self, order: &PaperOrder, closed_at: DateTime<Utc>) -> PaperTrade {
+        let executed = self.volume_executed;
+        // Kraken reports `price` as the average fill price on a closed order;
+        // fall back to cost/volume, then to the order's own limit.
+        let price = Some(self.price)
+            .filter(|p| *p > Decimal::ZERO)
+            .or_else(|| self.cost.checked_div(executed))
+            .unwrap_or(order.price);
+        PaperTrade {
+            id: FillId::from(format!("{}:fill", order.id)),
+            order_id: order.id.clone(),
+            pair: order.pair.clone(),
+            base: order.base.clone(),
+            quote: order.quote_asset().to_owned(),
+            side: order.side,
+            volume: executed,
+            price,
+            fee: self.fee,
+            cost: self.cost,
+            filled_at: closed_at,
+            // A venue fill has no local top-of-book observation behind it.
+            reference_quote: None,
+            order_type: None,
+        }
+    }
+}
+
+/// Whether the venue may still execute an order.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OrderProgress {
+    Working,
+    /// Closed, cancelled or expired: the venue reports nothing further.
+    /// `closed_at` is `None` when it named no close time.
+    Done {
+        closed_at: Option<DateTime<Utc>>,
+    },
 }
 
 /// One asset whose folded balance disagrees with the venue beyond dust.
@@ -314,12 +498,10 @@ pub struct DriftLine {
 /// Folded state vs a venue snapshot, both sides' assets, dust-tolerant so
 /// float-era residue never reads as drift.
 pub fn drift(
-    local: &HashMap<String, Decimal>,
+    local: &BTreeMap<String, Decimal>,
     venue: &BTreeMap<String, Decimal>,
 ) -> Vec<DriftLine> {
-    let mut assets: Vec<&String> = local.keys().chain(venue.keys()).collect();
-    assets.sort();
-    assets.dedup();
+    let assets: BTreeSet<&String> = local.keys().chain(venue.keys()).collect();
     assets
         .into_iter()
         .filter_map(|asset| {
@@ -440,9 +622,20 @@ mod tests {
     }
 
     #[test]
-    fn reconcile_twice_appends_nothing() {
-        let venue = vec![VenueFill {
-            txid: "TVENUE-1".to_string(),
+    fn a_window_ending_at_promotion_is_paper_era_and_one_after_is_live() {
+        let promoted: DateTime<Utc> = "2026-01-01T12:00:00Z".parse().unwrap();
+        let after: DateTime<Utc> = "2026-01-01T12:00:01Z".parse().unwrap();
+        assert!(predates_live(Some(promoted), Some(promoted)));
+        assert!(!predates_live(Some(after), Some(promoted)));
+        assert!(
+            !predates_live(Some(promoted), None),
+            "a scope never promoted has no paper era"
+        );
+    }
+
+    fn venue_fill(txid: &str, time: &str) -> VenueFill {
+        VenueFill {
+            txid: txid.to_string(),
             order_txid: "OVENUE-1".to_string(),
             pair: "BTCUSD".to_string(),
             side: OrderSide::Buy,
@@ -450,15 +643,27 @@ mod tests {
             price: dec!(50_000),
             fee: dec!(13),
             cost: dec!(5_000),
-            time: "2026-01-01T00:30:00Z".parse().unwrap(),
-        }];
-        assert_eq!(missing_fills(&[], &venue).len(), 1);
+            time: time.parse().unwrap(),
+        }
+    }
+
+    fn the_hour() -> FillWindow {
+        FillWindow {
+            from: "2026-01-01T00:00:00Z".parse().unwrap(),
+            to: "2026-01-01T01:00:00Z".parse().unwrap(),
+        }
+    }
+
+    #[test]
+    fn reconcile_twice_appends_nothing() {
+        let venue = vec![venue_fill("TVENUE-1", "2026-01-01T00:30:00Z")];
+        assert_eq!(missing_fills(&[], &venue, the_hour()).len(), 1);
 
         // After the first reconcile the fill is on the journal under the
         // venue txid — the second pass must see nothing.
         let folded = vec![PaperTrade {
-            id: "TVENUE-1".to_string(),
-            order_id: "OVENUE-1".to_string(),
+            id: kraken_paper::FillId::from("TVENUE-1"),
+            order_id: kraken_paper::OrderId::from("OVENUE-1"),
             pair: "BTCUSD".to_string(),
             base: "BTC".to_string(),
             quote: "USD".to_string(),
@@ -469,13 +674,201 @@ mod tests {
             cost: dec!(5_000),
             filled_at: "2026-01-01T00:30:00Z".parse().unwrap(),
             reference_quote: None,
+            order_type: None,
         }];
-        assert!(missing_fills(&folded, &venue).is_empty());
+        assert!(missing_fills(&folded, &venue, the_hour()).is_empty());
+    }
+
+    /// Regression: whole-second history bounds let a fill half a second after
+    /// the stop into the window.
+    #[test]
+    fn a_fill_half_a_second_past_the_window_is_not_the_sessions() {
+        let venue = [
+            venue_fill("TAT-START", "2026-01-01T00:00:00Z"),
+            venue_fill("TAT-END", "2026-01-01T01:00:00Z"),
+            venue_fill("TBEFORE", "2025-12-31T23:59:59.500Z"),
+            venue_fill("TAFTER", "2026-01-01T01:00:00.500Z"),
+        ];
+        let inside: Vec<&str> = missing_fills(&[], &venue, the_hour())
+            .iter()
+            .map(|fill| fill.txid.as_str())
+            .collect();
+        assert_eq!(inside, ["TAT-START", "TAT-END"]);
+    }
+
+    /// A venue order as QueryOrders answers it, closed at no named time.
+    fn done(volume_executed: Decimal, cost: Decimal, fee: Decimal, price: Decimal) -> VenueOrder {
+        VenueOrder {
+            progress: OrderProgress::Done { closed_at: None },
+            volume_executed,
+            cost,
+            fee,
+            price,
+        }
+    }
+
+    fn mirrored_order() -> PaperOrder {
+        PaperOrder::observed(
+            OrderId::from("OTXID-000000-0001"),
+            OrderSide::Sell,
+            &"BTC/USD".parse().unwrap(),
+            kraken_paper::spot::PaperOrderType::Limit,
+            dec!(0.25),
+            Some(dec!(64000)),
+            Utc::now(),
+        )
+    }
+
+    fn fill_of(outcome: Option<VenueOutcome>) -> PaperTrade {
+        match outcome.map(|outcome| outcome.event) {
+            Some(AccountEvent::OrderFilled { trade }) => trade,
+            other => panic!("a closed order with executed volume is a fill: {other:?}"),
+        }
+    }
+
+    /// A closed order with executed volume becomes a real fill at the venue's
+    /// own price and fee — not the limit price the CLI asked for.
+    #[test]
+    fn a_closed_order_folds_the_venue_price_and_fee() {
+        let state = done(dec!(0.25), dec!(16000.0), dec!(41.60), dec!(64001.5));
+        let trade = fill_of(Heal::TxidFold.order_outcome(&mirrored_order(), &state));
+        assert_eq!(trade.price, dec!(64001.5));
+        assert_eq!(trade.fee, dec!(41.60));
+        assert_eq!(trade.volume, dec!(0.25));
+        assert!(
+            trade.reference_quote.is_none(),
+            "a venue fill has no local quote behind it"
+        );
+    }
+
+    #[test]
+    fn a_legacy_retail_sell_credits_the_mirrors_usd_balance() {
+        let order = PaperOrder {
+            pair: "XBTUSD:BTNL".to_owned(),
+            quote: "USD:BTNL".to_owned(),
+            ..mirrored_order()
+        };
+        let mut mirror = kraken_paper::spot::PaperState::default();
+        mirror.apply(&AccountEvent::Attached(VenueSnapshot {
+            balances: BTreeMap::from([("BTC".to_owned(), order.volume)]),
+            complete: true,
+            anchor: None,
+        }));
+        let state = done(dec!(0.25), dec!(16000), dec!(40), dec!(64000));
+        let trade = fill_of(Heal::TxidFold.order_outcome(&order, &state));
+        assert_eq!(trade.quote, "USD");
+        mirror.apply(&AccountEvent::OrderSubmitted { order });
+        mirror.apply(&AccountEvent::OrderFilled { trade });
+        assert_eq!(mirror.balance("USD"), dec!(15960));
+        assert!(!mirror.balances().contains_key("USD:BTNL"));
+    }
+
+    /// The common partial case: a limit partly fills, the rest is cancelled.
+    /// Kraken reports `canceled` with `vol_exec` set, and the executed part is
+    /// a real execution that must reach the ledger.
+    #[test]
+    fn a_cancelled_order_that_partly_filled_still_records_the_fill() {
+        let state = done(dec!(0.10), dec!(6400.0), dec!(16.64), dec!(64000));
+        let trade = fill_of(Heal::TxidFold.order_outcome(&mirrored_order(), &state));
+        assert_eq!(
+            trade.volume,
+            dec!(0.10),
+            "the executed amount, not the order's"
+        );
+        assert_eq!(trade.cost, dec!(6400.0));
+        assert_eq!(trade.fee, dec!(16.64));
+    }
+
+    /// Closed with nothing executed is a completed cancel, not a zero fill.
+    #[test]
+    fn a_closed_order_with_no_execution_is_a_cancel() {
+        let state = done(dec!(0), dec!(0), dec!(0), dec!(0));
+        for heal in [Heal::TradeHistory, Heal::TxidFold] {
+            assert!(matches!(
+                heal.order_outcome(&mirrored_order(), &state)
+                    .map(|outcome| outcome.event),
+                Some(AccountEvent::OrderCancelled { .. })
+            ));
+        }
+    }
+
+    #[test]
+    fn invalid_executed_volume_cannot_release_a_reservation() {
+        let state = done(dec!(-1), dec!(0), dec!(0), dec!(0));
+        for heal in [Heal::TradeHistory, Heal::TxidFold] {
+            assert!(
+                heal.order_outcome(&mirrored_order(), &state).is_none(),
+                "{heal:?}"
+            );
+        }
+    }
+
+    /// A fold long after execution must carry the venue's close time, not the
+    /// fold's wall clock — the timeline orders records by their stamp.
+    #[test]
+    fn a_folded_outcome_is_stamped_at_the_venue_close_time() {
+        let expected = DateTime::from_timestamp(1754560000, 250_000_000).unwrap();
+        let state = VenueOrder {
+            progress: OrderProgress::Done {
+                closed_at: Some(expected),
+            },
+            ..done(dec!(0.25), dec!(16000.0), dec!(41.60), dec!(64001.5))
+        };
+        let outcome = Heal::TxidFold.order_outcome(&mirrored_order(), &state);
+        assert_eq!(outcome.as_ref().map(|o| o.closed_at), Some(expected));
+        assert_eq!(
+            fill_of(outcome).filled_at,
+            expected,
+            "the trade carries the same instant"
+        );
+    }
+
+    /// A partial fill stays open: recording the whole volume would overstate
+    /// the position, and the ledger has no partial-fill event.
+    #[test]
+    fn a_partially_filled_order_stays_open() {
+        let state = VenueOrder {
+            progress: OrderProgress::Working,
+            ..done(dec!(0.10), dec!(6400.0), dec!(16.64), dec!(64000))
+        };
+        for heal in [Heal::TradeHistory, Heal::TxidFold] {
+            assert!(heal.order_outcome(&mirrored_order(), &state).is_none());
+        }
+    }
+
+    /// Regression: an unreachable venue yields an empty `complete: false`
+    /// snapshot. The heal must not adopt it — doing so durably wipes the
+    /// master journal and closes `session stop` at near-zero equity.
+    #[test]
+    fn a_heal_keeps_balances_when_the_venue_snapshot_is_incomplete() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut account = PaperAccount::open_at(
+            dir.path().join("journal.jsonl"),
+            kraken_paper::spot::account::Origin::Cli,
+        )
+        .unwrap();
+        account
+            .fund(kraken_paper::spot::PaperConfig {
+                balance: dec!(10_000),
+                currency: "USD".to_string(),
+                fees: kraken_paper::spot::FeeRates::flat(kraken_paper::Rate::ZERO),
+                slippage_rate: kraken_paper::Rate::try_from(dec!(0)).unwrap(),
+            })
+            .unwrap();
+        let before = account.state().unwrap().balances().clone();
+
+        heal_window(&mut account, &[], VenueSnapshot::unread(), the_hour()).unwrap();
+
+        assert_eq!(
+            account.state().unwrap().balances(),
+            &before,
+            "an incomplete venue snapshot must never overwrite the journal balances"
+        );
     }
 
     #[test]
     fn drift_ignores_dust_and_reports_both_sides() {
-        let local: HashMap<String, Decimal> =
+        let local: BTreeMap<String, Decimal> =
             [("USD".to_string(), dec!(100)), ("BTC".to_string(), dec!(1))]
                 .into_iter()
                 .collect();

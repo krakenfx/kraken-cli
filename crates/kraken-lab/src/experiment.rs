@@ -354,6 +354,54 @@ mod tests {
         assert_eq!(plan.sealed_replay_hash("24h"), None);
     }
 
+    /// 0.5.x sealed a threshold as the float `5.0`. A `Decimal` read from that
+    /// text writes `5.0` again, so the old seal still verifies.
+    #[test]
+    fn a_spec_sealed_with_a_float_threshold_still_verifies() {
+        let canonical = r#"{"name":"legacy","hypothesis":"h","criteria":{"min_return_pct":5.0},"created_at":"2026-01-01T00:00:00Z"}"#;
+        let stored = format!(
+            r#"{{"name":"legacy","hypothesis":"h","criteria":{{"min_return_pct":5.0}},"created_at":"2026-01-01T00:00:00Z","frozen":"{}"}}"#,
+            sha256_hex(canonical.as_bytes())
+        );
+        let experiment: Experiment = serde_json::from_str(&stored).unwrap();
+        verify(&experiment, "legacy").unwrap();
+    }
+
+    #[test]
+    fn exact_threshold_hashes_pin_the_downgrade_boundary() {
+        for (threshold, legacy_threshold, expected_hash) in [
+            (
+                "5",
+                "5.0",
+                "sha256:5f9e06ebc6de5ead7bca69e138ea9f5e628754f3fd19f9ea3a391d925a9085dd",
+            ),
+            (
+                "1.50",
+                "1.5",
+                "sha256:843aef7e8bf32c7e1fe439e7187cf162cb117f94fc26bd70d9f4bc43a7b94e9f",
+            ),
+        ] {
+            let criteria = Criteria {
+                min_return_pct: Some(threshold.parse().unwrap()),
+                ..Criteria::default()
+            };
+            let created_at = "2026-01-01T00:00:00Z".parse().unwrap();
+            let view = SpecView {
+                name: "exact",
+                hypothesis: "h",
+                strategy: None,
+                criteria: &criteria,
+                created_at: &created_at,
+                session_plan: None,
+            };
+            assert_eq!(spec_hash(&view).unwrap(), expected_hash, "{threshold}");
+            let legacy = format!(
+                r#"{{"name":"exact","hypothesis":"h","criteria":{{"min_return_pct":{legacy_threshold}}},"created_at":"2026-01-01T00:00:00Z"}}"#
+            );
+            assert_ne!(expected_hash, sha256_hex(legacy.as_bytes()), "{threshold}");
+        }
+    }
+
     /// Golden hash pin: the canonical spec bytes are a contract — a serde
     /// rename, field reorder, or representation change breaks every frozen
     /// experiment on disk, and must fail here first.

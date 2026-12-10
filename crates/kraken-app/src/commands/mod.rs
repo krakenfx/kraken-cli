@@ -1,35 +1,31 @@
-//! The CLI command tree: [`Command`] composes the per-domain subcommand enums
-//! declared here. [`Execute`] is the work contract every leaf fulfils, and
-//! [`Admission`] is the only way to reach it — the gates live there, so no
-//! command can execute unjudged. The entry points live in [`executor`].
+//! The CLI command tree. Every leaf fulfils [`Execute`], reachable only through
+//! the entry points in [`executor`], which judge each invocation first.
 
 use crate::{cli::AppContext, errors::Result, output::CommandOutput};
 
-/// Uniform execution: each command resolves the resources it needs from the
-/// context (clients, credentials, OTP, force) and runs, returning structured
-/// output. Every enum-level impl comes from `delegate_execute!`, so the only
-/// hand-written code per command is its own work.
-///
-/// Consumes the command: leaves move their parsed args into request payloads,
-/// which a `&self` receiver would force to clone.
-///
-/// [`execute`](Self::execute) is the leaf hook, deliberately not the entry
-/// point: execution starts at [`Admission::admit`], which applies the gates
-/// first. A leaf calls another leaf's `execute` directly when it reuses that
-/// command's work (the `paper` aliases, `workspace report`), so one user
-/// invocation yields exactly one gate decision.
-///
-/// Crate-internal + static-dispatch only, so native `async fn` in a trait
-/// needs no `async-trait` crate.
+/// The leaf hook, not an entry point: the executor judges first. A leaf reuses
+/// another's `execute` only within its own scope, so an invocation gets one
+/// gate decision; work in another scope goes back through the executor.
 pub(crate) trait Execute {
     async fn execute(self, ctx: &AppContext) -> Result<CommandOutput>;
 
-    /// True for the commands that stream and render their own output, so their
-    /// [`CommandOutput`] is an empty receipt ([`CommandOutput::inline`]).
-    /// Asked *before* execution by the render-free MCP path, which has nowhere
-    /// to put a stream — hence a property of the command, not of its outcome.
+    /// A property of the invocation, not its outcome: the render-free MCP path
+    /// asks before execution, having nowhere to put a stream.
     fn renders_inline(&self) -> bool {
         false
+    }
+
+    /// True for an invocation that only asks the venue to check it, so it
+    /// moves nothing and the executor announces no real money.
+    fn validates_only(&self) -> bool {
+        false
+    }
+
+    /// Asked after the executor checks the leaf's key, so nobody confirms a
+    /// call that cannot be sent. A question that needs what the leaf learns
+    /// while running is the leaf's to ask.
+    fn confirmation(&self, _ctx: &AppContext) -> Result<Option<Confirmation>> {
+        Ok(None)
     }
 }
 
@@ -59,47 +55,29 @@ macro_rules! delegate_execute {
                     $(Self::$variant(cmd) => cmd.renders_inline(),)+
                 }
             }
+
+            fn validates_only(&self) -> bool {
+                match self {
+                    $(Self::$variant(cmd) => cmd.validates_only(),)+
+                }
+            }
+
+            fn confirmation(
+                &self,
+                ctx: &$crate::cli::AppContext,
+            ) -> $crate::errors::Result<Option<$crate::commands::Confirmation>> {
+                match self {
+                    $(Self::$variant(cmd) => cmd.confirmation(ctx),)+
+                }
+            }
         }
     };
 }
 
-/// The gates every command passes through, and the only entry into execution.
-///
-/// Implemented for [`Command`] alone, deliberately: a gate judges a whole
-/// invocation, so it needs the root's typed tree (`{"order":{"buy":…}}`), not
-/// the leaf fragment a defaulted [`Execute`] method would see. Leaves expose
-/// only [`Execute::execute`], so "gated" is not a rule callers must remember:
-/// it is the only shape the type system offers them.
-pub(crate) trait Admission: Sized {
-    /// Judge without running. Only the REPL calls this directly — it hosts the
-    /// command tree instead of living in it (see [`executor::dispatch`]), so it
-    /// needs the verdict without the execution.
-    async fn gate(&self, ctx: &AppContext) -> Result<()>;
-
-    async fn admit(self, ctx: &AppContext) -> Result<CommandOutput>;
-}
-
-impl Admission for Command {
-    async fn gate(&self, ctx: &AppContext) -> Result<()> {
-        workspace_guard::enforce(ctx, self)
-    }
-
-    async fn admit(self, ctx: &AppContext) -> Result<CommandOutput> {
-        self.gate(ctx).await?;
-        match self {
-            Command::Market(kraken_contract::market::MarketCommand::Ticker(ticker))
-                if ticker.watch.is_some() =>
-            {
-                market::watch(ticker, ctx).await?;
-                Ok(CommandOutput::inline())
-            }
-            cmd => cmd.execute(ctx).await,
-        }
-    }
-}
-
 pub(crate) mod account;
+mod attribution;
 pub(crate) mod auth;
+mod confirmation;
 pub(crate) mod domain_bridge;
 pub(crate) mod earn;
 mod executor;
@@ -116,11 +94,10 @@ pub(crate) mod order;
 pub(crate) mod paper;
 pub(crate) mod playground;
 pub(crate) mod plugin;
+mod receipt;
 pub(crate) mod recipe;
 pub(crate) mod record;
 pub(crate) mod replay;
-pub(crate) mod replay_venue;
-mod rest_bridge;
 pub(crate) mod session;
 pub(crate) mod setup;
 pub(crate) mod streamd;
@@ -128,6 +105,7 @@ mod streaming;
 pub(crate) mod subaccount;
 pub(crate) mod subscription;
 pub(crate) mod tape;
+mod whats_new;
 pub(crate) mod workspace;
 pub(crate) mod workspace_guard;
 pub(crate) mod ws;
@@ -137,37 +115,24 @@ mod rest_contract;
 #[cfg(test)]
 pub(crate) mod test_support;
 
+pub(crate) use self::confirmation::Confirmation;
 pub use self::{
     executor::{dispatch, execute_command, run},
-    workspace_guard::active_manifest,
+    workspace_guard::active_ledger,
 };
 pub(crate) use kraken_contract::command::Command;
 
 #[cfg(test)]
 mod tests {
-    use super::{Command, Execute};
-    use crate::cli::Cli;
+    use super::{
+        Command, Execute,
+        test_support::{admitted_at, offline_ctx},
+    };
+    use crate::{cli::Cli, errors::ErrorCategory};
     use clap::Parser;
-    use kraken_contract::tool::{CommandPath, Entry, Reach, Surface};
-
-    /// The gates live in [`Admission`], so the only way to reach a command's
-    /// work is through it. This pins the one thing the type system cannot: that
-    /// the entry points ask for admission rather than calling the leaf hook
-    /// directly. `dispatch` may call `gate` (it hosts the REPL); neither entry
-    /// may call `run`.
-    #[test]
-    fn the_entry_points_execute_only_through_admission() {
-        let source = include_str!("executor.rs");
-        assert!(
-            !source.contains(".execute(ctx)"),
-            "executor.rs must reach commands through Admission, never Execute::execute directly"
-        );
-        assert_eq!(
-            source.matches(".admit(ctx)").count(),
-            2,
-            "both entry points (dispatch, execute_command) must admit"
-        );
-    }
+    use kraken_contract::tool::{CommandPath, Effect, Entry, Reach, Surface};
+    use kraken_workspace::{Ledger, WorkspaceMode};
+    use std::{io::IsTerminal as _, sync::Arc};
 
     /// A command family lives in exactly two halves that share a module name:
     /// its shapes in `kraken-contract`, its work here. A family is either fully
@@ -189,12 +154,19 @@ mod tests {
             };
             // Not families. `value_types`/`domain_values` are values shared
             // across families rather than owned by one, `error` is how building
-            // a request fails, `command` is the root — whose executing half is
-            // this module — and `tool` says how commands are published to an
-            // agent, which nothing here executes.
+            // a request fails, `json_input` how a JSON argument decodes,
+            // `command` is the root — whose executing half is this module — and
+            // `tool` says how commands are published to an agent, which nothing
+            // here executes.
             if matches!(
                 family,
-                "lib" | "value_types" | "domain_values" | "error" | "command" | "tool"
+                "lib"
+                    | "value_types"
+                    | "domain_values"
+                    | "error"
+                    | "json_input"
+                    | "command"
+                    | "tool"
             ) {
                 continue;
             }
@@ -224,33 +196,6 @@ mod tests {
         }
     }
 
-    /// The paper surface must stay auth-free: it trades no real funds, so a
-    /// credentials reference appearing in it is a wiring bug. Scanned from a
-    /// sibling module so the assertion needles never match themselves.
-    #[test]
-    fn test_paper_commands_no_auth_imports() {
-        let source = include_str!("paper.rs");
-        assert!(
-            !source.contains("Credentials"),
-            "paper.rs must not reference Credentials"
-        );
-        assert!(
-            !source.contains("private_post"),
-            "paper.rs must not reference private_post"
-        );
-        assert!(
-            !source.contains("build_spot_authed"),
-            "paper.rs must not reference build_spot_authed"
-        );
-        assert!(
-            !source.contains("kraken_auth"),
-            "paper.rs must not reference kraken_auth"
-        );
-        assert!(
-            !source.contains("credential_store"),
-            "paper.rs must not reference credential_store"
-        );
-    }
     /// The published examples, parsed through the real CLI parser: one
     /// `(classification, command)` pair per command the contract declares.
     ///
@@ -281,6 +226,26 @@ mod tests {
             "a published example the CLI does not parse: {rejected:#?}"
         );
         parsed
+    }
+
+    /// Regression: `0_01` reached the paper engines and the workspace contract
+    /// as 1. Each argv parses with `0.01`, so the refusal is the amount's.
+    #[test]
+    fn a_digit_separator_in_an_amount_is_refused_at_the_parse() {
+        for argv in [
+            "kraken paper buy BTCUSD {}",
+            "kraken futures paper buy PF_XBTUSD {}",
+            "kraken workspace create w1 --capital {} --mode paper",
+        ] {
+            let parse = |amount: &str| Cli::try_parse_from(argv.replace("{}", amount).split(' '));
+            let err = parse("0_01").map(|_| ()).unwrap_err();
+            assert_eq!(
+                err.kind(),
+                clap::error::ErrorKind::ValueValidation,
+                "{argv}: {err}"
+            );
+            parse("0.01").unwrap_or_else(|e| panic!("{argv} with 0.01: {e}"));
+        }
     }
 
     /// Splits a published example into argv the way a pasted line splits.
@@ -354,6 +319,22 @@ mod tests {
         true
     }
 
+    /// Request logs count each tool by the leaf a parsed command classifies as,
+    /// so a command classified as another skews the counts without failing
+    /// anything.
+    #[test]
+    fn every_published_example_classifies_as_its_own_leaf() {
+        let wrong: Vec<&str> = examples()
+            .iter()
+            .filter(|(entry, command)| {
+                let leaf = command.classification();
+                leaf.path != entry.path() || leaf.service != entry.group
+            })
+            .map(|(entry, _)| entry.command.as_str())
+            .collect();
+        assert!(wrong.is_empty(), "classified as another leaf: {wrong:#?}");
+    }
+
     /// A command the contract publishes as [`Reach::Stream`] must be one this
     /// engine answers for as inline. The contract's word is what an agent reads
     /// ("prints its own output as it runs"), so a leaf that no longer does has
@@ -390,6 +371,241 @@ mod tests {
              `execute_command`: {wrong:#?}"
         );
     }
+
+    /// The published examples as they would really submit: a `--validate`
+    /// dropped, so a dry-run example stands for the order it checks.
+    fn submitting_examples() -> Vec<(&'static Arc<Entry>, Command)> {
+        Surface::shared()
+            .iter()
+            .filter_map(|entry| {
+                let example = entry.example?.replace(" --validate", "");
+                let cli = Cli::try_parse_from(words(&example))
+                    .unwrap_or_else(|e| panic!("{example} — {}", e.kind()));
+                Some((entry, cli.command?))
+            })
+            .collect()
+    }
+
+    fn ledger_in(root: &std::path::Path, workspace: Option<(&str, WorkspaceMode)>) -> Ledger {
+        let Some((name, mode)) = workspace else {
+            return Ledger::resolve(root, None).unwrap();
+        };
+        let name: kraken_workspace::WorkspaceName = name.parse().unwrap();
+        kraken_workspace::Workspaces::new(root)
+            .create(
+                kraken_workspace::CreateSpec {
+                    name: name.clone(),
+                    capital: rust_decimal::Decimal::ONE_THOUSAND,
+                    currency: "USD".into(),
+                    mode,
+                    fees: kraken_paper::spot::FeeRates::flat(kraken_paper::Rate::ZERO),
+                    slippage_rate: rust_decimal::Decimal::ZERO,
+                    allowed_pairs: None,
+                },
+                kraken_paper::spot::account::Origin::Cli,
+            )
+            .unwrap();
+        Ledger::resolve(root, Some(&name)).unwrap()
+    }
+
+    /// The commands the executor announces real money for on `ledger`.
+    fn announcing(ledger: &Ledger) -> Vec<&'static str> {
+        let mut announced: Vec<&str> = submitting_examples()
+            .iter()
+            .filter(|(_, command)| super::executor::moves_real_money(command, ledger))
+            .map(|(entry, _)| entry.command.as_str())
+            .collect();
+        announced.sort_unstable();
+        announced
+    }
+
+    /// Pinned: the real-account writers and the paper-safe verbs that reach the
+    /// venue. A live workspace's guard refuses the writers before any banner.
+    #[test]
+    fn the_commands_that_announce_real_money_are_these() {
+        let root = tempfile::tempdir().unwrap();
+        let account = ledger_in(root.path(), None);
+        let live = ledger_in(root.path(), Some(("prod", WorkspaceMode::Live)));
+        let paper = ledger_in(root.path(), Some(("sim", WorkspaceMode::Paper)));
+
+        assert_eq!(
+            announcing(&account),
+            [
+                "kraken deposit addresses",
+                "kraken earn allocate",
+                "kraken earn deallocate",
+                "kraken export-delete",
+                "kraken export-report",
+                "kraken export-retrieve",
+                "kraken futures batch-order",
+                "kraken futures cancel",
+                "kraken futures cancel-after",
+                "kraken futures cancel-all",
+                "kraken futures edit-order",
+                "kraken futures order buy",
+                "kraken futures order sell",
+                "kraken futures set-leverage",
+                "kraken futures set-pnl-preference",
+                "kraken futures set-subaccount-status",
+                "kraken futures transfer",
+                "kraken futures wallet-transfer",
+                "kraken order amend",
+                "kraken order batch",
+                "kraken order buy",
+                "kraken order cancel",
+                "kraken order cancel-after",
+                "kraken order cancel-all",
+                "kraken order cancel-batch",
+                "kraken order edit",
+                "kraken order sell",
+                "kraken subaccount create",
+                "kraken subaccount transfer",
+                "kraken wallet-transfer",
+                "kraken withdraw",
+                "kraken withdrawal cancel",
+                "kraken ws add-order",
+                "kraken ws amend-order",
+                "kraken ws batch-add",
+                "kraken ws batch-cancel",
+                "kraken ws cancel-after",
+                "kraken ws cancel-all",
+                "kraken ws cancel-order",
+            ]
+        );
+        assert_eq!(announcing(&live), announcing(&account));
+        assert!(announcing(&paper).is_empty(), "{:?}", announcing(&paper));
+    }
+
+    /// A dry run asks the venue to check an order and places nothing.
+    #[test]
+    fn a_validate_only_order_announces_nothing() {
+        let root = tempfile::tempdir().unwrap();
+        let account = ledger_in(root.path(), None);
+        for argv in [
+            "kraken order buy BTC/USD 0.001 --type limit --price 50000 --validate",
+            "kraken order sell BTC/USD 0.001 --type limit --price 50000 --validate",
+            "kraken order batch orders.json --pair BTC/USD --validate",
+            "kraken ws add-order --order-type limit --side buy --symbol BTC/USD --order-qty 0.001 \
+             --limit-price 50000 --validate",
+            "kraken ws batch-add --symbol BTC/USD --orders [] --validate",
+        ] {
+            let command = Cli::try_parse_from(words(argv))
+                .unwrap_or_else(|e| panic!("{argv}: {e}"))
+                .command
+                .unwrap_or_else(|| panic!("{argv} names no command"));
+            assert!(
+                !super::executor::moves_real_money(&command, &account),
+                "{argv}"
+            );
+        }
+    }
+
+    /// The examples that declare a question, asked on the real account: the
+    /// one a line with no workspace addresses.
+    fn asking_first() -> Vec<(&'static Arc<Entry>, Command)> {
+        let ctx = admitted_at(&offline_ctx(None, None), &std::env::temp_dir(), None);
+        examples()
+            .into_iter()
+            .filter(|(_, command)| {
+                command
+                    .confirmation(&ctx)
+                    .expect("a line with no workspace reads no manifest")
+                    .is_some()
+            })
+            .collect()
+    }
+
+    /// Pinned: a prompt changes what a user must answer. Leaves that ask only
+    /// once they know what (`workspace promote`, a live `order cancel-all`) are
+    /// not listed.
+    #[test]
+    fn the_commands_that_ask_before_they_run_are_these() {
+        let mut asking: Vec<&str> = asking_first()
+            .iter()
+            .map(|(entry, _)| entry.command.as_str())
+            .collect();
+        asking.sort_unstable();
+        assert_eq!(
+            asking,
+            [
+                "kraken auth reset",
+                "kraken earn allocate",
+                "kraken earn deallocate",
+                "kraken futures cancel-all",
+                "kraken futures transfer",
+                "kraken futures wallet-transfer",
+                "kraken order cancel-all",
+                "kraken subaccount transfer",
+                "kraken wallet-transfer",
+                "kraken withdraw",
+            ]
+        );
+    }
+
+    /// Regression: the published example sent `Spot`/`Futures`, which Kraken
+    /// refuses (`EGeneral:Invalid arguments`); it takes the wallets' full
+    /// names.
+    #[tokio::test]
+    async fn the_wallet_transfer_example_names_the_wallets_as_kraken_does() {
+        use super::test_support::{mount_private, venue_ctx};
+
+        let server = wiremock::MockServer::start().await;
+        mount_private(&server, "WalletTransfer").await;
+        let (_, command) = examples()
+            .into_iter()
+            .find(|(entry, _)| entry.name.to_string() == "kraken_wallet_transfer")
+            .expect("wallet-transfer publishes an example");
+
+        super::dispatch(&venue_ctx(server.uri(), "key"), command)
+            .await
+            .expect("the example transfers");
+
+        let requests = server.received_requests().await.unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&requests[0].body).unwrap();
+        assert_eq!(body["from"], "Spot Wallet");
+        assert_eq!(body["to"], "Futures Wallet");
+    }
+
+    /// A prompt guards a change: a read, or a local write, never asks first.
+    #[test]
+    fn only_a_command_that_changes_the_account_asks_first() {
+        let wrong: Vec<&str> = asking_first()
+            .iter()
+            .filter(|(entry, _)| {
+                !(entry.effect.is_dangerous() || entry.effect == Effect::LocalOrLive)
+            })
+            .map(|(entry, _)| entry.command.as_str())
+            .collect();
+        assert!(
+            wrong.is_empty(),
+            "asks before a call the contract says changes nothing: {wrong:#?}"
+        );
+    }
+
+    /// Nobody is asked to confirm a call that cannot be sent: with no key, a
+    /// command that signs fails `auth` before its question.
+    #[tokio::test]
+    async fn a_keyless_line_fails_auth_before_it_is_asked() {
+        // A terminal would show the prompt this test must never reach.
+        if std::io::stdin().is_terminal() {
+            return;
+        }
+        let ctx = offline_ctx(None, None);
+        for (entry, command) in asking_first() {
+            if !entry.credentials.always_signs() {
+                continue;
+            }
+            let Err(err) = super::dispatch(&ctx, command).await else {
+                panic!("{}: ran with no key", entry.command);
+            };
+            assert_eq!(
+                err.category(),
+                ErrorCategory::Auth,
+                "{}: {err}",
+                entry.command
+            );
+        }
+    }
 }
 
 delegate_execute!(Command {
@@ -414,5 +630,6 @@ delegate_execute!(Command {
     Workspace,
     Streaming,
     Session,
-    Playground
+    Playground,
+    WhatsNew
 });

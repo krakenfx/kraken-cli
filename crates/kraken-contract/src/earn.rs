@@ -1,5 +1,6 @@
 //! `kraken earn`.
 
+use crate::value_types::LockType;
 use clap::Subcommand;
 
 /// The `earn` family: staking allocations and the strategies behind them.
@@ -25,7 +26,7 @@ pub struct Allocate {
     /// Strategy ID.
     pub strategy_id: String,
     /// Amount to allocate.
-    pub amount: String,
+    pub amount: kraken_types::Amount,
 }
 
 #[derive(Debug, clap::Args, serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
@@ -33,7 +34,7 @@ pub struct Deallocate {
     /// Strategy ID.
     pub strategy_id: String,
     /// Amount to deallocate.
-    pub amount: String,
+    pub amount: kraken_types::Amount,
 }
 
 #[derive(Debug, clap::Args, serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
@@ -53,11 +54,10 @@ pub struct Strategies {
     /// Filter by asset.
     #[arg(long)]
     pub asset: Option<String>,
-    /// Filter by lock type (flex, bonded, timed, instant). Can specify
-    /// multiple.
+    /// Filter by lock type. Can specify multiple.
     #[arg(long)]
     #[serde(default)]
-    pub lock_type: Vec<String>,
+    pub lock_type: Vec<LockType>,
     /// Sort ascending (default: descending).
     #[arg(long)]
     #[serde(default)]

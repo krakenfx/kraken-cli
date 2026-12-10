@@ -1,7 +1,7 @@
 //! `kraken workspace` end to end: create-as-fund, the synthesized default
 //! row, and the create=fund law feeding the paper trade path.
 
-use super::common::{config_dir_in, kraken_in};
+use super::common::{PAPER_FEE_ARGS, config_dir_in, kraken_in, kraken_mcp_in};
 use predicates::prelude::*;
 
 #[test]
@@ -19,6 +19,7 @@ fn workspace_create_funds_the_account_in_one_step() {
             "-o",
             "json",
         ])
+        .args(PAPER_FEE_ARGS)
         .assert()
         .success()
         .stdout(predicate::str::contains("\"capital\":\"10000\""))
@@ -31,6 +32,301 @@ fn workspace_create_funds_the_account_in_one_step() {
         journal.contains("\"initialized\""),
         "journal seeded with the capital epoch: {journal}"
     );
+}
+
+#[test]
+fn failed_fee_source_never_creates_a_workspace() {
+    let home = tempfile::tempdir().unwrap();
+    for (mode, extra, code, category) in [
+        ("paper", vec![], 1, "auth"),
+        ("live", vec![], 1, "validation"),
+        ("paper", vec!["--maker-fee-rate", "0.01"], 2, "validation"),
+    ] {
+        let out = keyless_offline(kraken_in(&home))
+            .args([
+                "workspace",
+                "create",
+                "w1",
+                "--capital",
+                "1000",
+                "--mode",
+                mode,
+                "--fee-rates-from",
+                "BTC/USD",
+                "-o",
+                "json",
+            ])
+            .args(extra)
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(code));
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&out.stdout).unwrap()["error"],
+            category
+        );
+        assert!(
+            !config_dir_in(&home)
+                .join("workspaces/w1/workspace.json")
+                .exists()
+        );
+    }
+}
+
+#[test]
+fn paper_fee_copy_checks_local_terms_and_reset_consent_before_account_lookup() {
+    let home = tempfile::tempdir().unwrap();
+    create_w1(&home, &["--fee-rate", "0.002"]);
+    for (args, category, expected) in [
+        (
+            vec!["paper", "init", "empty", "--capital", "0"],
+            "validation",
+            "capital must be a positive number",
+        ),
+        (
+            vec!["workspace", "reset", "w1"],
+            "auth",
+            "No Spot API credentials found",
+        ),
+        (
+            vec!["paper", "reset", "w1", "--capital", "0", "--yes"],
+            "validation",
+            "capital must be a positive number",
+        ),
+    ] {
+        let refusal = keyless_offline(kraken_in(&home))
+            .args(args)
+            .args(["--fee-rates-from", "BTC/USD", "-o", "json"])
+            .assert()
+            .code(1);
+        let error: serde_json::Value =
+            serde_json::from_slice(&refusal.get_output().stdout).unwrap();
+        assert_eq!(error["error"], category, "{error}");
+        assert!(
+            error["message"].as_str().unwrap().contains(expected),
+            "{error}"
+        );
+    }
+
+    keyless_offline(kraken_in(&home))
+        .env("KRAKEN_API_KEY", "test-api-key")
+        .env("KRAKEN_API_SECRET", "dGVzdA==")
+        .args([
+            "paper",
+            "reset",
+            "w1",
+            "--fee-rates-from",
+            "BTC/USD",
+            "-o",
+            "json",
+        ])
+        .assert()
+        .code(1)
+        .stdout(predicate::str::contains("confirmation needed"));
+}
+
+#[test]
+fn paper_spend_refusals_keep_the_cli_envelope_in_both_mcp_fields() {
+    let home = tempfile::tempdir().unwrap();
+    create_w1(&home, &["--fee-rate", "0.002"]);
+    let cli = keyless_offline(kraken_in(&home))
+        .env("KRAKEN_WORKSPACE", "w1")
+        .args(["fees", "PF_XBTUSD", "--spend", "50", "-o", "json"])
+        .assert()
+        .code(1);
+    let envelope: serde_json::Value = serde_json::from_slice(&cli.get_output().stdout).unwrap();
+    assert_eq!(envelope["error"], "validation");
+
+    let mut mcp = keyless_offline(kraken_mcp_in(&home));
+    mcp.env("KRAKEN_WORKSPACE", "w1");
+    let reply = mcp_call(
+        mcp,
+        "account",
+        "kraken_fees",
+        serde_json::json!({"pairs": ["PF_XBTUSD"], "spend": "50"}),
+    );
+    let result = &reply["result"];
+    assert_eq!(result["isError"], true, "{reply}");
+    assert_eq!(result["structuredContent"], envelope);
+    let text = result["content"][0]["text"].as_str().unwrap();
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(text).unwrap(),
+        envelope
+    );
+}
+
+#[test]
+fn paper_fee_copy_refuses_an_existing_workspace_before_account_lookup_over_mcp() {
+    let home = tempfile::tempdir().unwrap();
+    create_w1(&home, &["--fee-rate", "0.002"]);
+    let reply = mcp_call(
+        keyless_offline(kraken_mcp_in(&home)),
+        "paper",
+        "kraken_paper_init",
+        serde_json::json!({"name": "w1", "fee_rates_from": "BTC/USD"}),
+    );
+    let error = &reply["result"]["structuredContent"];
+    assert_eq!(error["error"], "validation", "{reply}");
+    assert!(
+        error["message"]
+            .as_str()
+            .unwrap()
+            .contains("already exists"),
+        "{error}"
+    );
+}
+
+#[test]
+fn a_new_paper_account_requires_complete_fee_terms_on_cli_and_mcp() {
+    let home = tempfile::tempdir().unwrap();
+    for (flags, args) in [
+        (&[][..], serde_json::json!({"name": "w1"})),
+        (
+            &["--maker-fee-rate", "0.001"][..],
+            serde_json::json!({"name": "w1", "maker_fee_rate": "0.001"}),
+        ),
+        (
+            &["--taker-fee-rate", "0.002"][..],
+            serde_json::json!({"name": "w1", "taker_fee_rate": "0.002"}),
+        ),
+    ] {
+        let out = keyless_offline(kraken_in(&home))
+            .args(["paper", "init", "w1", "-o", "json"])
+            .args(flags)
+            .output()
+            .unwrap();
+        assert!(!out.status.success());
+        let refusal: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(refusal["error"], "validation");
+        assert!(
+            !config_dir_in(&home)
+                .join("workspaces/w1/workspace.json")
+                .exists()
+        );
+
+        let reply = mcp_call(
+            keyless_offline(kraken_mcp_in(&home)),
+            "paper",
+            "kraken_paper_init",
+            args,
+        );
+        assert_eq!(reply["result"]["isError"], true, "{reply}");
+        assert_eq!(
+            reply["result"]["structuredContent"]["message"],
+            refusal["message"]
+        );
+        assert!(
+            !config_dir_in(&home)
+                .join("workspaces/w1/workspace.json")
+                .exists()
+        );
+    }
+}
+
+fn show_w1(home: &tempfile::TempDir) -> serde_json::Value {
+    let out = kraken_in(home)
+        .args(["workspace", "show", "w1", "-o", "json"])
+        .output()
+        .unwrap();
+    serde_json::from_slice(&out.stdout).unwrap()
+}
+
+fn create_w1(home: &tempfile::TempDir, rates: &[&str]) {
+    let mut args = vec![
+        "workspace",
+        "create",
+        "w1",
+        "--capital",
+        "1000",
+        "--mode",
+        "paper",
+    ];
+    args.extend_from_slice(rates);
+    args.extend_from_slice(&["-o", "json"]);
+    kraken_in(home).args(&args).assert().success();
+}
+
+#[test]
+fn fee_rate_sets_both_roles() {
+    let home = tempfile::tempdir().unwrap();
+    create_w1(&home, &["--fee-rate", "0.002"]);
+    let json = show_w1(&home);
+    assert_eq!(json["maker_fee_rate"], "0.002");
+    assert_eq!(json["taker_fee_rate"], "0.002");
+}
+
+#[test]
+fn a_reset_keeps_the_rate_it_does_not_name() {
+    let home = tempfile::tempdir().unwrap();
+    create_w1(&home, &["--fee-rate", "0.002"]);
+    kraken_in(&home)
+        .args([
+            "workspace",
+            "reset",
+            "w1",
+            "--taker-fee-rate",
+            "0.005",
+            "--yes",
+            "-o",
+            "json",
+        ])
+        .assert()
+        .success();
+    let json = show_w1(&home);
+    assert_eq!(json["maker_fee_rate"], "0.002");
+    assert_eq!(json["taker_fee_rate"], "0.005");
+}
+
+/// A usage error: refused before any read, so the workspace stays as it was.
+#[test]
+fn fee_rate_with_a_role_rate_is_refused_and_changes_nothing() {
+    let home = tempfile::tempdir().unwrap();
+    create_w1(&home, &PAPER_FEE_ARGS);
+    let out = kraken_in(&home)
+        .args([
+            "workspace",
+            "reset",
+            "w1",
+            "--fee-rate",
+            "0.001",
+            "--maker-fee-rate",
+            "0.001",
+            "--yes",
+            "-o",
+            "json",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(2));
+    let refusal: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(refusal["error"], "validation");
+    assert_eq!(show_w1(&home)["maker_fee_rate"], "0.0012");
+}
+
+/// Without a terminal the prompt is a `validation` refusal too, so only the
+/// message tells the range check apart from it.
+#[test]
+fn an_out_of_range_rate_is_refused_before_the_reset_prompt() {
+    let home = tempfile::tempdir().unwrap();
+    create_w1(&home, &PAPER_FEE_ARGS);
+    let out = kraken_in(&home)
+        .args([
+            "workspace",
+            "reset",
+            "w1",
+            "--taker-fee-rate",
+            "2",
+            "-o",
+            "json",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    let refusal: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(refusal["error"], "validation");
+    let message = refusal["message"].as_str().unwrap();
+    assert!(message.contains("taker fee rate"), "{message}");
+    assert!(!message.contains("confirmation needed"), "{message}");
+    assert_eq!(show_w1(&home)["taker_fee_rate"], "0.0025");
 }
 
 #[test]
@@ -50,6 +346,7 @@ fn workspace_create_then_paper_buy_trades_the_funded_account() {
             "-o",
             "json",
         ])
+        .args(PAPER_FEE_ARGS)
         .assert()
         .success();
     kraken_in(&home)
@@ -77,8 +374,8 @@ fn workspace_create_then_paper_buy_trades_the_funded_account() {
         .unwrap();
     assert!(out.status.success());
     let json: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
-    // Cost (0.01 x 100) plus the 0.26% fee reserve, digit-exact.
-    assert_eq!(json["balances"]["USD"]["reserved"], "1.002600");
+    // Cost (0.01 x 100) plus the chosen 0.12% maker fee a resting limit pays.
+    assert_eq!(json["balances"]["USD"]["reserved"], "1.001200");
     assert_eq!(json["workspace"], "w1");
 }
 
@@ -99,6 +396,7 @@ fn paper_trade_warns_when_no_run_is_recording() {
             "--mode",
             "paper",
         ])
+        .args(PAPER_FEE_ARGS)
         .assert()
         .success();
     let out = kraken_in(&home)
@@ -126,6 +424,56 @@ fn paper_trade_warns_when_no_run_is_recording() {
     );
 }
 
+/// A held journal fails the verb and then its audit the same way, so the
+/// command's own error stays the one report, as on 0.5.
+#[test]
+fn a_verb_on_a_busy_journal_reports_only_its_own_error() {
+    let home = tempfile::tempdir().unwrap();
+    kraken_in(&home)
+        .args([
+            "workspace",
+            "create",
+            "w1",
+            "--capital",
+            "10000",
+            "--mode",
+            "paper",
+        ])
+        .args(PAPER_FEE_ARGS)
+        .assert()
+        .success();
+    let journal = config_dir_in(&home)
+        .join("workspaces")
+        .join("w1")
+        .join("journal.jsonl");
+    let _writer = kraken_recording::FileLock::acquire(&journal, "another writer").expect("lock");
+
+    let out = kraken_in(&home)
+        .args([
+            "--workspace",
+            "w1",
+            "paper",
+            "buy",
+            "BTCUSD",
+            "0.001",
+            "--type",
+            "limit",
+            "--price",
+            "100",
+            "-o",
+            "json",
+        ])
+        .output()
+        .unwrap();
+    assert!(!out.status.success(), "{out:?}");
+    assert!(
+        String::from_utf8_lossy(&out.stdout).contains("in use"),
+        "{out:?}"
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(!stderr.contains("not audited"), "{stderr}");
+}
+
 #[test]
 fn workspace_list_synthesizes_the_default_account_row() {
     let home = tempfile::tempdir().unwrap();
@@ -141,6 +489,7 @@ fn workspace_list_synthesizes_the_default_account_row() {
             "-o",
             "json",
         ])
+        .args(PAPER_FEE_ARGS)
         .assert()
         .success();
     let out = kraken_in(&home)
@@ -175,6 +524,7 @@ fn workspace_create_ignores_the_ambient_workspace() {
             "-o",
             "json",
         ])
+        .args(PAPER_FEE_ARGS)
         .assert()
         .success();
 }
@@ -194,6 +544,7 @@ fn workspace_reset_returns_to_capital_and_needs_confirmation() {
             "-o",
             "json",
         ])
+        .args(PAPER_FEE_ARGS)
         .assert()
         .success();
     // Reserve some capital first so the reset visibly undoes it.
@@ -243,6 +594,7 @@ fn paper_init_is_workspace_create_under_another_name() {
             "-o",
             "json",
         ])
+        .args(PAPER_FEE_ARGS)
         .assert()
         .success()
         .stdout(predicate::str::contains("\"capital\":\"2500\""))
@@ -272,6 +624,7 @@ fn withdraw_refuses_inside_a_paper_workspace_naming_the_promotion_path() {
             "-o",
             "json",
         ])
+        .args(PAPER_FEE_ARGS)
         .assert()
         .success();
     kraken_in(&home)
@@ -309,6 +662,7 @@ fn ws_add_order_is_refused_at_dispatch_not_at_stream_time() {
             "-o",
             "json",
         ])
+        .args(PAPER_FEE_ARGS)
         .assert()
         .success();
     kraken_in(&home)
@@ -350,6 +704,7 @@ fn futures_paper_mutations_refuse_inside_a_workspace_but_reads_pass() {
             "-o",
             "json",
         ])
+        .args(PAPER_FEE_ARGS)
         .assert()
         .success();
     kraken_in(&home)
@@ -362,26 +717,53 @@ fn futures_paper_mutations_refuse_inside_a_workspace_but_reads_pass() {
             "-o",
             "json",
         ])
+        .args(["--fee-rate", "0.0007"])
         .assert()
         .failure()
         .stdout(predicate::str::contains("not workspace-scoped"));
-    let read = kraken_in(&home)
+    for read in ["status", "history", "leverage"] {
+        let output = kraken_in(&home)
+            .args(["--workspace", "w1", "futures", "paper", read, "-o", "json"])
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            !stdout.contains("not workspace-scoped"),
+            "`futures paper {read}` is a read and passes the guard: {stdout}"
+        );
+    }
+}
+
+#[test]
+fn futures_account_settings_refuse_inside_a_paper_workspace() {
+    let home = tempfile::tempdir().unwrap();
+    kraken_in(&home)
         .args([
-            "--workspace",
+            "workspace",
+            "create",
             "w1",
-            "futures",
+            "--capital",
+            "1000",
+            "--mode",
             "paper",
-            "status",
             "-o",
             "json",
         ])
-        .output()
-        .unwrap();
-    let stdout = String::from_utf8_lossy(&read.stdout);
-    assert!(
-        !stdout.contains("not workspace-scoped"),
-        "reads pass the guard (whatever else they report): {stdout}"
-    );
+        .args(PAPER_FEE_ARGS)
+        .assert()
+        .success();
+    for setting in [
+        ["set-leverage", "PF_XBTUSD", "5"],
+        ["set-pnl-preference", "PF_XBTUSD", "USD"],
+    ] {
+        kraken_in(&home)
+            .args(["--workspace", "w1", "futures"])
+            .args(setting)
+            .args(["-o", "json"])
+            .assert()
+            .failure()
+            .stdout(predicate::str::contains("no paper equivalent"));
+    }
 }
 
 #[test]
@@ -399,6 +781,7 @@ fn order_buy_inside_a_paper_workspace_fills_on_the_workspace_journal() {
             "-o",
             "json",
         ])
+        .args(PAPER_FEE_ARGS)
         .assert()
         .success();
     // A limit order rests deterministically (no live price fetch), and the
@@ -444,6 +827,102 @@ fn order_buy_inside_a_paper_workspace_fills_on_the_workspace_journal() {
     );
 }
 
+/// Regression: a paper workspace accepted `--price` on a market order and
+/// printed it on the receipt, though the fill used the ask. The refusal comes
+/// before any price read: the venue here is a closed port.
+#[test]
+fn a_market_order_with_a_price_is_refused_in_a_paper_workspace_before_any_request() {
+    let home = tempfile::tempdir().unwrap();
+    kraken_in(&home)
+        .args([
+            "workspace",
+            "create",
+            "w1",
+            "--capital",
+            "1000",
+            "--mode",
+            "paper",
+        ])
+        .args(PAPER_FEE_ARGS)
+        .assert()
+        .success();
+    let refused = kraken_in(&home)
+        .env("KRAKEN_SPOT_URL", "https://127.0.0.1:9")
+        .env("KRAKEN_DANGER_ALLOW_ANY_URL_HOST", "1")
+        .args([
+            "--workspace",
+            "w1",
+            "order",
+            "buy",
+            "BTC/USD",
+            "0.01",
+            "--type",
+            "market",
+            "--price",
+            "50000",
+            "--validate",
+            "-o",
+            "json",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(refused.status.code(), Some(1), "{refused:?}");
+    let envelope: serde_json::Value = serde_json::from_slice(&refused.stdout).unwrap();
+    assert_eq!(envelope["error"], "validation", "{envelope}");
+    assert!(
+        envelope["message"]
+            .as_str()
+            .is_some_and(|m| m.contains("a market order takes no price")),
+        "{envelope}"
+    );
+}
+
+/// Regression: `paper buy` filled a market order at the ask and journalled
+/// the `--price` it was given. The venue here is a closed port.
+#[test]
+fn paper_buy_refuses_a_price_on_a_market_order_before_any_request() {
+    let home = tempfile::tempdir().unwrap();
+    kraken_in(&home)
+        .args([
+            "workspace",
+            "create",
+            "w1",
+            "--capital",
+            "1000",
+            "--mode",
+            "paper",
+        ])
+        .args(PAPER_FEE_ARGS)
+        .assert()
+        .success();
+    let refused = kraken_in(&home)
+        .env("KRAKEN_SPOT_URL", "https://127.0.0.1:9")
+        .env("KRAKEN_DANGER_ALLOW_ANY_URL_HOST", "1")
+        .args([
+            "--workspace",
+            "w1",
+            "paper",
+            "buy",
+            "BTCUSD",
+            "0.01",
+            "--price",
+            "50000",
+            "-o",
+            "json",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(refused.status.code(), Some(1), "{refused:?}");
+    let envelope: serde_json::Value = serde_json::from_slice(&refused.stdout).unwrap();
+    assert_eq!(envelope["error"], "validation", "{envelope}");
+    assert!(
+        envelope["message"]
+            .as_str()
+            .is_some_and(|m| m.contains("a market order takes no price")),
+        "{envelope}"
+    );
+}
+
 #[test]
 fn order_cancel_inside_a_paper_workspace_cancels_on_the_workspace_journal() {
     let home = tempfile::tempdir().unwrap();
@@ -459,6 +938,7 @@ fn order_cancel_inside_a_paper_workspace_cancels_on_the_workspace_journal() {
             "-o",
             "json",
         ])
+        .args(PAPER_FEE_ARGS)
         .assert()
         .success();
     let placed = kraken_in(&home)
@@ -518,6 +998,7 @@ fn balance_inside_a_workspace_shows_the_workspace_account() {
             "-o",
             "json",
         ])
+        .args(PAPER_FEE_ARGS)
         .assert()
         .success();
     // No credentials in the environment: reaching the venue would fail auth,
@@ -549,6 +1030,7 @@ fn workspace_order_reason_lands_in_the_workspace_decision_log() {
             "-o",
             "json",
         ])
+        .args(PAPER_FEE_ARGS)
         .assert()
         .success();
     let placed = kraken_in(&home)
@@ -602,6 +1084,7 @@ fn venue_only_read_filters_are_refused_inside_a_paper_workspace() {
             "-o",
             "json",
         ])
+        .args(PAPER_FEE_ARGS)
         .assert()
         .success();
     kraken_in(&home)
@@ -633,6 +1116,7 @@ fn unsimulatable_order_verbs_refuse_inside_a_paper_workspace() {
             "-o",
             "json",
         ])
+        .args(PAPER_FEE_ARGS)
         .assert()
         .success();
     // order edit hits the venue directly — the guard must stop it before I/O.
@@ -855,6 +1339,7 @@ fn replay_and_the_lab_run_inside_a_paper_workspace() {
             "-o",
             "json",
         ])
+        .args(PAPER_FEE_ARGS)
         .assert()
         .success();
 
@@ -958,6 +1443,7 @@ fn allow_pairs_workspace_refuses_an_unlisted_pair() {
             "-o",
             "json",
         ])
+        .args(PAPER_FEE_ARGS)
         .assert()
         .success();
     // A listed pair trades; policy is checked in the engine's own grammar.
@@ -1015,6 +1501,7 @@ fn deny_all_workspace_refuses_every_pair() {
             "-o",
             "json",
         ])
+        .args(PAPER_FEE_ARGS)
         .assert()
         .success();
     kraken_in(&home)
@@ -1052,6 +1539,7 @@ fn workspace_promote_refusal_envelope_carries_the_checklist() {
             "-o",
             "json",
         ])
+        .args(PAPER_FEE_ARGS)
         .assert()
         .success();
     let out = kraken_in(&home)
@@ -1105,6 +1593,7 @@ fn workspace_report_totals_re_sum_from_its_own_rows() {
             "-o",
             "json",
         ])
+        .args(PAPER_FEE_ARGS)
         .assert()
         .success();
     let out = kraken_in(&home)
@@ -1136,6 +1625,7 @@ fn paper_reset_balance_reparameterizes_the_account_and_contract() {
     let home = tempfile::tempdir().unwrap();
     kraken_in(&home)
         .args(["paper", "init", "w1", "--capital", "5000", "-o", "json"])
+        .args(PAPER_FEE_ARGS)
         .assert()
         .success();
     let out = kraken_in(&home)
@@ -1180,6 +1670,7 @@ fn plain_reset_still_returns_to_the_created_capital() {
     let home = tempfile::tempdir().unwrap();
     kraken_in(&home)
         .args(["paper", "init", "w1", "--capital", "5000", "-o", "json"])
+        .args(PAPER_FEE_ARGS)
         .assert()
         .success();
     kraken_in(&home)
@@ -1187,4 +1678,83 @@ fn plain_reset_still_returns_to_the_created_capital() {
         .assert()
         .success()
         .stdout(predicate::str::contains("\"capital\":\"5000\""));
+}
+
+/// No key, and a venue that answers nothing: a paper workspace's status is its
+/// own ledger.
+fn keyless_offline(mut cmd: assert_cmd::Command) -> assert_cmd::Command {
+    cmd.env_remove("KRAKEN_API_KEY")
+        .env_remove("KRAKEN_API_SECRET")
+        .env("KRAKEN_SPOT_URL", "https://127.0.0.1:9/")
+        .env("KRAKEN_DANGER_ALLOW_ANY_URL_HOST", "1");
+    cmd
+}
+
+fn mcp_call(
+    mut cmd: assert_cmd::Command,
+    service: &str,
+    tool: &str,
+    arguments: serde_json::Value,
+) -> serde_json::Value {
+    let call = serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "tools/call",
+        "params": {
+            "name": tool,
+            "arguments": arguments,
+            "_meta": {
+                "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+                "io.modelcontextprotocol/clientCapabilities": {},
+            },
+        },
+    });
+    let called = cmd
+        .args(["-s", service])
+        .write_stdin(format!("{call}\n"))
+        .output()
+        .unwrap();
+    serde_json::from_slice(&called.stdout).unwrap()
+}
+
+/// `workspace status` signs only in a live workspace, so a paper user with no
+/// key reads it on the command line and as a tool call alike.
+#[test]
+fn a_paper_workspace_reads_its_status_without_a_key() {
+    let home = tempfile::tempdir().unwrap();
+    kraken_in(&home)
+        .args([
+            "workspace",
+            "create",
+            "w1",
+            "--capital",
+            "1000",
+            "--mode",
+            "paper",
+        ])
+        .args(PAPER_FEE_ARGS)
+        .assert()
+        .success();
+
+    let typed = keyless_offline(kraken_in(&home))
+        .args(["--workspace", "w1", "workspace", "status", "-o", "json"])
+        .output()
+        .unwrap();
+    assert!(typed.status.success(), "{typed:?}");
+    let status: serde_json::Value = serde_json::from_slice(&typed.stdout).unwrap();
+    assert_eq!(status["mode"], "paper", "{status}");
+
+    let mut cmd = keyless_offline(kraken_mcp_in(&home));
+    cmd.env("KRAKEN_WORKSPACE", "w1");
+    let reply = mcp_call(
+        cmd,
+        "workspace",
+        "kraken_workspace_status",
+        serde_json::json!({}),
+    );
+    assert_ne!(reply["result"]["isError"], true, "{reply}");
+    assert_eq!(
+        reply["result"]["structuredContent"]["mode"], "paper",
+        "{reply}"
+    );
 }

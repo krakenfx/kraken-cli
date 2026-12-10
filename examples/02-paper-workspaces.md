@@ -1,13 +1,13 @@
 # Paper workspaces
 
-A workspace is an isolated trading account: its own capital, fee rate, slippage
+A workspace is an isolated trading account: its own capital, fee rates, slippage
 model, trade history, and recorded sessions. Create as many as you like and test
 different ideas side by side without them contaminating each other.
 
 ## Create one
 
 ```bash
-kraken workspace create btc-momentum --capital 10000 --mode paper
+kraken workspace create btc-momentum --capital 10000 --mode paper --fee-rate "$PAPER_FEE_RATE"
 ```
 
 Capital, currency, and the economics are set at creation:
@@ -16,12 +16,17 @@ Capital, currency, and the economics are set at creation:
 kraken workspace create realistic \
   --capital 25000 \
   --mode paper \
-  --fee-rate 0.0026 \
+  --maker-fee-rate 0.004 \
+  --taker-fee-rate 0.008 \
   --slippage-rate 0.001
 ```
 
-The fee rate defaults to 0.26% (Kraken's standard taker fee) and slippage to
-zero. `--allow-pairs BTCUSD,ETHUSD` restricts what the workspace may trade.
+A resting limit order pays the maker rate when it fills; a market order, or a
+limit that crosses the book when placed, pays the taker rate. Set both roles
+when creating the workspace, or use `--fee-rate` to set both at once. Read the
+account's own rates with `kraken fees <PAIR> -o json`, in percent: `"0.4000"` is
+the same rate as `--maker-fee-rate 0.004`. Slippage defaults to zero.
+`--allow-pairs BTCUSD,ETHUSD` restricts what the workspace may trade.
 
 ## Activate a paper workspace and trade
 
@@ -120,9 +125,9 @@ kraken workspace reset --yes    # new capital epoch; history survives
 ```
 
 A reset can also change what creation set: pass `--capital`, `--currency`,
-`--fee-rate`, or `--slippage-rate` for the new epoch. Without them, the new
-epoch starts again from the capital, currency, and rates on record: the creation
-values, or the last reset's overrides.
+`--maker-fee-rate`, `--taker-fee-rate`, or `--slippage-rate` for the new epoch.
+Without them, the new epoch starts again from the capital, currency, and rates
+on record: the creation values, or the last reset's overrides.
 
 Everything a workspace owns lives in one directory under your config dir
 (`workspaces/<name>/`): the account journal, the workspace manifest, and a

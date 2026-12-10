@@ -1,0 +1,96 @@
+---
+source: crates/kraken-app/src/commands/rest_contract.rs
+expression: "json!({\n    \"data\": data, \"headers\": output.headers, \"rows\": output.rows, \"footer\":\n    footer,\n})"
+---
+{
+  "data": {
+    "as_of": "[as_of]",
+    "volume_30d": {
+      "amount": "875.00000",
+      "currency": "USD"
+    },
+    "tier_inputs": {
+      "spot_volume_30d": "875.00000",
+      "futures_volume_30d": "569.00000",
+      "assets_on_platform": "696629.00000"
+    },
+    "pairs": [
+      {
+        "pair": "BTC/USD",
+        "maker_pct": "0.0800",
+        "taker_pct": "0.2000",
+        "next_tier": {
+          "maker_pct": "0.0600",
+          "taker_pct": "0.1800",
+          "reached_by": [
+            {
+              "metric": "spot_volume_30d",
+              "threshold": "1000000.00000",
+              "current": "875.00000",
+              "remaining": "999125.00000"
+            },
+            {
+              "metric": "futures_volume_30d",
+              "threshold": "100000000.00000",
+              "current": "569.00000",
+              "remaining": "99999431.00000"
+            },
+            {
+              "metric": "assets_on_platform",
+              "threshold": "1000000.00000",
+              "current": "696629.00000",
+              "remaining": "303371.00000"
+            }
+          ]
+        },
+        "promotion": "not_reported"
+      },
+      {
+        "pair": "AAPLx/USD",
+        "maker_pct": "-0.0200",
+        "taker_pct": "0.1000",
+        "next_tier": {
+          "maker_pct": "-0.0200",
+          "taker_pct": "0.0800",
+          "reached_by": [
+            {
+              "metric": "spot_volume_30d",
+              "threshold": "100000000.00000",
+              "current": "875.00000",
+              "remaining": "99999125.00000"
+            }
+          ]
+        },
+        "promotion": "not_reported"
+      }
+    ]
+  },
+  "headers": [
+    "Pair",
+    "Maker",
+    "Taker",
+    "Next tier (maker / taker)",
+    "Next tier needs any of (USD)"
+  ],
+  "rows": [
+    [
+      "BTC/USD",
+      "0.0800%",
+      "0.2000%",
+      "0.0600% / 0.1800%",
+      "30-day spot volume +999125; 30-day futures volume +99999431; assets on platform +303371"
+    ],
+    [
+      "AAPLx/USD",
+      "-0.0200%",
+      "0.1000%",
+      "-0.0200% / 0.0800%",
+      "30-day spot volume +99999125"
+    ]
+  ],
+  "footer": [
+    "30-day volume: 875.00000 USD",
+    "Tier inputs (USD): 30-day spot volume 875.00000, 30-day futures volume 569.00000, assets on platform 696629.00000",
+    "As of [as_of]"
+  ]
+}

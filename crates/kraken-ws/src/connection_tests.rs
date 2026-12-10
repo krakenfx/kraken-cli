@@ -5,7 +5,7 @@
 
 use super::{
     backoff::ReconnectPolicy,
-    connection::{Event, Stream, StreamConnection},
+    connection::{AbortCause, Event, Stream, StreamConnection},
     mock_transport::{MockTransport, wait_until},
     token::{BoxFuture, Minted, TokenCache, TokenSource},
     transport::ConnEvent,
@@ -65,6 +65,27 @@ impl TokenSource for TokenThenFail {
                 Err(Error::TokenRejected("refresh failed".into()))
             }
         })
+    }
+}
+
+/// Rejects every fetch, as Kraken does for a deleted or revoked key.
+struct AlwaysRejected {
+    calls: Arc<AtomicUsize>,
+}
+
+impl TokenSource for AlwaysRejected {
+    fn fetch(&self) -> BoxFuture<Result<Minted>> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        Box::pin(async { Err(Error::TokenRejected("EAPI:Invalid key".into())) })
+    }
+}
+
+/// Fails every fetch as a throttled mint.
+struct AlwaysThrottled;
+
+impl TokenSource for AlwaysThrottled {
+    fn fetch(&self) -> BoxFuture<Result<Minted>> {
+        Box::pin(async { Err(Error::MintThrottled("EAPI:Rate limit exceeded".into())) })
     }
 }
 
@@ -133,6 +154,7 @@ fn fast_policy() -> ReconnectPolicy {
         max: Duration::ZERO,
         jitter_max: Duration::ZERO,
         stable_after: Duration::from_secs(60),
+        ..ReconnectPolicy::default()
     }
 }
 
@@ -571,6 +593,7 @@ async fn a_repeat_rejection_evicts_even_when_every_session_is_stable() {
                 max: Duration::ZERO,
                 jitter_max: Duration::ZERO,
                 stable_after: Duration::ZERO,
+                ..ReconnectPolicy::default()
             },
             subs: vec![WsSubscription::Ticker {
                 symbol: vec!["BTC/USD".into(), "BOGUS/USD".into()],
@@ -706,6 +729,222 @@ async fn a_repeat_rejection_evicts_the_subscription_from_the_replay() {
         .expect("a replayed ticker subscribe");
     assert!(replay.contains("BTC/USD"));
     assert!(!replay.contains("BOGUS/USD"));
+}
+
+/// Spawn an actor whose reconnect budget is `max_attempts`, with no delays.
+fn spawn_budgeted(
+    endpoint: Endpoint,
+    transport: MockTransport,
+    token_cache: Option<Arc<TokenCache>>,
+    subs: Vec<WsSubscription>,
+    max_attempts: u32,
+) -> mpsc::UnboundedReceiver<Event> {
+    let (events_tx, events) = mpsc::unbounded_channel();
+    let conn = StreamConnection {
+        endpoint,
+        transport,
+        token_cache,
+        events_tx,
+        shutdown: CancellationToken::new(),
+        mode: Stream {
+            policy: ReconnectPolicy {
+                max_attempts,
+                ..fast_policy()
+            },
+            subs,
+            req_id: None,
+        },
+    };
+    tokio::spawn(conn.run());
+    events
+}
+
+/// Drain `events` until the actor ends, closing each session the moment it
+/// connects when `drop_sessions` is set; returns the abort cause it ended on.
+async fn abort_of(
+    transport: &MockTransport,
+    events: &mut mpsc::UnboundedReceiver<Event>,
+    drop_sessions: bool,
+) -> Option<AbortCause> {
+    let mut abort = None;
+    let mut closed = 0;
+    wait_until(|| {
+        if drop_sessions {
+            while closed < transport.connect_count() {
+                // A send to a session the actor already left is harmless.
+                let _ = transport.reader(closed).send(ConnEvent::Closed);
+                closed += 1;
+            }
+        }
+        while let Ok(event) = events.try_recv() {
+            if let Event::Aborted { cause, .. } = event {
+                abort = Some(cause);
+            }
+        }
+        events.is_closed()
+    })
+    .await;
+    abort
+}
+
+#[tokio::test]
+async fn a_key_that_is_always_rejected_stops_after_the_budget() {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let transport = MockTransport::new();
+    let cache = mint_cache(AlwaysRejected {
+        calls: Arc::clone(&calls),
+    });
+    let mut events = spawn_budgeted(
+        Endpoint::Auth,
+        transport.clone(),
+        Some(cache),
+        vec![balances()],
+        3,
+    );
+
+    let abort = abort_of(&transport, &mut events, false).await;
+    assert!(
+        matches!(
+            &abort,
+            Some(AbortCause::RetriesExhausted { attempts: 3, last_error: Some(error) })
+                if matches!(**error, Error::TokenRejected(_))
+        ),
+        "{abort:?}"
+    );
+    // The first attempt and the three retries: then no more signed requests.
+    assert_eq!(calls.load(Ordering::SeqCst), 4);
+}
+
+/// A socket that drops every session must not reconnect forever either: the
+/// `Disconnected` arm spends the same budget as a failed setup.
+#[tokio::test]
+async fn a_socket_that_keeps_dropping_stops_after_the_budget() {
+    let transport = MockTransport::new();
+    let mut events = spawn_budgeted(
+        Endpoint::Public,
+        transport.clone(),
+        None,
+        vec![ticker("BTC/USD")],
+        3,
+    );
+
+    let abort = abort_of(&transport, &mut events, true).await;
+    assert!(
+        matches!(
+            abort,
+            Some(AbortCause::RetriesExhausted {
+                attempts: 3,
+                last_error: None
+            })
+        ),
+        "{abort:?}"
+    );
+}
+
+/// The give-up of a stream whose first session fails its mint through `source`
+/// and whose every later dial fails.
+async fn give_up_after_a_dial_blip(source: impl TokenSource + 'static) -> Option<AbortCause> {
+    let mut transport = MockTransport::new();
+    transport.fail_after = Some(1);
+    let mut events = spawn_budgeted(
+        Endpoint::Auth,
+        transport.clone(),
+        Some(mint_cache(source)),
+        vec![balances()],
+        3,
+    );
+    abort_of(&transport, &mut events, false).await
+}
+
+/// The give-up stays `auth`, so a supervisor does not re-mint with a revoked
+/// key.
+#[tokio::test]
+async fn a_transport_blip_does_not_hide_a_rejected_key() {
+    let abort = give_up_after_a_dial_blip(AlwaysRejected {
+        calls: Arc::new(AtomicUsize::new(0)),
+    })
+    .await;
+    assert!(
+        matches!(
+            &abort,
+            Some(AbortCause::RetriesExhausted { last_error: Some(error), .. })
+                if matches!(**error, Error::TokenRejected(_))
+        ),
+        "{abort:?}"
+    );
+}
+
+/// The give-up keeps the throttle, so a supervisor backs off instead of
+/// minting into it.
+#[tokio::test]
+async fn a_transport_blip_does_not_hide_a_throttled_mint() {
+    let abort = give_up_after_a_dial_blip(AlwaysThrottled).await;
+    assert!(
+        matches!(
+            &abort,
+            Some(AbortCause::RetriesExhausted { last_error: Some(error), .. })
+                if matches!(**error, Error::MintThrottled(_))
+        ),
+        "{abort:?}"
+    );
+}
+
+/// A mint that passed before the subscribe write failed proves the key works,
+/// so the give-up must not report it as rejected.
+#[tokio::test]
+async fn a_passed_mint_makes_an_earlier_rejection_stale() {
+    let mut transport = MockTransport::new();
+    transport.fail_writes_on = Some(2);
+    transport.fail_after = Some(2);
+    let cache = mint_cache(FailThenToken {
+        calls: Arc::new(AtomicUsize::new(0)),
+    });
+    let mut events = spawn_budgeted(
+        Endpoint::Auth,
+        transport.clone(),
+        Some(cache),
+        vec![balances()],
+        4,
+    );
+
+    let abort = abort_of(&transport, &mut events, false).await;
+    assert!(
+        matches!(
+            &abort,
+            Some(AbortCause::RetriesExhausted { last_error: Some(error), .. })
+                if matches!(**error, Error::Transport(_))
+        ),
+        "{abort:?}"
+    );
+}
+
+/// A rejected mint followed by an accepted one no longer explains the give-up,
+/// so a key that works is not reported as rejected.
+#[tokio::test]
+async fn an_accepted_token_clears_an_earlier_rejection() {
+    let transport = MockTransport::new();
+    let cache = mint_cache(FailThenToken {
+        calls: Arc::new(AtomicUsize::new(0)),
+    });
+    let mut events = spawn_budgeted(
+        Endpoint::Auth,
+        transport.clone(),
+        Some(cache),
+        vec![balances()],
+        3,
+    );
+
+    let abort = abort_of(&transport, &mut events, true).await;
+    assert!(
+        matches!(
+            abort,
+            Some(AbortCause::RetriesExhausted {
+                last_error: None,
+                ..
+            })
+        ),
+        "{abort:?}"
+    );
 }
 
 #[tokio::test]
@@ -859,13 +1098,24 @@ async fn a_setup_failure_retries_as_a_first_send_not_a_replay() {
     );
 }
 
+/// A dead host spends the budget too, and the abort carries the dial error.
 #[tokio::test]
-async fn connect_failures_do_not_stop_the_actor() {
+async fn connect_failures_stop_the_actor_after_the_budget() {
     let mut transport = MockTransport::new();
     transport.fail = true;
-    let (_shutdown, _events, _handle) =
-        spawn(Endpoint::Public, transport.clone(), None, vec![], None);
-    wait_until(|| transport.connect_count() >= 3).await;
+    let mut events = spawn_budgeted(Endpoint::Public, transport.clone(), None, vec![], 3);
+
+    let abort = abort_of(&transport, &mut events, false).await;
+    assert!(
+        matches!(
+            &abort,
+            Some(AbortCause::RetriesExhausted { attempts: 3, last_error: Some(error) })
+                if matches!(**error, Error::Transport(_))
+        ),
+        "{abort:?}"
+    );
+    // The first dial and the three retries.
+    assert_eq!(transport.connect_count(), 4);
 }
 
 #[tokio::test]
@@ -922,6 +1172,7 @@ async fn a_session_past_stable_after_resets_the_backoff_schedule() {
                 max: Duration::from_secs(8),
                 jitter_max: Duration::ZERO,
                 stable_after: Duration::from_secs(5),
+                ..ReconnectPolicy::default()
             },
             subs: vec![],
             req_id: None,

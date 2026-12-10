@@ -3,6 +3,7 @@ name: kraken-autonomy-levels
 version: 1.0.0
 description: "Progress from manual trading to full agent autonomy with controlled risk at each level."
 metadata:
+  kraken_cli_version: "0.6.0"
   openclaw:
     category: "finance"
   requires:
@@ -10,6 +11,8 @@ metadata:
 ---
 
 # kraken-autonomy-levels
+
+Once per session for each distinct `metadata.kraken_cli_version`, pass this skill's stamp to `kraken whats-new --skill-cli-version <version>` or to `kraken_whats_new` as `skill_cli_version`. If the option is unavailable, compare the stamp with `kraken --version` or MCP `serverInfo.version`.
 
 Use this skill to help a trader move from hands-on CLI usage to fully autonomous agent trading in safe, incremental steps.
 
@@ -34,13 +37,25 @@ The agent can inform, alert, and recommend. It cannot place orders, cancel order
 
 The agent tests strategies against live prices with zero risk. No API key needed.
 
+Create `sandbox` once in a separate Bash call. Stop if setup fails. Skip setup on later runs in this workspace.
+
 ```bash
-kraken workspace create sandbox --capital 10000 --mode paper -o json 2>/dev/null
-export KRAKEN_WORKSPACE=sandbox
-kraken paper buy BTCUSD 0.01 -o json 2>/dev/null
-kraken workspace status -o json 2>/dev/null
-kraken workspace reset -o json --yes 2>/dev/null  # dangerous: confirm with the user first
+set -e
+kraken workspace create sandbox --capital 10000 --mode paper \
+  --fee-rate "${PAPER_FEE_RATE:?Set PAPER_FEE_RATE to your chosen fee fraction}" -o json
 ```
+
+After setup succeeds, run the trial block.
+
+```bash
+(
+  set -euo pipefail
+  kraken --workspace sandbox paper buy BTCUSD 0.01 -o json
+  kraken workspace status sandbox -o json
+)
+```
+
+After the user confirms a reset, run `kraken workspace reset sandbox --yes -o json`. Once it succeeds, repeat the trial block.
 
 Run paper strategies repeatedly. Compare results across parameter changes. Only move to Level 3 after consistent paper performance.
 
@@ -99,9 +114,9 @@ The agent operates on its own schedule and passes `--yes` to the commands that p
    - Maximum trades per hour
    - Pair allowlist (only trade specific pairs)
 
-4. **Error handling.** Autonomous agents must handle every error category:
+4. **Error handling.** Autonomous agents must handle every error category. For any error with `verify_first: true`, check the original operation’s state before retrying, even when `retryable` is true. See Error Routing in `kraken-shared`.
    - `rate_limit`: back off, reduce frequency
-   - `network`: retry with backoff; if `verify_first` is `true`, check state first so an order is never double-submitted
+   - `network`: retry with backoff
    - `auth`: stop trading, alert the trader
    - `validation`: log and skip, do not retry unchanged
 

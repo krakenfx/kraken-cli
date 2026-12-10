@@ -3,6 +3,7 @@
 //! module only turns flag values into a sink plan.
 
 pub(crate) use kraken_contract::value_types::SinkTarget;
+use kraken_recording::TapeBackend;
 
 /// The recording backend selected by `--to`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
@@ -15,9 +16,15 @@ pub(crate) enum RecordFormat {
 
 impl RecordFormat {
     pub(crate) fn extension(self) -> &'static str {
-        match self {
-            Self::Duckdb => "duckdb",
-            Self::Jsonl => "jsonl",
+        TapeBackend::from(self).extension()
+    }
+}
+
+impl From<RecordFormat> for TapeBackend {
+    fn from(format: RecordFormat) -> Self {
+        match format {
+            RecordFormat::Duckdb => Self::Duckdb,
+            RecordFormat::Jsonl => Self::Jsonl,
         }
     }
 }

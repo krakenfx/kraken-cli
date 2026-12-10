@@ -213,7 +213,7 @@ impl Execute for List {
         let headers = ["Extension", "Kind", "Language", "Entrypoint", "Note"]
             .map(String::from)
             .to_vec();
-        Ok(CommandOutput::new(data, headers, table))
+        Ok(CommandOutput::records(data, headers, table))
     }
 }
 
@@ -346,7 +346,7 @@ metadata:
 
 # __NAME__
 
-A __KIND__ extension over kraken-cli's JSON contract. Run it with:
+A kraken-cli __KIND__ extension over the CLI's JSON contract. Run it with:
 
 ```bash
 __RUN_LINE__

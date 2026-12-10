@@ -27,6 +27,13 @@ pub use sink::DuckdbSink;
 pub use source::DuckdbSource;
 use std::path::Path;
 
+/// Whether the DuckDB tape at `path` holds a recording, by the rule
+/// [`DuckdbSink::open`] bootstraps on. Reads under a shared lock, as a reader.
+pub(crate) fn holds_recording(path: &Path) -> Result<bool> {
+    let _lock = crate::frames::shared_capture_lock(path)?;
+    Ok(!Db::open_read_only(path)?.is_empty()?)
+}
+
 /// One version gate for both DuckDB halves: `_meta` must exist as a table
 /// (probed here — a foreign DuckDB file has none, and querying it would
 /// surface a raw catalog error) and carry a stamp sharing this build's
@@ -133,6 +140,14 @@ impl Db {
             Some(row) => Ok(Some(row.get::<_, String>(0)?)),
             None => Ok(None),
         }
+    }
+
+    /// Whether the database has no tables, so it holds no recording.
+    pub(crate) fn is_empty(&self) -> Result<bool> {
+        Ok(self.scalar_u64(
+            "SELECT count(*) FROM information_schema.tables WHERE table_catalog = \
+             current_database() AND table_schema = 'main'",
+        )? == 0)
     }
 
     /// Run a single-column, single-row query and return it as a `u64` (counts).

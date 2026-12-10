@@ -16,6 +16,21 @@ use std::io::IsTerminal;
 /// string prefix, so one directive covers them all, including new ones.
 const FIRST_PARTY: &str = "kraken";
 
+/// The target of the real-money notices. [`LogConfig::init`] keeps it at INFO,
+/// so no `RUST_LOG` value silences them.
+pub(crate) const REAL_MONEY_TARGET: &str = "kraken::real_money";
+
+/// The target of the driver handoff a composed session start prints first,
+/// kept at INFO for the same reason.
+pub(crate) const HANDOFF_TARGET: &str = "kraken::handoff";
+
+/// The target of the weekly release notice. The update-check opt-outs silence
+/// it, so `RUST_LOG` is kept from becoming another one.
+pub(crate) const RELEASE_TARGET: &str = "kraken::release";
+
+/// The targets no `RUST_LOG` value may silence.
+const NOTICE_TARGETS: [&str; 3] = [REAL_MONEY_TARGET, HANDOFF_TARGET, RELEASE_TARGET];
+
 /// Log output format for diagnostics on stderr.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
 pub enum LogFormat {
@@ -49,7 +64,8 @@ impl LogConfig {
     /// interactive work). This is intentionally independent of `-o`/`--output`,
     /// which formats the command *result* on stdout.
     ///
-    /// Level: `RUST_LOG` owns it entirely; when it is set it wins outright.
+    /// Level: `RUST_LOG` owns it, except that it cannot silence the notice
+    /// targets (`NOTICE_TARGETS`); when it is set it wins over the rest.
     /// `verbose` (the `-v`/`--verbose` flag) is only convenience that raises
     /// the fallback directive (`<this crate>=debug`) applied when
     /// `RUST_LOG` is unset.
@@ -92,8 +108,10 @@ impl LogConfig {
     pub fn init(&self) {
         use tracing_subscriber::EnvFilter;
 
-        let filter = EnvFilter::try_from_default_env()
-            .unwrap_or_else(|_| EnvFilter::new(&self.default_directive));
+        let filter = with_notices(
+            EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| EnvFilter::new(&self.default_directive)),
+        );
 
         let builder = tracing_subscriber::fmt()
             .with_env_filter(filter)
@@ -111,6 +129,20 @@ impl LogConfig {
             }
         }
     }
+}
+
+fn with_notices(filter: tracing_subscriber::EnvFilter) -> tracing_subscriber::EnvFilter {
+    NOTICE_TARGETS.into_iter().fold(filter, |filter, target| {
+        match format!("{target}=info").parse() {
+            Ok(directive) => filter.add_directive(directive),
+            // No subscriber exists yet to carry this. Unreachable for the
+            // constants: each target's narrow-`RUST_LOG` integration test fails if not.
+            Err(error) => {
+                eprintln!("kraken: the {target} log directive did not parse: {error}");
+                filter
+            }
+        }
+    })
 }
 
 #[cfg(test)]

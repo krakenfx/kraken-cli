@@ -22,11 +22,46 @@ use serde_json::{Map, Value};
 use std::collections::BTreeSet;
 use std::{borrow::Borrow, collections::BTreeMap, fmt, sync::Arc};
 
+mod classify;
 mod coerce;
 mod rule;
 mod schema;
 
+pub use classify::Classification;
 pub use rule::Rule;
+
+/// A tool that exposes recovery details in MCP structured content can return
+/// either its normal object or the standard error envelope. Each error
+/// category may add facts alongside the common fields.
+#[derive(Debug, serde::Serialize, schemars::JsonSchema)]
+#[serde(untagged)]
+#[schemars(extend("type" = "object"))]
+#[expect(
+    dead_code,
+    reason = "only its serialized schema is needed for discovery"
+)]
+enum OutputOrError<T> {
+    Output(T),
+    Error {
+        error: kraken_core::ErrorCategory,
+        message: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        #[schemars(with = "String")]
+        code: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        #[schemars(with = "bool")]
+        retryable: Option<bool>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        #[schemars(with = "bool")]
+        verify_first: Option<bool>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        #[schemars(with = "String")]
+        suggestion: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        #[schemars(with = "String")]
+        docs_url: Option<String>,
+    },
+}
 
 /// A tool call's result, which fails only in the ways [`CallError`] names.
 pub type Result<T> = std::result::Result<T, CallError>;
@@ -133,7 +168,8 @@ impl Borrow<str> for ToolName {
 pub enum Effect {
     /// Reads only.
     ReadOnly,
-    /// Writes local state and never the venue: scaffolding, a paper workspace.
+    /// Writes nothing to the account: local state (scaffolding, a paper
+    /// workspace), or product feedback sent to Kraken.
     Local,
     /// Writes local state in its ordinary shape, but one argument points it at
     /// the real account — `workspace create --mode live` allocates real money,
@@ -165,12 +201,35 @@ impl Effect {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Credentials {
-    /// Public data.
+    /// Public data, or local state only.
     None,
     /// The spot REST key.
     Spot,
+    /// The spot REST key, only when the call reaches the real account: the
+    /// account itself, a live workspace, a workspace going live, or a paper
+    /// workspace explicitly copying the account's fee rates.
+    SpotWhenLive,
     /// The futures key, which is a separate credential.
     Futures,
+}
+
+impl Credentials {
+    /// Whether every call signs, whichever account it addresses, so a missing
+    /// key can be refused before anything is asked or sent.
+    pub const fn always_signs(self) -> bool {
+        match self {
+            Self::Spot | Self::Futures => true,
+            Self::None | Self::SpotWhenLive => false,
+        }
+    }
+
+    /// Whether a call can sign at all, so the keys it would sign with matter.
+    pub const fn may_sign(self) -> bool {
+        match self {
+            Self::Spot | Self::SpotWhenLive | Self::Futures => true,
+            Self::None => false,
+        }
+    }
 }
 
 /// A service group. `ValueEnum`, so `kraken-mcp --services market,paper` parses
@@ -340,6 +399,18 @@ fn positionals<T: clap::Args>() -> String {
     rendered.join(" ")
 }
 
+/// `--reduce-only` for the argument `T` reads into `reduce_only`: the long
+/// flag clap derives for clap id `id`, or `--{id}` when it has none.
+pub fn long_flag<T: clap::Args>(id: &str) -> String {
+    let command = T::augment_args(clap::Command::new("leaf"));
+    let long = command
+        .get_arguments()
+        .find(|arg| arg.get_id() == id)
+        .and_then(clap::Arg::get_long)
+        .unwrap_or(id);
+    format!("--{long}")
+}
+
 /// The doc comments one command enum's variants carry, by serde tag.
 ///
 /// A leaf's own description is not on its own type: `/// Place a buy order.`
@@ -428,6 +499,11 @@ pub struct Entry {
     pub effect: Effect,
     pub reach: Reach,
     pub input_schema: Schema,
+    /// The serialized result when the leaf declares a typed response.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub output_schema: Option<Map<String, Value>>,
+    #[serde(skip)]
+    schema_includes_errors: bool,
     /// One invocation an operator could paste. Absent only where no leaf
     /// declares one.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -447,13 +523,11 @@ impl Entry {
     /// variants. Called by [`tools!`](crate::tools).
     pub fn of<T: Classified>(described: &Descriptions) -> Self {
         let mut input_schema = schema_of::<T>();
-        // A list clap marks `required` reaches `serde` as an empty `Vec`, so the
-        // generated schema alone never says it must carry a value. The rule that
-        // refuses the empty call is the declaration; this publishes it.
+        // Rules that imply `required`, which the serde-derived schema cannot state.
         let required: Vec<&str> = T::RULES
             .iter()
             .filter_map(|rule| match rule {
-                Rule::NonEmpty(field) => Some(*field),
+                Rule::NonEmpty(field) | Rule::Given(field) => Some(*field),
                 _ => None,
             })
             .collect();
@@ -469,11 +543,43 @@ impl Entry {
             effect: T::EFFECT,
             reach: T::REACH,
             input_schema,
+            output_schema: None,
+            schema_includes_errors: false,
             example: T::EXAMPLE,
             constraints: T::RULES.iter().map(Rule::requirement).collect(),
             path: T::PATH,
             rules: T::RULES,
         }
+    }
+
+    /// Publish the serialized response, including any nullable fields the leaf
+    /// returns.
+    #[must_use]
+    pub fn with_output<T: serde::Serialize + schemars::JsonSchema>(mut self) -> Self {
+        let mut settings = SchemaSettings::draft2020_12().for_serialize();
+        settings.inline_subschemas = true;
+        settings.meta_schema = None;
+        let mut schema = settings.into_generator().root_schema_for::<T>();
+        schema::unwrap_descriptions(&mut schema);
+        self.output_schema = Some(std::mem::take(schema.ensure_object()));
+        self.schema_includes_errors = false;
+        self
+    }
+
+    /// Including the error envelope lets clients validate failures as
+    /// structured content.
+    #[must_use]
+    pub fn with_output_or_error<T: serde::Serialize + schemars::JsonSchema>(self) -> Self {
+        Self {
+            schema_includes_errors: true,
+            ..self.with_output::<OutputOrError<T>>()
+        }
+    }
+
+    /// Tools without a declared schema and tools whose schema includes the
+    /// error envelope can both publish recovery details as structured content.
+    pub const fn publishes_structured_errors(&self) -> bool {
+        self.output_schema.is_none() || self.schema_includes_errors
     }
 
     /// Where this tool sits in the tree.
@@ -689,6 +795,7 @@ fn prefix(argument: &str) -> String {
 fn classifications() -> Vec<Entry> {
     [
         crate::account::account(),
+        crate::account::fee_actions(),
         crate::auth::auth(),
         crate::command::root(),
         crate::earn::earn(),
@@ -760,6 +867,9 @@ fn classifications() -> Vec<Entry> {
 /// `example` is one invocation an operator could paste. Everything else about a
 /// command is generated; a worked example is the one thing that cannot be.
 ///
+/// `returns` names the type serialized on success. It publishes the same
+/// result schema in the catalog and in MCP discovery.
+///
 /// # The two coordinates
 ///
 /// `in` is the family's **tag chain** and the leaf's tag extends it, giving the
@@ -790,6 +900,9 @@ fn classifications() -> Vec<Entry> {
 ///
 /// Add the variant and its arguments struct, then one line here. Nothing else:
 /// no schema to write, no catalog to edit, no dispatch arm.
+/// `returns(T)` publishes the success schema. Use
+/// `returns(T, structured_errors)` when clients also receive the error
+/// envelope in structured content.
 ///
 /// Three tests hold the table honest, and each fails in a way that names the
 /// mistake:
@@ -810,12 +923,18 @@ fn classifications() -> Vec<Entry> {
 /// list is a family with no tools.
 #[macro_export]
 macro_rules! tools {
+    (@entry $entry:expr) => { $entry };
+    (@entry $entry:expr, $output:ty) => { $entry.with_output::<$output>() };
+    (@entry $entry:expr, $output:ty, structured_errors) => {
+        $entry.with_output_or_error::<$output>()
+    };
     (
         $(#[$meta:meta])*
         fn $family:ident in $groups:tt of $enum:ty {
             $($leaf:ident as $tag:literal =>
                 $service:ident, $effect:ident, $credentials:ident, $reach:ident
                 $(where $($rule:ident($($rule_arg:tt)*)),+ $(,)?)?
+                $(returns($output:ty $(, $errors:ident)?))?
                 $(example $example:literal)?;)*
         }
     ) => {
@@ -838,7 +957,8 @@ macro_rules! tools {
         pub(crate) fn $family() -> Vec<$crate::tool::Entry> {
             // One read of the family enum, shared by its leaves.
             let described = $crate::tool::Descriptions::of::<$enum>();
-            vec![$($crate::tool::Entry::of::<$leaf>(&described),)*]
+            vec![$($crate::tools!(@entry $crate::tool::Entry::of::<$leaf>(&described)
+                $(, $output $(, $errors)?)?),)*]
         }
     };
 }
@@ -886,6 +1006,20 @@ mod tests {
         assert!(
             phantom.is_empty(),
             "classifications whose command the CLI does not have: {phantom:?}"
+        );
+    }
+
+    #[test]
+    fn release_output_joins_wrapped_prose_and_preserves_nullable_values() {
+        let entry = Surface::shared().get("kraken_whats_new").unwrap();
+        let properties = &entry.output_schema.as_ref().unwrap()["properties"];
+        for field in ["releases", "active_fee_promotions"] {
+            let prose = properties[field]["description"].as_str().unwrap();
+            assert_eq!(prose, schema::unwrap_prose(prose), "{field}");
+        }
+        assert_eq!(
+            properties["active_fee_promotions"]["type"],
+            serde_json::json!(["array", "null"])
         );
     }
 
@@ -971,7 +1105,10 @@ mod tests {
             let required = required_arguments(tool);
             for arg in command.get_arguments() {
                 let id = arg.get_id().as_str();
-                if arg.is_required_set() || !required.contains(&id) {
+                if arg.is_required_set()
+                    || !required.contains(&id)
+                    || stands_in_for_a_command_line_only_argument(command, tool, arg)
+                {
                     continue;
                 }
                 wrong.push(format!("{cli} --{id}"));
@@ -1134,13 +1271,24 @@ mod tests {
             if !tool.reach.is_tool() {
                 return;
             }
+            // A tool call cannot give an argument its schema leaves out.
+            let callable = |name| schema::advertises(&tool.input_schema, name);
             for arg in command.get_arguments() {
                 let id = arg.get_id().as_str();
                 for other in command.get_arg_conflicts_with(arg) {
                     let other_id = other.get_id().as_str();
-                    let declared = tool.rules.iter().any(|rule| {
-                        rule.mentions().contains(&id) && rule.mentions().contains(&other_id)
-                    });
+                    let declared = match (callable(id), callable(other_id)) {
+                        (true, true) => tool.rules.iter().any(|rule| {
+                            rule.mentions().contains(&id) && rule.mentions().contains(&other_id)
+                        }),
+                        (true, false) => {
+                            stands_in_for_a_command_line_only_argument(command, tool, arg)
+                        }
+                        (false, true) => {
+                            stands_in_for_a_command_line_only_argument(command, tool, other)
+                        }
+                        (false, false) => false,
+                    };
                     if !declared {
                         undeclared.push(format!("{cli}: {id} vs {other_id}"));
                     }
@@ -1153,6 +1301,90 @@ mod tests {
         );
     }
 
+    /// The other direction for `Excludes`: a rule clap does not also enforce
+    /// would let the command line take what a tool call refuses.
+    #[test]
+    fn every_excludes_rule_is_a_clap_conflict() {
+        let mut unenforced = Vec::new();
+        each_clap_leaf(|command, cli, tool| {
+            for rule in tool.rules {
+                let Rule::Excludes(field, others) = rule else {
+                    continue;
+                };
+                let Some(arg) = command.get_arguments().find(|arg| arg.get_id() == *field) else {
+                    unenforced.push(format!("{cli}: no `{field}` argument"));
+                    continue;
+                };
+                let conflicts: Vec<&str> = command
+                    .get_arg_conflicts_with(arg)
+                    .iter()
+                    .map(|other| other.get_id().as_str())
+                    .collect();
+                for other in *others {
+                    if !conflicts.contains(other) {
+                        unenforced.push(format!("{cli}: {field} vs {other}"));
+                    }
+                }
+            }
+        });
+        assert!(
+            unenforced.is_empty(),
+            "an Excludes rule clap does not enforce: {unenforced:#?}"
+        );
+    }
+
+    /// A group clap requires one of is refused of a tool call giving none,
+    /// which the empty-call test cannot see beside a required `order_id`.
+    #[test]
+    fn every_required_argument_group_is_declared() {
+        let mut undeclared = Vec::new();
+        each_clap_leaf(|command, cli, tool| {
+            if !tool.reach.is_tool() {
+                return;
+            }
+            for group in command.get_groups().filter(|group| group.is_required_set()) {
+                let mut members: Vec<&str> = group.get_args().map(clap::Id::as_str).collect();
+                members.sort_unstable();
+                // `is_multiple` takes `&mut self` in clap 4.
+                let multiple = group.clone().is_multiple();
+                let declared = tool.rules.iter().any(|rule| {
+                    let mut mentioned = rule.mentions();
+                    mentioned.sort_unstable();
+                    let kind_matches = if multiple {
+                        matches!(rule, Rule::AtLeastOne(_))
+                    } else {
+                        matches!(rule, Rule::ExactlyOne(_))
+                    };
+                    kind_matches && mentioned == members
+                });
+                if !declared {
+                    undeclared.push(format!("{cli}: {members:?}"));
+                }
+            }
+        });
+        assert!(
+            undeclared.is_empty(),
+            "clap requires one of these; no rule tells a tool call so: {undeclared:#?}"
+        );
+    }
+
+    /// A `Given` argument the command line may replace with one no tool call
+    /// can send, as `feedback --input-file` replaces `input_string`.
+    fn stands_in_for_a_command_line_only_argument(
+        command: &clap::Command,
+        tool: &Entry,
+        arg: &clap::Arg,
+    ) -> bool {
+        let id = arg.get_id().as_str();
+        tool.rules
+            .iter()
+            .any(|rule| matches!(rule, Rule::Given(field) if *field == id))
+            && command
+                .get_arg_conflicts_with(arg)
+                .iter()
+                .any(|other| !schema::advertises(&tool.input_schema, other.get_id().as_str()))
+    }
+
     /// clap's `requires` gets no [`Rule`] counterpart, and cannot get one
     /// generically: clap exposes no getter for it, so — unlike
     /// `conflicts_with`,
@@ -1161,7 +1393,7 @@ mod tests {
     /// held is that the attribute only ever sits where it costs nothing: on a
     /// leaf no client can call, where clap is the only parser a value meets.
     ///
-    /// All five of today's sit on `auth set` (interactive), `recipe run` and
+    /// All five of today's sit on `auth set` (withheld), `recipe run` and
     /// `session start` (both streams). When this fails, either one of those
     /// became callable or a callable leaf grew a `requires` — and the
     /// requirement then needs restating as a `Rule::Requires`, which does
@@ -1395,14 +1627,26 @@ mod tests {
         );
     }
 
+    #[test]
+    fn malformed_paid_arguments_cannot_fall_back_to_an_account_fee_quote() {
+        let result = call_command(
+            "kraken_fees_paid",
+            serde_json::json!({"start":"yesterday", "end":200}),
+        );
+        assert!(
+            result.is_err(),
+            "a malformed receipt must not become a different tool: {result:?}"
+        );
+    }
+
     /// A refusal an agent can act on names the argument, not just the type.
     #[test]
     fn a_deserialize_failure_names_the_argument() {
         let err = call_command(
             "kraken_ohlc",
-            serde_json::json!({"pair": "XBTUSD", "since": 5}),
+            serde_json::json!({"pair": "XBTUSD", "since": "yesterday"}),
         )
-        .expect_err("since is a string");
+        .expect_err("since is a unix timestamp");
         assert!(err.to_string().contains("`since`"), "{err}");
     }
 
@@ -1422,13 +1666,54 @@ mod tests {
         Surface::shared().command(tool, arguments.as_object().cloned().expect("an object"))
     }
 
+    /// A model that names a path would upload a file the user never saw.
+    #[test]
+    fn a_feedback_tool_call_cannot_name_a_file_to_upload() {
+        let err = call_command(
+            "kraken_feedback",
+            serde_json::json!({"feedback_type": "bug", "input_file": "/etc/hosts"}),
+        )
+        .expect_err("input_file is command-line only");
+        assert!(matches!(err, CallError::UnknownArgument { .. }), "{err}");
+    }
+
+    /// A tool call's only body source is `input_string`, so omitting it is
+    /// refused before the seam.
+    #[test]
+    fn a_feedback_tool_call_needs_an_inline_body() {
+        let err = call_command(
+            "kraken_feedback",
+            serde_json::json!({"feedback_type": "bug"}),
+        )
+        .expect_err("no body");
+        assert!(matches!(err, CallError::Shape { .. }), "{err}");
+    }
+
+    /// The inline body is the one way a tool call submits feedback.
+    #[test]
+    fn a_feedback_tool_call_with_an_inline_body_is_accepted() {
+        let command = call_command(
+            "kraken_feedback",
+            serde_json::json!({"feedback_type": "bug", "input_string": "slow"}),
+        )
+        .expect("an inline body is enough");
+        assert!(
+            matches!(
+                &command,
+                Command::Feedback(f)
+                    if f.input_string.as_deref() == Some("slow") && f.input_file.is_none()
+            ),
+            "{command:?}"
+        );
+    }
+
     /// The published usage carries the positional order, which no schema
     /// records.
     #[test]
     fn the_published_usage_shows_the_positional_order() {
         let surface = Surface::shared();
         let buy = surface.get("kraken_order_buy").expect("order buy");
-        assert_eq!(buy.usage, "kraken order buy <PAIR> <VOLUME>");
+        assert_eq!(buy.usage, "kraken order buy <PAIR> [VOLUME]");
         let balance = surface.get("kraken_balance").expect("balance");
         assert_eq!(
             balance.usage, "kraken balance",
@@ -1479,7 +1764,11 @@ mod tests {
             walk_clap_leaves(sub, path, visit);
             path.pop();
         }
-        if children == 0 && !path.is_empty() {
+        if !path.is_empty()
+            && (children == 0
+                || !command.is_subcommand_required_set()
+                    && !command.is_arg_required_else_help_set())
+        {
             visit(command, path);
         }
     }
@@ -1494,6 +1783,16 @@ mod tests {
     /// The leaves where a divergence would misprice or misroute real money, so
     /// each is pinned rather than trusted to the generic checks above.
     const PARITY: &[Parity] = &[
+        Parity {
+            tool: "kraken_fees",
+            arguments: || serde_json::json!({"pairs":["BTC/USD"]}),
+            argv: &["fees", "BTC/USD"],
+        },
+        Parity {
+            tool: "kraken_fees_paid",
+            arguments: || serde_json::json!({"start":100,"end":200}),
+            argv: &["fees", "paid", "--start", "100", "--end", "200"],
+        },
         Parity {
             tool: "kraken_order_buy",
             arguments: || serde_json::json!({"pair": "BTCUSD", "volume": "0.5", "type": "limit", "price": "50000"}),
@@ -1539,8 +1838,8 @@ mod tests {
         },
         Parity {
             tool: "kraken_futures_paper_init",
-            arguments: || serde_json::json!({}),
-            argv: &["futures", "paper", "init"],
+            arguments: || serde_json::json!({"fee_rate": "0.001"}),
+            argv: &["futures", "paper", "init", "--fee-rate", "0.001"],
         },
         Parity {
             tool: "kraken_futures_order_buy",
@@ -1665,5 +1964,14 @@ mod tests {
         assert!(!Effect::LocalOrLive.is_dangerous());
         assert!(!Effect::ReadOnly.is_dangerous());
         assert!(!Effect::Dangerous.is_paper_safe());
+    }
+
+    /// A refusal names the flag an operator typed, not the field it fills.
+    #[test]
+    fn a_clap_id_resolves_to_the_flag_clap_reads_it_from() {
+        use crate::order::OrderRequest;
+        assert_eq!(long_flag::<OrderRequest>("reduce_only"), "--reduce-only");
+        assert_eq!(long_flag::<OrderRequest>("type"), "--type");
+        assert_eq!(long_flag::<OrderRequest>("no_such_arg"), "--no_such_arg");
     }
 }

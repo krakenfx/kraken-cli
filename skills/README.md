@@ -4,6 +4,12 @@
 
 See the full [Skills Index](INDEX.md) for the complete categorized list.
 
+To check the copy your agent loaded, read `metadata.kraken_cli_version` in
+its `SKILL.md`. Pass that value to `kraken whats-new --skill-cli-version
+<VERSION>` or as `skill_cli_version` to the MCP tool `kraken_whats_new`.
+The report warns when the skill predates the installed CLI. Copies shipped
+before this metadata was added have no release stamp to compare.
+
 ## Skill Types
 
 - **Core** (7): Setup, shared contract, autonomy levels, MCP integration, rate limits, order types, error recovery

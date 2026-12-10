@@ -1,9 +1,10 @@
 ---
 source: crates/kraken-app/src/commands/rest_contract.rs
-expression: "json!({\n    \"data\": output.data, \"headers\": output.headers, \"rows\": output.rows,\n    \"footer\": output.footer,\n})"
+expression: json_text(published)
 ---
 {
   "data": {
+    "order_id": "cb4e34f6-4eb3-4d4b-9724-4c3035b99d47",
     "result": "success",
     "cancelStatus": {
       "status": "cancelled",
@@ -36,6 +37,10 @@ expression: "json!({\n    \"data\": output.data, \"headers\": output.headers, \"
     "Value"
   ],
   "rows": [
+    [
+      "order_id",
+      "cb4e34f6-4eb3-4d4b-9724-4c3035b99d47"
+    ],
     [
       "result",
       "success"

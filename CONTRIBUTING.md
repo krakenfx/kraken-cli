@@ -60,7 +60,7 @@ easy to find.
 
 - Follow existing patterns in the codebase.
 - Before submitting, run `just ready`. It needs
-  [just](https://github.com/casey/just), plus Node.js 22.23.4 or later and npm
+  [just](https://github.com/casey/just), plus Node.js 26.13.1 or later and npm
   for the Markdown formatters: run `just install-tools` once first. `just ready`
   is the single source of truth for the quality gates maintainers run before
   merging (`fmt`, `toml`, `markdown`, `clippy`, `test`, `catalog-check`, `docs`,

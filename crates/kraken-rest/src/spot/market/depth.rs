@@ -1,7 +1,7 @@
 use crate::{
     Delivery, KeyedRows, Pair,
-    decimal::Wire,
-    spot::{Endpoint, Public, sealed::Sealed, vocabulary::AssetClass},
+    decimal::Number,
+    spot::{Endpoint, Public, sealed::Sealed, vocabulary::PairClass},
 };
 use rust_decimal::Decimal;
 use serde::{Deserialize, Deserializer, Serialize, de};
@@ -14,7 +14,7 @@ pub struct DepthQuery {
     pub pair: Pair,
     /// Levels per side.
     pub count: Option<u32>,
-    pub asset_class: Option<AssetClass>,
+    pub asset_class: Option<PairClass>,
 }
 
 /// One pair's L2 book. Kraken nests it under the wire pair name; with one pair
@@ -35,7 +35,7 @@ pub struct Level {
 
 impl<'de> Deserialize<'de> for Level {
     fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-        let (Wire(price), Wire(volume), timestamp) = Deserialize::deserialize(d)?;
+        let (Number(price), Number(volume), timestamp) = Deserialize::deserialize(d)?;
         Ok(Self {
             price,
             volume,

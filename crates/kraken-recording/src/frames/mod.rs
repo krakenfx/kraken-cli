@@ -132,6 +132,30 @@ mod tests {
         }
     }
 
+    /// A destination with no metadata to stamp, whose close is observable.
+    struct Unstamped;
+
+    impl Sink for Unstamped {
+        type Item = ChannelMessage;
+
+        fn record(&mut self, _batch: &[ChannelMessage]) -> Result<()> {
+            Ok(())
+        }
+
+        fn close(self) -> Result<()> {
+            Err(Error::Rejected("closed".into()))
+        }
+    }
+
+    impl CaptureSink for Unstamped {}
+
+    /// A summary with nowhere to go must not skip the close and its flush.
+    #[test]
+    fn finalizing_an_unstamped_sink_closes_it() {
+        let finalized = Unstamped.finalize(RecordingIntegrity::now());
+        assert!(matches!(finalized, Err(Error::Rejected(reason)) if reason == "closed"));
+    }
+
     proptest! {
         /// The clamp is exactly the running maximum: `out[i] == max(in[..=i])`.
         /// This single postcondition subsumes non-decreasing, never-rewinding,

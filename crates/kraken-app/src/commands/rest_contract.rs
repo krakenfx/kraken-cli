@@ -5,19 +5,14 @@
 //! Data-driven: a case is an argv plus the venue routes it hits. Adding
 //! coverage is adding a row.
 
-use super::{Command, test_support::venue_ctx};
-use crate::cli::Cli;
-use clap::Parser;
-use serde_json::json;
-use wiremock::{
-    Mock, MockServer, ResponseTemplate,
-    matchers::{path, query_param},
+use super::test_support::{
+    assert_output_schema, fixture, mount_at, mount_private, parse, venue_ctx,
 };
-
-const FIXTURES: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../kraken-rest/fixtures");
+use serde_json::json;
+use wiremock::MockServer;
 
 /// A venue route: requests to `path` (carrying `query`, when set) answer with
-/// the fixture file at `fixture`, relative to [`FIXTURES`].
+/// the fixture file at `fixture`, relative to the REST client's fixtures.
 #[derive(Clone, Copy)]
 struct Route {
     path: &'static str,
@@ -102,12 +97,20 @@ const CASES: &[Case] = &[
     public(
         "pairs",
         &["pairs"],
-        &[at("/0/public/AssetPairs", "spot/AssetPairs.json")],
+        &[at_query(
+            "/0/public/AssetPairs",
+            ("assetVersion", "1"),
+            "spot/AssetPairs.display-names.json",
+        )],
     ),
     public(
         "pairs_tokenized",
         &["pairs", "--asset-class", "tokenized_asset"],
-        &[at("/0/public/AssetPairs", "spot/AssetPairs.tokenized.json")],
+        &[at_query(
+            "/0/public/AssetPairs",
+            ("assetVersion", "1"),
+            "spot/AssetPairs.tokenized.display-names.json",
+        )],
     ),
     public(
         "ticker",
@@ -167,6 +170,11 @@ const CASES: &[Case] = &[
         &["trade-balance", "--asset", "ZUSD"],
         "TradeBalance",
     ),
+    private(
+        "workspace_status_default",
+        &["workspace", "status", "default"],
+        "TradeBalance",
+    ),
     private("open_orders", &["open-orders"], "OpenOrders"),
     private("closed_orders", &["closed-orders"], "ClosedOrders"),
     private(
@@ -181,6 +189,15 @@ const CASES: &[Case] = &[
         "QueryTrades",
     ),
     private("positions", &["positions"], "OpenPositions"),
+    // `--consolidation market` answers one row per pair, as an array.
+    public(
+        "positions_consolidated",
+        &["positions", "--consolidation", "market"],
+        &[at(
+            "/0/private/OpenPositions",
+            "spot/OpenPositions.consolidated.synthetic.json",
+        )],
+    ),
     private("ledgers", &["ledgers"], "Ledgers"),
     private(
         "query_ledgers",
@@ -188,6 +205,37 @@ const CASES: &[Case] = &[
         "QueryLedgers",
     ),
     private("volume", &["volume", "--pair", "BTCUSD"], "TradeVolume"),
+    // TradeVolume, then AssetPairs names each key: xStocks keys in a request of
+    // their own.
+    public(
+        "fees",
+        &["fees", "BTC/USD", "AAPLx/USD"],
+        &[
+            at("/0/private/TradeVolume", "spot/TradeVolume-schedules.json"),
+            at_query(
+                "/0/public/AssetPairs",
+                ("aclass", "tokenized_asset"),
+                "spot/AssetPairs-fee-keys-tokenized.json",
+            ),
+            at_query(
+                "/0/public/AssetPairs",
+                ("pair", "XXBTZUSD,USDTZUSD"),
+                "spot/AssetPairs-fee-keys.json",
+            ),
+        ],
+    ),
+    public(
+        "fees_side",
+        &[
+            "fees", "BTC/USD", "--side", "buy", "--volume", "0.001", "--price", "60000",
+        ],
+        &[
+            at("/0/private/TradeVolume", "spot/TradeVolume-schedules.json"),
+            at("/0/public/AssetPairs", "spot/AssetPairs-fee-keys.json"),
+            at("/0/public/Ticker", "spot/Ticker-fee-key.json"),
+            at("/0/public/Assets", "spot/Assets-ZUSD.json"),
+        ],
+    ),
     private(
         "export_report",
         &[
@@ -207,7 +255,9 @@ const CASES: &[Case] = &[
     private("export_delete", &["export-delete", "ABCD"], "RemoveExport"),
     // Trading that writes no local journal: validate-only placement and the
     // in-place modifications.
-    private(
+    // Kraken's verdict plus the CLI's estimate from the account's rates and
+    // the book.
+    public(
         "order_buy_validate",
         &[
             "order",
@@ -220,7 +270,35 @@ const CASES: &[Case] = &[
             "50000",
             "--validate",
         ],
-        "AddOrder",
+        &[
+            at("/0/private/AddOrder", "spot/AddOrder.json"),
+            at("/0/private/TradeVolume", "spot/TradeVolume-schedules.json"),
+            at("/0/public/AssetPairs", "spot/AssetPairs-fee-keys.json"),
+            at("/0/public/Ticker", "spot/Ticker-fee-key.json"),
+            at("/0/public/Assets", "spot/Assets-ZUSD.json"),
+        ],
+    ),
+    // A key without Query Funds: TradeVolume refuses, the verdict stays.
+    public(
+        "order_buy_validate_cost_unread",
+        &[
+            "order",
+            "buy",
+            "BTCUSD",
+            "0.001",
+            "--type",
+            "limit",
+            "--price",
+            "50000",
+            "--validate",
+        ],
+        &[
+            at("/0/private/AddOrder", "spot/AddOrder.json"),
+            at(
+                "/0/private/TradeVolume",
+                "spot/TradeVolume.permission-denied.synthetic.json",
+            ),
+        ],
     ),
     private(
         "order_amend",
@@ -297,9 +375,9 @@ const CASES: &[Case] = &[
             "USD",
             "1000",
             "--from",
-            "Spot",
+            "Spot Wallet",
             "--to",
-            "Futures",
+            "Futures Wallet",
         ],
         "WalletTransfer",
     ),
@@ -539,6 +617,22 @@ const CASES: &[Case] = &[
         "trading.post_sendorder.json",
     ),
     futures(
+        "futures_order_sell",
+        &[
+            "futures",
+            "order",
+            "sell",
+            "PF_XBTUSD",
+            "1",
+            "--type",
+            "limit",
+            "--price",
+            "50000",
+        ],
+        "/sendorder",
+        "trading.post_sendorder.json",
+    ),
+    futures(
         "futures_edit_order",
         &[
             "futures",
@@ -617,7 +711,7 @@ const CASES: &[Case] = &[
     ),
 ];
 
-/// A command answered by public routes.
+/// A command answered by the given routes, private paths included.
 const fn public(
     name: &'static str,
     argv: &'static [&'static str],
@@ -677,36 +771,6 @@ async fn mount(server: &MockServer, route: &Route) {
     mount_at(server, route.path, route.query, route.fixture).await;
 }
 
-async fn mount_private(server: &MockServer, endpoint: &str) {
-    let fixture = format!("spot/{}.json", endpoint.replace('/', "_"));
-    mount_at(server, &format!("/0/private/{endpoint}"), None, &fixture).await;
-}
-
-async fn mount_at(server: &MockServer, at: &str, query: Option<(&str, &str)>, fixture: &str) {
-    let body = std::fs::read_to_string(format!("{FIXTURES}/{fixture}"))
-        .unwrap_or_else(|e| panic!("fixture {fixture}: {e}"));
-    let mock = Mock::given(path(at));
-    let mock = match query {
-        Some((key, value)) => mock.and(query_param(key, value)),
-        None => mock,
-    };
-    let content_type = if fixture.ends_with(".csv") {
-        "text/csv"
-    } else {
-        "application/json"
-    };
-    mock.respond_with(ResponseTemplate::new(200).set_body_raw(body, content_type))
-        .mount(server)
-        .await;
-}
-
-fn parse(argv: &[&str]) -> Command {
-    let cli = Cli::try_parse_from(std::iter::once("kraken").chain(argv.iter().copied()))
-        .unwrap_or_else(|e| panic!("{argv:?} does not parse: {e}"));
-    cli.command
-        .unwrap_or_else(|| panic!("{argv:?} names no command"))
-}
-
 #[tokio::test]
 async fn every_rest_command_keeps_its_published_output() {
     for case in CASES {
@@ -727,17 +791,303 @@ async fn every_rest_command_keeps_its_published_output() {
             }
         }
         let ctx = venue_ctx(server.uri(), "test-api-key");
-        let output = super::execute_command(&ctx, parse(case.argv))
+        let command = parse(case.argv);
+        let tool = kraken_contract::tool::ToolName::from(command.classification().path);
+        let output = super::execute_command(&ctx, command)
             .await
             .unwrap_or_else(|e| panic!("{}: {e}", case.name));
-        insta::assert_json_snapshot!(
-            case.name,
-            json!({
-                "data": output.data,
-                "headers": output.headers,
-                "rows": output.rows,
-                "footer": output.footer,
-            })
-        );
+        let tool = tool.to_string();
+        let entry = kraken_contract::tool::Surface::shared().get(&tool).unwrap();
+        if entry.output_schema.is_some() {
+            let reply = super::execute_command(
+                &ctx.for_tool_server(crate::LocalFiles::Refused),
+                parse(case.argv),
+            )
+            .await
+            .unwrap_or_else(|e| panic!("{tool}: {e}"));
+            assert_output_schema(&tool, &reply.data);
+        }
+        snapshot(case.name, output);
     }
+}
+
+#[tokio::test]
+async fn futures_batch_input_forms_sign_the_same_venue_request() {
+    let server = MockServer::start().await;
+    mount_at(
+        &server,
+        "/batchorder",
+        None,
+        "futures/trading.post_batchorder.json",
+    )
+    .await;
+    let ctx = venue_ctx(server.uri(), "test-api-key");
+    let array = r#"[{"order":"send","order_tag":"1","orderType":"lmt","symbol":"PF_XBTUSD","side":"buy","size":1,"limitPrice":50000}]"#;
+    let envelope = format!(r#"{{"batchOrder":{array}}}"#);
+    let files = tempfile::tempdir().unwrap();
+    for (name, input) in [("array", array), ("envelope", &envelope)] {
+        let file = files.path().join(name);
+        std::fs::write(&file, input).unwrap();
+        for arg in [input.to_owned(), format!("@{}", file.display())] {
+            super::execute_command(&ctx, parse(&["futures", "batch-order", &arg]))
+                .await
+                .unwrap();
+        }
+    }
+    // Some Windows editors start a UTF-8 file with a byte order mark.
+    let marked = files.path().join("marked");
+    std::fs::write(&marked, format!("\u{feff}{envelope}")).unwrap();
+    let arg = format!("@{}", marked.display());
+    super::execute_command(&ctx, parse(&["futures", "batch-order", &arg]))
+        .await
+        .unwrap();
+    let requests = server.received_requests().await.unwrap();
+    assert_eq!(requests.len(), 5);
+    for request in requests {
+        let form: Vec<_> = url::form_urlencoded::parse(&request.body).collect();
+        assert_eq!(form, [("json".into(), envelope.as_str().into())]);
+    }
+}
+
+#[tokio::test]
+async fn a_refused_futures_batch_signs_nothing() {
+    let server = MockServer::start().await;
+    let ctx = venue_ctx(server.uri(), "test-api-key");
+    for invalid in [
+        r#"{"batchOrders":[]}"#,
+        r#"[{"order":"cancel","order_id":"abc","orderId":"typo"}]"#,
+        "[]",
+        r#"{"batchOrder":[]}"#,
+        r#"[{"order":"send","order_tag":"1","orderType":"trailing_stop","symbol":"PF_XBTUSD",
+            "side":"sell","size":1,"trailingStopMaxDeviation":60,
+            "trailingStopDeviationUnit":"PERCENT"}]"#,
+        r#"[{"order":"edit","order_id":"abc","trailingStopMaxDeviation":0.05,
+            "trailingStopDeviationUnit":"PERCENT"}]"#,
+    ] {
+        let error = super::execute_command(&ctx, parse(&["futures", "batch-order", invalid]))
+            .await
+            .unwrap_err();
+        assert_eq!(error.to_json_envelope()["error"], "validation");
+    }
+    assert!(server.received_requests().await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn a_tool_call_naming_a_local_file_reads_nothing_and_sends_nothing() {
+    let server = MockServer::start().await;
+    let ctx = venue_ctx(server.uri(), "test-api-key").for_tool_server(crate::LocalFiles::Refused);
+    let files = tempfile::tempdir().unwrap();
+    let file = files.path().join("orders.json");
+    std::fs::write(&file, "[]").unwrap();
+    let path = file.display().to_string();
+    let at_path = format!("@{path}");
+    for argv in [
+        &["futures", "batch-order", &at_path][..],
+        &["futures", "paper", "batch-order", &at_path],
+        &["order", "batch", &path, "--pair", "BTC/USD", "--validate"],
+    ] {
+        let error = super::execute_command(&ctx, parse(argv)).await.unwrap_err();
+        assert_eq!(error.to_json_envelope()["error"], "validation", "{argv:?}");
+        assert!(error.to_string().contains("--allow-local-files"), "{error}");
+    }
+    assert!(server.received_requests().await.unwrap().is_empty());
+}
+
+fn strip_iso_fields(value: &mut serde_json::Value, found: &mut std::collections::BTreeSet<String>) {
+    match value {
+        serde_json::Value::Object(fields) => fields.retain(|key, value| {
+            if key.ends_with("_iso") {
+                let timestamp = value.as_str().unwrap();
+                assert!(timestamp.ends_with('Z'), "{key}: {timestamp}");
+                chrono::DateTime::parse_from_rfc3339(timestamp).unwrap();
+                found.insert(key.clone());
+                false
+            } else {
+                strip_iso_fields(value, found);
+                true
+            }
+        }),
+        serde_json::Value::Array(rows) => {
+            for row in rows {
+                strip_iso_fields(row, found);
+            }
+        }
+        _ => {}
+    }
+}
+
+#[tokio::test]
+async fn iso_reads_preserve_every_unix_field_and_match_the_published_schemas() {
+    use wiremock::{Mock, ResponseTemplate, matchers::path};
+
+    let reads: &[(&str, &[&str])] = &[
+        (
+            "open_orders",
+            &["expiretm_iso", "opentm_iso", "starttm_iso"],
+        ),
+        ("closed_orders", &["closetm_iso", "opentm_iso"]),
+        ("query_orders", &["closetm_iso", "opentm_iso"]),
+        ("trades_history", &["time_iso"]),
+        ("query_trades", &["time_iso"]),
+        ("positions", &["rollovertm_iso", "time_iso"]),
+        ("positions_consolidated", &[]),
+        ("ledgers", &["time_iso"]),
+        ("query_ledgers", &["time_iso"]),
+        ("trades", &["time_iso"]),
+        ("spreads", &["last_iso", "time_iso"]),
+    ];
+    for &(name, expected) in reads {
+        let case = CASES.iter().find(|case| case.name == name).unwrap();
+        let server = MockServer::start().await;
+        match case.answers {
+            Answers::Private(endpoint) => {
+                let mut body = fixture(&format!("{endpoint}.json"));
+                // Captured pages omit the opaque cursor; exercise it alongside a nonzero total.
+                if matches!(
+                    endpoint,
+                    "OpenOrders" | "ClosedOrders" | "TradesHistory" | "Ledgers"
+                ) {
+                    body["result"]["cursor"] = json!({"next": "opaque:00042"});
+                    if endpoint != "OpenOrders" {
+                        body["result"]["count"] = json!(137);
+                    }
+                }
+                if endpoint == "OpenOrders" {
+                    let scheduled = &mut body["result"]["open"]["OQCLML-BW3P3-BUCMWZ"];
+                    scheduled["starttm"] = json!(1_688_667_000);
+                    scheduled["expiretm"] = json!(1_688_670_000);
+                }
+                Mock::given(path(format!("/0/private/{endpoint}")))
+                    .respond_with(ResponseTemplate::new(200).set_body_json(body))
+                    .mount(&server)
+                    .await;
+            }
+            Answers::Public(routes) => {
+                for route in routes {
+                    mount(&server, route).await;
+                }
+            }
+            _ => unreachable!("timestamped reads use Spot fixtures"),
+        }
+        let ctx =
+            venue_ctx(server.uri(), "test-api-key").for_tool_server(crate::LocalFiles::Refused);
+        let unix = super::execute_command(&ctx, parse(case.argv))
+            .await
+            .unwrap();
+        let argv = [case.argv, &["--time-format", "iso8601"]].concat();
+        let mut iso = super::execute_command(&ctx, parse(&argv)).await.unwrap();
+        if matches!(name, "open_orders" | "closed_orders" | "query_orders") {
+            assert_output_schema(&format!("kraken_{name}"), &iso.data);
+        }
+        assert!(!iso.rows.is_empty(), "{name}");
+        for row in &iso.rows {
+            assert_eq!(row.len(), iso.headers.len(), "{name}");
+        }
+        insta::assert_snapshot!(
+            format!("{name}_iso_table"),
+            json_text(json!({"headers": iso.headers, "rows": iso.rows}))
+        );
+        let mut found = std::collections::BTreeSet::new();
+        strip_iso_fields(&mut iso.data, &mut found);
+        assert_eq!(
+            found.iter().map(String::as_str).collect::<Vec<_>>(),
+            expected,
+            "{name}"
+        );
+        assert_eq!(iso.data, unix.data, "{name}");
+    }
+}
+
+#[tokio::test]
+async fn order_time_views_keep_raw_values_and_mcp_publishes_l3_nanoseconds_as_text() {
+    let server = MockServer::start().await;
+    mount_private(&server, "OpenOrders").await;
+    mount_private(&server, "Level3").await;
+    let mut ctx = venue_ctx(server.uri(), "test-api-key");
+    for frontend in [
+        kraken_attribution::FrontEnd::Cli,
+        kraken_attribution::FrontEnd::Mcp(None),
+    ] {
+        let mcp = matches!(frontend, kraken_attribution::FrontEnd::Mcp(_));
+        ctx.front_end = frontend;
+        let orders =
+            super::execute_command(&ctx, parse(&["open-orders", "--time-format", "iso8601"]))
+                .await
+                .unwrap();
+        let order = &orders.data["open"]["OQCLML-BW3P3-BUCMWZ"];
+        assert_eq!(order["order_id"], "OQCLML-BW3P3-BUCMWZ");
+        assert_eq!(order["order_type"], order["descr"]["ordertype"]);
+        assert_eq!(orders.headers.len(), orders.rows[0].len());
+        assert!(orders.headers.iter().any(|name| name == "Type"));
+        assert_eq!(order["opentm"], "1688666559.8974");
+        assert_eq!(order["opentm_iso"], "2023-07-06T18:02:39.8974Z");
+        assert_eq!(order["starttm"], "0");
+        assert!(order.get("starttm_iso").is_none());
+        assert!(order.get("closetm_iso").is_none());
+        let book = super::execute_command(&ctx, parse(&["orderbook-l3", "BTC/USD"]))
+            .await
+            .unwrap();
+        let ts = &book.data["bids"][0]["timestamp"];
+        if mcp {
+            assert_eq!(ts, "1765622008594292000");
+        } else {
+            assert_eq!(ts.as_u64(), Some(1_765_622_008_594_292_000));
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_spot_batch_identifies_only_the_orders_that_were_placed() {
+    use wiremock::{Mock, ResponseTemplate, matchers::path};
+    let server = MockServer::start().await;
+    let mut mixed = fixture("AddOrderBatch.json");
+    mixed["result"]["orders"][1] = json!({"error": "EOrder:Insufficient funds"});
+    Mock::given(path("/0/private/AddOrderBatch"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(mixed))
+        .mount(&server)
+        .await;
+    let root = tempfile::tempdir().unwrap();
+    let batch = root.path().join("orders.json");
+    std::fs::write(&batch, r#"[{"ordertype":"limit","type":"buy","volume":"0.803","price":"28300"},
+                              {"ordertype":"limit","type":"sell","volume":"0.105","price":"36000"}]"#).unwrap();
+    let ctx = venue_ctx(server.uri(), "test-api-key");
+    let cmd = parse(&[
+        "order",
+        "batch",
+        batch.to_str().unwrap(),
+        "--pair",
+        "XBTUSD",
+    ]);
+    let output = super::execute_command(&ctx, cmd).await.unwrap();
+    assert_output_schema("kraken_order_batch", &output.data);
+    snapshot("order_batch", output);
+}
+
+fn snapshot(name: &str, output: crate::output::CommandOutput) {
+    let mut data = output.data;
+    // `fees` stamps the read time; pin everything else.
+    if let Some(as_of) = data.get_mut("as_of") {
+        *as_of = json!("[as_of]");
+    }
+    let footer: Vec<String> = output
+        .footer
+        .into_iter()
+        .map(|line| match line.strip_prefix("As of ") {
+            Some(_) => "As of [as_of]".to_owned(),
+            None => line,
+        })
+        .collect();
+    let published = json!({
+        "data": data,
+        "headers": output.headers,
+        "rows": output.rows,
+        "footer": footer,
+    });
+    insta::assert_snapshot!(name, json_text(published));
+}
+
+/// serde_json's own text: insta's JSON writer cannot print the exact numbers
+/// `arbitrary_precision` keeps.
+fn json_text(value: impl serde::Serialize) -> String {
+    serde_json::to_string_pretty(&value).unwrap()
 }

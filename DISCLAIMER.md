@@ -83,8 +83,26 @@ and optional `--llm-model`), to Kraken over HTTPS so the product can be
 improved. Do not put API keys, secrets, passwords, or personal data in the
 feedback body. Separately, client-identity headers (`instance_id`, agent client,
 CLI version) already accompany ordinary Kraken API calls made by this CLI; they
-are not unique to feedback. Not running `kraken feedback` is the opt-out for
-uploading free-form feedback text. Over MCP the agent decides when to send
-feedback, so leave `feedback` out of the `kraken-mcp -s` service list to turn
-the tool off. The feedback body is limited to 8192 bytes, and Kraken deletes
-submissions after 90 days.
+are not unique to feedback. API calls, WebSocket handshakes, sign-in and
+feedback uploads also name the command behind them: its tool name, product and
+mode, a random ID per run, the front end and, over MCP, the name the client
+gives itself (see
+[What a request tells Kraken](guides/authentication.md#what-a-request-tells-kraken)).
+No header carries a command's arguments. Pass `--no-attribution` or set
+`KRAKEN_NO_ATTRIBUTION=1` to stop these command headers; the identity headers
+are still sent. Not running `kraken feedback` is the opt-out for uploading
+free-form feedback text. Over MCP the agent decides when to send feedback, so
+leave `feedback` out of the `kraken-mcp -s` service list to turn the tool off.
+The feedback body is limited to 8192 bytes, and Kraken deletes submissions after
+90 days.
+
+On startup, `kraken`, `kraken-shell`, and `kraken-mcp` share a background
+release check that contacts `api.github.com` at most once every seven days. By
+default, `kraken whats-new` and its MCP tool `kraken_whats_new` fetch release
+announcements from GitHub on every call. Shipped skills ask the agent to run
+this check once per session for each distinct skill version stamp.
+
+To disable the background check and keep skill-version checks local, pass
+`--no-update-check`, set `KRAKEN_NO_UPDATE_CHECK=1`, or set
+`update_check = false` under `[settings]` in `config.toml`. An explicit
+announcement request without a skill stamp still contacts GitHub.

@@ -56,8 +56,9 @@ person: it refuses to run without a terminal, and an agent must never start it.
   transfer may already have executed: check its state before any retry.
 - WebSocket commands emit JSONL (one JSON object per line).
 - Paper trading commands (`kraken paper ...` for spot,
-  `kraken futures paper ...` for futures) use live prices but no real money. No
-  auth needed.
+  `kraken futures paper ...` for futures) simulate fills at public prices
+  without credentials. Copying account fees with `--fee-rates-from PAIR` needs a
+  Spot key with Query Funds.
 - Exit code 0 = success, 1 = runtime failure (JSON envelope on stdout), 2 =
   argument/usage error from the parser. With `-o json`, exit 2 puts a
   `{"error":"validation"}` envelope on stdout (stderr stays empty); without it,
@@ -68,7 +69,7 @@ person: it refuses to run without a terminal, and an agent must never start it.
 
 1. Never execute any command marked `dangerous` without explicit user
    confirmation. The `dangerous` field in `agents/tool-catalog.json` is the
-   authoritative list (43 commands). Four of them
+   authoritative list (46 commands). Four of them
    (`order buy/sell/cancel/cancel-all`) also carry `paper_safe: true`: inside a
    paper workspace they execute simulated fills and need no confirmation. Two
    more are conditionally dangerous, marked `effect: local_or_live` —
@@ -146,27 +147,39 @@ Futures use a separate engine with separate credentials. Symbols: `PF_XBTUSD`
 kraken futures order buy PF_XBTUSD 1 --type limit --price 50000 -o json
 ```
 
-### Spot paper trading (no auth)
+### Spot paper trading
 
 ```bash
-kraken workspace create sandbox --capital 10000 --mode paper --slippage-rate 0.001 -o json
-export KRAKEN_WORKSPACE=sandbox
-kraken paper buy BTCUSD 0.01 -o json
-kraken workspace status -o json
-kraken workspace reset -o json --yes   # dangerous: confirm with the user first
+kraken workspace create sandbox --capital 10000 --mode paper --fee-rate "$PAPER_FEE_RATE" --slippage-rate 0.001 -o json && {
+  export KRAKEN_WORKSPACE=sandbox
+  kraken paper buy BTCUSD 0.01 -o json
+  kraken workspace status -o json
+  kraken workspace reset -o json --yes   # dangerous: confirm with the user first
+}
 ```
 
-Capital, fee rate (default 0.26%) and slippage rate (default 0.0) are set at
-`workspace create`. `workspace reset` returns to the starting capital, or sets
-new terms with `--capital`, `--currency`, `--fee-rate` and `--slippage-rate`.
-The `paper init/reset/status/balance` verbs still exist as aliases of the
-workspace commands (one implementation).
+Capital, fee rates and slippage rate (default 0.0) are set at
+`workspace create`. A resting limit order pays the maker rate. A market or
+crossing limit order pays the taker rate. Choose both rates at creation, set a
+flat `--fee-rate`, or copy one Spot pair’s current rates with
+`--fee-rates-from PAIR`. This signs a `TradeVolume` read on create or reset.
+`workspace reset` returns to the starting capital, or sets new terms with
+`--capital`, `--currency`, `--maker-fee-rate`, `--taker-fee-rate` and
+`--slippage-rate`. The `paper init/reset/status/balance` verbs still exist as
+aliases of the workspace commands (one implementation).
 
 ### Recipes and extensions (no auth, safe)
 
 ```bash
-kraken recipe create btc-levels --from-session latest -o json  # package a stopped paper session
-kraken recipe run btc-levels --for 15m                         # provision + rerun; streams like session start
+# Package a stopped paper session and start the first run.
+kraken recipe create btc-levels --from-session latest -o json &&
+  kraken paper init btc-levels --fee-rate "$PAPER_FEE_RATE" &&
+  kraken recipe run btc-levels --for 15m
+```
+
+For later runs, call `kraken recipe run btc-levels --for 15m` directly.
+
+```bash
 kraken recipe list -o json                                     # includes the built-in 'playground' recipe
 kraken plugin init volume-profile --lang python -o json        # scaffold a JSON-contract extension
 ```
@@ -179,16 +192,17 @@ by the CLI — the JSON output contract is the API.
 
 Futures paper keeps one account outside every workspace. While
 `KRAKEN_WORKSPACE` is set it refuses everything except its reads, so unset it
-first.
+first. Set `FUTURES_PAPER_FEE_RATE` to the Futures fee fraction to simulate.
 
 ```bash
 unset KRAKEN_WORKSPACE
-kraken futures paper init --balance 10000 -o json
-kraken futures paper buy PF_XBTUSD 1 --leverage 10 --type market -o json
-kraken futures paper sell PF_ETHUSD 5 --leverage 20 --type market -o json
-kraken futures paper positions -o json
-kraken futures paper status -o json
-kraken futures paper reset -o json
+kraken futures paper init --fee-rate "$FUTURES_PAPER_FEE_RATE" --balance 10000 -o json && {
+  kraken futures paper buy PF_XBTUSD 1 --leverage 10 --type market -o json
+  kraken futures paper sell PF_ETHUSD 5 --leverage 20 --type market -o json
+  kraken futures paper positions -o json
+  kraken futures paper status -o json
+  kraken futures paper reset -o json
+}
 ```
 
 ### Error handling
@@ -212,6 +226,6 @@ Each entry carries the invocation, its positional order (`usage`), a generated
 
 - `AGENTS.md`: Complete agent integration guide
 - `CONTEXT.md`: Runtime-optimized context for tool-using agents
-- `agents/tool-catalog.json`: All 188 commands, with a generated JSON Schema per
+- `agents/tool-catalog.json`: All 191 commands, with a generated JSON Schema per
   callable one
 - `agents/error-catalog.json`: Error categories with retry guidance

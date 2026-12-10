@@ -9,7 +9,8 @@
 
 use clap::Parser;
 use kraken_app::{
-    AppContext, ConnectionArgs, GlobalArgs, InteractiveArgs, MonitorArgs, output::OutputFormat,
+    AppContext, ConnectionArgs, GlobalArgs, InteractiveArgs, MonitorArgs, config,
+    output::OutputFormat, telemetry::ClientIdentity,
 };
 use std::process::ExitCode;
 
@@ -33,6 +34,9 @@ struct Cli {
 
 /// The `kraken-shell` binary's `main`.
 pub fn main() -> ExitCode {
+    if kraken_app::update::run_worker_if_requested() {
+        return ExitCode::SUCCESS;
+    }
     let runtime = match tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
@@ -50,10 +54,13 @@ async fn start() -> ExitCode {
     let cli = Cli::parse();
     kraken_app::logging::LogConfig::resolve(cli.connection.log_format, cli.connection.verbose)
         .init();
+    kraken_app::update::announce(cli.connection.no_update_check);
     let format = cli.interactive.output.unwrap_or(OutputFormat::Table);
     let globals = GlobalArgs::new(cli.connection, cli.interactive, cli.monitor);
 
-    let ctx = match AppContext::from_globals(&globals) {
+    let session =
+        AppContext::from_globals(&globals, ClientIdentity::detect(), &config::stored_keys());
+    let ctx = match session.map(AppContext::for_shell) {
         Ok(ctx) => ctx,
         Err(e) => {
             kraken_app::output::render_error(format, &e);

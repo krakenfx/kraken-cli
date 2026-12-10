@@ -3,6 +3,7 @@ name: recipe-playground-dca-triggered
 version: 1.0.0
 description: "Example driver: dip-triggered dollar-cost-averaging on a live WebSocket stream, recorded to a session."
 metadata:
+  kraken_cli_version: "0.6.0"
   openclaw:
     category: "recipe"
     domain: "sessions"
@@ -12,6 +13,8 @@ metadata:
 ---
 
 # Playground: DCA (Dip-Triggered)
+
+Once per session for each distinct `metadata.kraken_cli_version`, pass this skill's stamp to `kraken whats-new --skill-cli-version <version>` or to `kraken_whats_new` as `skill_cli_version`. If the option is unavailable, compare the stamp with `kraken --version` or MCP `serverInfo.version`.
 
 > **PREREQUISITE:** Load `kraken-playground`, `kraken-dca-strategy`, and `kraken-ws-streaming` to run this recipe.
 > **This recipe is an example, not a boundary.** Adapt the steps to your hypothesis, or write your own driver (see `kraken-playground` → Driving Your Own Hypothesis).
@@ -29,7 +32,7 @@ This recipe records a session inside a paper workspace. With that workspace name
 
 The stream is the loop, not `/loop`. A `while read` over a stream is a long-lived process that holds state (the reference average, the last-buy time) in memory across events. This is a deliberate exception to the stateless-round model (see `kraken-playground` → Running over a Window); keep the session short and the state minimal.
 
-The stream is blind during reconnect gaps. The CLI reconnects a spot stream with exponential backoff (each delay capped at 30 seconds, plus jitter) until you stop it, and any dip inside a gap is missed. The recorder tolerates gaps; a decision loop does not.
+The stream is blind during reconnect gaps. The CLI reconnects a spot stream with exponential backoff (each delay capped at 30 seconds, plus jitter), up to 12 times in a row without a stable 60-second session; then the stream exits with `websocket` (`auth` for a rejected key), and the loop must restart it to go on. Any dip inside a gap is missed. The recorder tolerates gaps; a decision loop does not.
 
 ## Params
 
@@ -53,7 +56,7 @@ it dips more than 0.10% below the 1-hour SMA, but no more than once every
 
 ## Start the Session
 
-Work inside a paper workspace (create one once: `kraken workspace create dcatrig --capital 10000 --mode paper`). Every session and order command below names it with `--workspace dcatrig`. An exported `KRAKEN_WORKSPACE` does not reach a stream started from another shell, and without a workspace `kraken order buy` trades the real account.
+Work inside a paper workspace (create one once: `kraken workspace create dcatrig --capital 10000 --mode paper --fee-rate "$PAPER_FEE_RATE"`). Every session and order command below names it with `--workspace dcatrig`. An exported `KRAKEN_WORKSPACE` does not reach a stream started from another shell, and without a workspace `kraken order buy` trades the real account.
 
 ```bash
 kraken --workspace dcatrig session start \
@@ -112,7 +115,7 @@ kraken ws ticker BTC/USD --event-trigger bbo -o json 2>/dev/null | while read -r
 
   # THINK: dip tripped AND rate limit satisfied?
   if (( $(echo "$VS_SMA <= $DIP_THRESHOLD_PCT" | bc -l) )) && [ $((NOW - LAST_BUY)) -ge $MIN_SPACING_S ]; then
-    VOL=$(echo "scale=8; $DOLLARS_PER_BUY / $PRICE" | bc -l)
+    VOL=$(LC_ALL=C printf '%.8f' "$(echo "scale=8; $DOLLARS_PER_BUY / $PRICE" | bc -l)")
     kraken --workspace dcatrig order buy BTC/USD "$VOL" --type market \
       --reason "dip-triggered buy: BTC/USD at $PRICE is ${VS_SMA}% below 1h SMA $SMA (threshold ${DIP_THRESHOLD_PCT}%); deploying \$$DOLLARS_PER_BUY" \
       -o json 2>/dev/null

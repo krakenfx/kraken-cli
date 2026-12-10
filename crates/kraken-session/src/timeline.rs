@@ -10,10 +10,7 @@ use crate::{
     decisions_path, dir, ensure_provisioned, events_path,
     manifest::{RecordingBackend, RecordingRef, SessionManifest},
 };
-use kraken_paper::{
-    AccountEvent,
-    account::{AccountRecord, RECORD_VERSION},
-};
+use kraken_paper::spot::{AccountEvent, account::AccountRecord};
 use kraken_recording::{
     CaptureSource, FileLock, JsonlSource, RecordingManifest, TapeSource, line_seq,
 };
@@ -162,7 +159,7 @@ fn read_account_track(path: &Path, events: &mut Vec<TimelineEvent>) -> Result<us
     for (line, record) in source.read_numbered()? {
         // Display readers may skip future records; money readers inspect the count and
         // refuse.
-        if record.v > RECORD_VERSION {
+        if record.is_newer() {
             tracing::warn!(path = %path.display(), line, v = record.v, "skipping newer-version journal record");
             newer_skipped += 1;
             continue;
@@ -206,16 +203,20 @@ pub mod fixtures {
     };
     use kraken_core::OrderSide;
     use kraken_paper::{
-        AccountEvent, PaperConfig, PaperOrder, PaperState, PaperTrade,
-        account::{AccountRecord, Origin, RECORD_VERSION},
+        FillId, OrderId, Quote, Rate,
+        spot::{
+            AccountEvent, FeeRates, PaperConfig, PaperOrder, PaperState, PaperTrade, Quotes,
+            account::{AccountRecord, Origin},
+        },
     };
     use kraken_recording::{
         CaptureSink, JsonlSink, MarketEvent, RecordingDeclaration, RecordingIntegrity,
         RecordingManifest, Sink, TapeSink, parse_instant, schema,
     };
+    use kraken_types::Symbol;
     use rust_decimal::Decimal;
     use rust_decimal_macros::dec;
-    use std::{collections::HashMap, path::Path};
+    use std::path::Path;
 
     pub const NAME: &str = "btc-dip";
 
@@ -231,7 +232,13 @@ pub mod fixtures {
     }
 
     impl SessionBuilder {
+        /// One fee rate for both roles.
         pub fn with_rates(balance: Decimal, fee_rate: Decimal, slippage_rate: Decimal) -> Self {
+            let flat = FeeRates::flat(Rate::try_from(fee_rate).unwrap());
+            Self::with_fees(balance, flat, slippage_rate)
+        }
+
+        pub fn with_fees(balance: Decimal, fees: FeeRates, slippage_rate: Decimal) -> Self {
             let mut builder = Self {
                 events: Vec::new(),
                 state: PaperState::default(),
@@ -243,8 +250,8 @@ pub mod fixtures {
                 AccountEvent::Initialized(PaperConfig {
                     balance,
                     currency: "USD".to_string(),
-                    fee_rate,
-                    slippage_rate,
+                    fees,
+                    slippage_rate: Rate::try_from(slippage_rate).unwrap(),
                 }),
             );
             builder
@@ -257,17 +264,12 @@ pub mod fixtures {
 
         pub fn account(&mut self, ts: &str, origin: Origin, event: AccountEvent) {
             let at = parse_instant(ts).unwrap();
-            self.state.apply(at, &event);
+            self.state.apply(&event);
             let seq = self.next_seq();
             self.events.push(TimelineEvent::account(
                 at,
                 seq,
-                AccountRecord {
-                    v: RECORD_VERSION,
-                    ts: at,
-                    origin,
-                    event,
-                },
+                AccountRecord::new(at, origin, event),
             ));
         }
 
@@ -280,11 +282,16 @@ pub mod fixtures {
             volume: Decimal,
             (ask, bid): (Decimal, Decimal),
         ) -> PaperTrade {
-            let mut trade = self
+            let trade = self
                 .state
-                .decide_market_order(side, pair, volume, ask, bid)
+                .decide_market_order(
+                    side,
+                    &pair.parse().unwrap(),
+                    volume,
+                    Quote { ask, bid },
+                    parse_instant(ts).unwrap(),
+                )
                 .unwrap();
-            trade.filled_at = parse_instant(ts).unwrap();
             self.account(
                 ts,
                 origin,
@@ -304,11 +311,16 @@ pub mod fixtures {
             volume: Decimal,
             price: Decimal,
         ) -> PaperOrder {
-            let mut order = self
+            let order = self
                 .state
-                .decide_limit_order(side, pair, volume, price)
+                .decide_limit_order(
+                    side,
+                    &pair.parse().unwrap(),
+                    volume,
+                    price,
+                    parse_instant(ts).unwrap(),
+                )
                 .unwrap();
-            order.created_at = parse_instant(ts).unwrap();
             self.account(
                 ts,
                 origin,
@@ -327,16 +339,17 @@ pub mod fixtures {
             ask: Decimal,
             bid: Decimal,
         ) {
-            let prices = HashMap::from([(pair.to_string(), (ask, bid))]);
-            let fills = self.state.decide_pending_fills(&prices);
-            for mut trade in fills {
-                trade.filled_at = parse_instant(ts).unwrap();
+            let quotes = Quotes::from([(Symbol::from_wire(pair).unwrap(), Quote { ask, bid })]);
+            let fills = self
+                .state
+                .decide_pending_fills(&quotes, parse_instant(ts).unwrap());
+            for trade in fills {
                 self.account(ts, origin, AccountEvent::OrderFilled { trade });
             }
         }
 
         pub fn cancel(&mut self, ts: &str, origin: Origin, order_id: &str) {
-            let order = self.state.decide_cancel(order_id).unwrap();
+            let order = self.state.decide_cancel(&OrderId::from(order_id)).unwrap();
             self.account(ts, origin, AccountEvent::OrderCancelled { order });
         }
 
@@ -495,17 +508,16 @@ pub mod fixtures {
     }
 
     pub fn account_record(ts: &str) -> AccountRecord {
-        AccountRecord {
-            v: RECORD_VERSION,
-            ts: ts.parse().unwrap(),
-            origin: Origin::Cli,
-            event: AccountEvent::Initialized(PaperConfig {
+        AccountRecord::new(
+            ts.parse().unwrap(),
+            Origin::Cli,
+            AccountEvent::Initialized(PaperConfig {
                 balance: dec!(10_000.0),
                 currency: "USD".to_string(),
-                fee_rate: dec!(0.0026),
-                slippage_rate: dec!(0.0),
+                fees: kraken_paper::spot::FeeRates::DEFAULT,
+                slippage_rate: kraken_paper::Rate::try_from(dec!(0.0)).unwrap(),
             }),
-        }
+        )
     }
 
     pub fn write_account(base: &Path, name: &SessionName, records: &[AccountRecord]) {
@@ -517,14 +529,13 @@ pub mod fixtures {
     /// A journal-shaped legacy fill (`reference_quote: None`): buy 1 BTC at
     /// 1.0 — the price [`write_market`]'s trade frames mark at.
     pub fn fill_record(ts: &str) -> AccountRecord {
-        AccountRecord {
-            v: RECORD_VERSION,
-            ts: ts.parse().unwrap(),
-            origin: Origin::Cli,
-            event: AccountEvent::OrderFilled {
+        AccountRecord::new(
+            ts.parse().unwrap(),
+            Origin::Cli,
+            AccountEvent::OrderFilled {
                 trade: PaperTrade {
-                    id: "PAPER-00001".to_string(),
-                    order_id: "PAPER-00001".to_string(),
+                    id: FillId::from("PAPER-00001"),
+                    order_id: OrderId::from("PAPER-00001"),
                     pair: "BTCUSD".to_string(),
                     base: "BTC".to_string(),
                     quote: "USD".to_string(),
@@ -535,9 +546,10 @@ pub mod fixtures {
                     cost: dec!(1.0),
                     filled_at: ts.parse().unwrap(),
                     reference_quote: None,
+                    order_type: None,
                 },
             },
-        }
+        )
     }
 }
 

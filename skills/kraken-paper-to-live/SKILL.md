@@ -3,6 +3,7 @@ name: kraken-paper-to-live
 version: 1.2.0
 description: "Promote a validated paper strategy to live trading, gated on lab experiment evidence plus safety checks."
 metadata:
+  kraken_cli_version: "0.6.0"
   openclaw:
     category: "finance"
   requires:
@@ -12,6 +13,8 @@ metadata:
 
 # kraken-paper-to-live
 
+Once per session for each distinct `metadata.kraken_cli_version`, pass this skill's stamp to `kraken whats-new --skill-cli-version <version>` or to `kraken_whats_new` as `skill_cli_version`. If the option is unavailable, compare the stamp with `kraken --version` or MCP `serverInfo.version`.
+
 Use this skill for:
 - validating a strategy has stable paper results before going live
 - running pre-flight checks before first live trade
@@ -20,13 +23,11 @@ Use this skill for:
 
 ## Paper-to-Live Performance Gap
 
-Both spot and futures paper trading simulate taker fees (0.26% spot, configurable for futures). Spot paper supports optional flat-rate slippage simulation via `--slippage-rate`. Gaps remain between paper and live. Before promoting, factor in:
+Spot paper charges a configurable maker and taker rate, futures paper one flat rate on every fill (`kraken-paper-strategy` describes the spot fee model). Spot paper supports optional flat-rate slippage simulation via `--slippage-rate`. Gaps remain between paper and live. Before promoting, factor in:
 
-- **Fees are approximate.** Paper uses flat fee rates. Real fees depend on your volume tier and maker/taker status. Each round-trip trade costs 0.32-0.52% at base tier.
+- **Fees are approximate.** Live fees depend on the account's tier, the pair and maker or taker status; a resting order pays the maker rate, which can be negative. Read the live rates with `kraken fees <PAIR> -o json`; a market round trip costs twice the taker rate.
 - **Slippage is a flat estimate.** If `--slippage-rate` was set (spot), market orders include a fixed slippage factor. Real slippage depends on order book depth, order size, and volatility. Futures paper does not model depth-based slippage.
 - **No partial fills or latency.** Limit orders fill fully or not at all. Live orders may partially fill, queue, or be rejected. Network and matching-engine latency can cause missed entries or exits.
-- **Maker fees:** Paper uses taker fee rates for all fills. Live limit orders that provide liquidity pay lower maker fees (0.16% spot).
-
 When presenting promotion analysis to the user, note the remaining gaps (partial fills, depth-dependent slippage, tier-based fees). If slippage was not configured in paper, explicitly state that live market orders will fill at worse prices.
 
 ## Promotion Gate — evidence, not narrative
@@ -63,8 +64,10 @@ refusals, both `validation` envelopes:
   typed fields, never the message: `refusal: "allocation_budget"` with
   `available` and `required` (decimal strings), `funding` (the asset code the
   order spends — a pair leg, not necessarily the allocation currency), and
-  `reconciled` (false means `available` may be stale). Reduce the size or
-  cancel resting orders; this is the workspace's ledger, not the account
+  `reconciled` (false means `available` may be stale, unless the order is an
+  exit). For an exit, `available` also includes what open orders have filled or
+  can still acquire, so never report it as what the workspace holds. Reduce the
+  size or cancel resting orders; this is the workspace's ledger, not the account
   balance.
 - **Backing** — refused with `refusal: "over_allocated"` or `"unverified"`
   plus the full `backing` object. An over-allocated workspace stops spending
@@ -80,9 +83,13 @@ budget gate checks `required` against; an order on a pair carrying the
 allocation on neither leg is gated in its own funding leg instead (read that
 asset from `balance`).
 
-The order that pays the allocated asset back in — closing a position — passes
-both refusals, so never tell a user they must abandon the workspace to exit a
-trade.
+The order that closes a position the workspace holds, paying the allocated
+asset back in, passes the backing refusal. It must fit the ledger plus what open
+orders have already filled. An open order the venue did not answer counts all it
+could still bring in, but a market sell adds nothing until its fill is
+reconciled. So during an outage, a base-denominated workspace may be unable to
+buy back after a market sell: say so, and retry once the venue confirms the
+fill. Never tell a user they must abandon the workspace to exit a trade.
 
 Present that checklist verbatim. Then, for the per-session detail behind it,
 build the evidence block from `kraken lab compare` — reproduced cold from
@@ -124,7 +131,7 @@ A strategy is ready for live promotion when:
    mandatory, caveats attached).
 2. Error handling works correctly (rate limits, network failures).
 3. The strategy stays within defined risk parameters.
-4. Paper returns remain positive with fees (0.26% spot, 0.05% futures) and slippage enabled (`--fee-rate`, `--slippage-rate`).
+4. Paper returns remain positive with live-like costs. For Spot, create or reset the workspace with `--fee-rates-from <PAIR>` to copy both account rates, and set `--slippage-rate` for the intended simulation. If the pair earns a maker rebate, the simulator rejects the snapshot. Disclose any manually selected rate. For perpetuals, read the account’s maker and taker rates with `kraken fees PF_XBTUSD -o json` and state the rate used by the futures paper simulator.
 5. The user explicitly approves the transition.
 
 ## Pre-Flight Checklist

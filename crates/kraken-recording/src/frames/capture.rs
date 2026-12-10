@@ -124,15 +124,10 @@ impl RecordingDeclaration {
     }
 }
 
-/// The channels a recording persists — the one canonical listing;
-/// [`ensure_recordable`] derives its gate and message from it, and
-/// `is_recordable`'s per-payload match must mirror it (pinned by test).
-pub(crate) const RECORDABLE_CHANNELS: [SubscribableChannel; 4] = [
-    SubscribableChannel::Ticker,
-    SubscribableChannel::Trade,
-    SubscribableChannel::Book,
-    SubscribableChannel::Ohlc,
-];
+/// The channels a recording persists; [`ensure_recordable`] derives its gate
+/// and message from it, and `is_recordable`'s per-payload match must mirror it
+/// (pinned by test).
+pub(crate) const RECORDABLE_CHANNELS: [SubscribableChannel; 4] = SubscribableChannel::RECORDABLE;
 
 /// Whether the recording schema persists this frame. One predicate for both
 /// sinks, so an unsolicited `status` or a data-less frame (zero DuckDB rows) is

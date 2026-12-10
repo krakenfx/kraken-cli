@@ -1,3 +1,5 @@
+use kraken_core::{SpotRejection, VenueCode};
+
 /// Characters of a non-Kraken error body kept for the message.
 const BODY_EXCERPT_CHARS: usize = 200;
 
@@ -11,10 +13,14 @@ pub enum RestError {
     #[error(transparent)]
     Transport(#[from] reqwest::Error),
 
-    /// Kraken rejected the request. Carries the first error code it sent, e.g.
-    /// `EOrder:Insufficient funds`.
+    /// Kraken rejected the request. The message retains the venue codes with
+    /// the actionable rejection first.
     #[error("{0}")]
     Rejected(String),
+
+    /// A read received a temporary rejection. A caller can retry with backoff.
+    #[error("{0}")]
+    RetryableRejection(String),
 
     /// A failure status whose body carried no Kraken error (a gateway page).
     #[error("HTTP {status}: {excerpt}")]
@@ -56,15 +62,30 @@ pub enum RestError {
     Signing(String),
 }
 
+impl From<SpotRejection> for RestError {
+    fn from(rejection: SpotRejection) -> Self {
+        match rejection {
+            SpotRejection::Reported(message) => Self::Rejected(message),
+            SpotRejection::RetryableRead(message) => Self::RetryableRejection(message),
+            SpotRejection::Unconfirmed(message) => {
+                Self::Unconfirmed(Box::new(Self::Rejected(message)))
+            }
+        }
+    }
+}
+
 impl RestError {
-    /// A failed connect or build sent nothing, and a rejection or gateway
-    /// refusal is final; any other failure leaves the exchange's side unknown.
-    pub(crate) fn may_have_reached_venue(&self) -> bool {
+    /// A recognized venue refusal establishes the outcome even on a 5xx.
+    /// A generic rejection on a 5xx leaves a write unconfirmed.
+    pub(crate) fn leaves_write_unconfirmed(&self, server_error: bool) -> bool {
         match self {
             Self::Transport(err) => !crate::transport::never_sent(err),
             Self::Decode { .. } => true,
-            Self::Rejected(_)
-            | Self::Status { .. }
+            Self::Rejected(code) => {
+                server_error && VenueCode::from(code.as_str()) == VenueCode::Other
+            }
+            Self::Status { status, .. } => status.is_server_error(),
+            Self::RetryableRejection(_)
             | Self::NotText { .. }
             | Self::Unconfirmed(_)
             | Self::Encode(_)

@@ -184,7 +184,7 @@ mod tests {
             capital: dec!(10_000),
             currency: "USD".to_string(),
             mode: WorkspaceMode::Paper,
-            fee_rate: dec!(0.0026),
+            fees: kraken_paper::spot::FeeRates::DEFAULT,
             slippage_rate: dec!(0),
             allowed_pairs: None,
             created_at: "2026-01-01T00:00:00Z".parse().unwrap(),

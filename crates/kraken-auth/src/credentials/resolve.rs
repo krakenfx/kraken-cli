@@ -1,37 +1,55 @@
-use super::{CredentialSource, Credentials, Engine, KeyPair, KeySlot, StoredAuth};
+use super::{
+    CredentialSource, Credentials, Engine, EnvNames, KeyPair, KeySlot, StoredAuth, StoredKeys,
+};
 use secrecy::{ExposeSecret, SecretString};
+
+/// One engine's key from each place it can come from, highest rank first: a
+/// flag, an env var, the session's key, then the active stored key.
+#[derive(Clone, Default)]
+pub struct KeyTiers {
+    pub flag: Supplied,
+    pub env: Supplied,
+    /// The key the session signs with. Only a flag or env key carries over: a
+    /// stored key is read again, so a reset or a switch applies at once.
+    pub session: Option<Credentials>,
+}
+
+impl KeyTiers {
+    /// The highest-ranked key; `stored` is read only when no other tier has
+    /// one. A flag or env tier needs both halves: a half-set one gives a
+    /// warning and the next tier applies.
+    pub fn resolve(self, engine: Engine, stored: &StoredKeys) -> Option<Credentials> {
+        resolve_supplied(engine, self.flag, self.env)
+            .or_else(|| self.session.filter(|key| key.source.is_override()))
+            .or_else(|| stored.credentials(engine))
+    }
+}
 
 /// A key and a secret as one source supplies them, before the check that both
 /// are present.
 #[derive(Clone, Default)]
 pub struct Supplied {
-    pub key: Option<String>,
+    pub key: Option<SecretString>,
     pub secret: Option<SecretString>,
 }
 
 impl Supplied {
     /// Both halves are set, by the same rule as the env tier of
-    /// [`resolve_supplied`].
+    /// [`KeyTiers::resolve`].
     pub fn is_complete(&self) -> bool {
-        self.key.as_deref().is_some_and(is_set)
-            && self
-                .secret
-                .as_ref()
-                .is_some_and(|secret| is_set(secret.expose_secret()))
+        self.key.as_ref().is_some_and(is_set) && self.secret.as_ref().is_some_and(is_set)
     }
 
     fn without_empty(self) -> Self {
         Self {
-            key: self.key.filter(|key| is_set(key)),
-            secret: self.secret.filter(|secret| is_set(secret.expose_secret())),
+            key: self.key.filter(is_set),
+            secret: self.secret.filter(is_set),
         }
     }
 }
 
-/// The key from a flag, else from the env vars. Both beat
-/// [`resolve_stored`]. Each tier needs both halves. A half-set tier gives a
-/// warning and the next tier applies.
-pub fn resolve_supplied(engine: Engine, flag: Supplied, env: Supplied) -> Option<Credentials> {
+/// The key from a flag, else from the env vars.
+fn resolve_supplied(engine: Engine, flag: Supplied, env: Supplied) -> Option<Credentials> {
     let suffix = match engine {
         Engine::Spot => "",
         Engine::Futures => " for Futures",
@@ -43,7 +61,10 @@ pub fn resolve_supplied(engine: Engine, flag: Supplied, env: Supplied) -> Option
         return Some(Credentials::new(&pair, CredentialSource::Flag));
     }
 
-    let (key_env, secret_env) = engine.env_names();
+    let EnvNames {
+        key: key_env,
+        secret: secret_env,
+    } = engine.env_names();
     if let Some(pair) = complete(env.without_empty(), |missing| match missing {
         Half::Secret => {
             format!("{key_env} is set but {secret_env} is not: the env vars are ignored.")
@@ -56,7 +77,7 @@ pub fn resolve_supplied(engine: Engine, flag: Supplied, env: Supplied) -> Option
 }
 
 /// The stored key for `engine`: the futures key, or the active Spot key.
-pub fn resolve_stored(engine: Engine, stored: &StoredAuth) -> Option<Credentials> {
+pub(super) fn resolve_stored(engine: Engine, stored: &StoredAuth) -> Option<Credentials> {
     match engine {
         Engine::Futures => stored
             .futures()
@@ -100,8 +121,8 @@ fn complete(supplied: Supplied, warning: impl Fn(Half) -> String) -> Option<KeyP
 
 /// Plugin hosts pass an empty string for an unset field. Only the literal
 /// empty string counts as unset: whitespace reaches the API, which reports it.
-fn is_set(value: &str) -> bool {
-    !value.is_empty()
+fn is_set(value: &SecretString) -> bool {
+    !value.expose_secret().is_empty()
 }
 
 #[cfg(test)]
@@ -136,14 +157,32 @@ mod tests {
         stored
     }
 
-    /// The CLI's order: a supplied key, then the stored key.
     fn resolve(
         engine: Engine,
         flag: Supplied,
         env: Supplied,
         stored: &StoredAuth,
     ) -> Option<Credentials> {
-        resolve_supplied(engine, flag, env).or_else(|| resolve_stored(engine, stored))
+        let tiers = KeyTiers {
+            flag,
+            env,
+            session: None,
+        };
+        tiers.resolve(engine, &StoredKeys::from(stored.clone()))
+    }
+
+    fn session_key(source: CredentialSource) -> Option<Credentials> {
+        Some(Credentials::new(
+            &KeyPair::new("session-key", "c2Vzc2lvbg=="),
+            source,
+        ))
+    }
+
+    fn session_tier(source: CredentialSource) -> KeyTiers {
+        KeyTiers {
+            session: session_key(source),
+            ..KeyTiers::default()
+        }
     }
 
     fn source(
@@ -162,6 +201,32 @@ mod tests {
             source(Engine::Spot, both.clone(), both, &both_keys()),
             Some(CredentialSource::Flag)
         );
+    }
+
+    #[test]
+    fn an_env_pair_beats_the_sessions_flag_key() {
+        let tiers = KeyTiers {
+            env: supplied(Some("k"), Some("s")),
+            ..session_tier(CredentialSource::Flag)
+        };
+        let key = tiers.resolve(Engine::Spot, &StoredKeys::default()).unwrap();
+        assert_eq!(key.source, CredentialSource::Env);
+    }
+
+    #[test]
+    fn the_sessions_env_key_beats_the_stored_key() {
+        let key = session_tier(CredentialSource::Env)
+            .resolve(Engine::Spot, &StoredKeys::from(both_keys()))
+            .unwrap();
+        assert_eq!(key.api_key.expose_secret(), "session-key");
+    }
+
+    // A reset or a switch must apply to the next line at once.
+    #[test]
+    fn a_sessions_stored_key_never_carries_over() {
+        let key =
+            session_tier(CredentialSource::Config).resolve(Engine::Spot, &StoredKeys::default());
+        assert!(key.is_none());
     }
 
     #[test]

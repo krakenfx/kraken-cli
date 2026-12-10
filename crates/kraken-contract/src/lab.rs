@@ -1,7 +1,7 @@
 //! `kraken lab`: arguments for scoring recorded sessions against their tape.
 
+use crate::value_types::Percent;
 use clap::Subcommand;
-use rust_decimal::Decimal;
 
 /// The `lab` family: scoring recorded sessions against the tape they ran on,
 /// and sealing the experiments that a promotion reads as evidence.
@@ -86,13 +86,13 @@ pub struct New {
     pub strategy: Option<String>,
     /// Success: return of at least this percent.
     #[arg(long)]
-    pub min_return_pct: Option<Decimal>,
+    pub min_return_pct: Option<Percent>,
     /// Success: worst drop relative to its peak (max percentage
     /// drawdown) of at most this percent.
     // The two maxima can anchor on different peaks, so the pct is its
     // own statement, never a ratio of the absolute drop shown left.
     #[arg(long)]
-    pub max_drawdown_pct: Option<Decimal>,
+    pub max_drawdown_pct: Option<Percent>,
     /// Success: at least this many fills (guards a pass-by-not-trading).
     #[arg(long)]
     pub min_fills: Option<u64>,

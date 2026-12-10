@@ -13,7 +13,7 @@
 
 use super::{
     decimal_wire,
-    value::{FeePreference, PriceType, StpType, TimeInForce, TriggerReference},
+    value::{FeePreference, OrderUserref, PriceType, StpType, TimeInForce, TriggerReference},
 };
 use crate::{MethodReply, OrderSide, OrderType, Request};
 use rust_decimal::Decimal;
@@ -89,10 +89,7 @@ pub struct AddOrderParams {
     pub expire_time: Option<String>,
     pub deadline: Option<String>,
     pub cl_ord_id: Option<String>,
-    /// `i32` across every path (requests, acks, executions ingest): the API
-    /// defines a userref as a signed int32, so negatives set by other
-    /// clients stay addressable.
-    pub order_userref: Option<i32>,
+    pub order_userref: Option<OrderUserref>,
     #[serde(serialize_with = "decimal_wire::opt")]
     pub display_qty: Option<Decimal>,
     pub fee_preference: Option<FeePreference>,
@@ -103,7 +100,12 @@ pub struct AddOrderParams {
 
 impl Request for AddOrderParams {
     const METHOD: &'static str = "add_order";
+    const WRITES_ORDERS: bool = true;
     type Response = AddOrderResult;
+
+    fn effect(&self) -> crate::RequestEffect {
+        crate::RequestEffect::from_writes(self.validate != Some(true))
+    }
 
     fn extract(reply: MethodReply) -> Option<AddOrderResult> {
         reply.try_as_add_order().flatten()
@@ -155,13 +157,14 @@ mod tests {
             expire_time: None,
             deadline: None,
             cl_ord_id: None,
-            order_userref: Some(-7),
+            order_userref: Some(OrderUserref::try_from(7).unwrap()),
             display_qty: None,
             fee_preference: None,
             stp_type: None,
             sender_sub_id: None,
             validate: Some(true),
         };
+        assert_eq!(params.effect(), crate::RequestEffect::ReadOnly);
         let json = serde_json::to_string(&Wire::new(
             AddOrderParams::METHOD,
             Some("tok-1"),
@@ -171,7 +174,7 @@ mod tests {
         .unwrap();
         assert_eq!(
             json,
-            r#"{"method":"add_order","params":{"token":"tok-1","order_type":"limit","side":"buy","symbol":"BTC/USD","order_qty":0.123456789012345678,"limit_price":50000.1,"time_in_force":"gtc","post_only":true,"triggers":{"price":49000.5},"order_userref":-7,"validate":true},"req_id":5}"#
+            r#"{"method":"add_order","params":{"token":"tok-1","order_type":"limit","side":"buy","symbol":"BTC/USD","order_qty":0.123456789012345678,"limit_price":50000.1,"time_in_force":"gtc","post_only":true,"triggers":{"price":49000.5},"order_userref":7,"validate":true},"req_id":5}"#
         );
     }
 }

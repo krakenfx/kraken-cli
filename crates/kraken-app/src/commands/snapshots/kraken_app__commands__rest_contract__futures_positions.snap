@@ -1,6 +1,6 @@
 ---
 source: crates/kraken-app/src/commands/rest_contract.rs
-expression: "json!({\n    \"data\": output.data, \"headers\": output.headers, \"rows\": output.rows,\n    \"footer\": output.footer,\n})"
+expression: json_text(&published)
 ---
 {
   "data": {
@@ -9,7 +9,7 @@ expression: "json!({\n    \"data\": output.data, \"headers\": output.headers, \"
       {
         "side": "short",
         "symbol": "PI_XBTUSD",
-        "price": 9392.749993345931,
+        "price": 9392.749993345933,
         "size": 10000,
         "unrealizedPnl": -607250.006654067,
         "unrealizedFunding": 0.00001045432180096817
@@ -28,7 +28,7 @@ expression: "json!({\n    \"data\": output.data, \"headers\": output.headers, \"
         "price": 570,
         "size": 1,
         "unrealizedPnl": 12.34,
-        "unrealizedFunding": -0.007342804597226389,
+        "unrealizedFunding": -0.0073428045972263895,
         "pnlCurrency": "BTC",
         "maxFixedLeverage": 5
       }
@@ -40,7 +40,7 @@ expression: "json!({\n    \"data\": output.data, \"headers\": output.headers, \"
     "side",
     "size",
     "price",
-    "fillTime",
+    "unrealizedPnl",
     "pnlCurrency",
     "unrealizedFunding"
   ],
@@ -49,8 +49,8 @@ expression: "json!({\n    \"data\": output.data, \"headers\": output.headers, \"
       "PI_XBTUSD",
       "short",
       "10000",
-      "9392.749993345931",
-      "-",
+      "9392.749993345933",
+      "-607250.006654067",
       "-",
       "0.00001045432180096817"
     ],
@@ -59,7 +59,7 @@ expression: "json!({\n    \"data\": output.data, \"headers\": output.headers, \"
       "long",
       "20000",
       "9399.749966754434",
-      "-",
+      "1199500.664911316",
       "-",
       "null"
     ],
@@ -68,9 +68,9 @@ expression: "json!({\n    \"data\": output.data, \"headers\": output.headers, \"
       "long",
       "1",
       "570",
-      "-",
+      "12.34",
       "BTC",
-      "-0.007342804597226389"
+      "-0.0073428045972263895"
     ]
   ],
   "footer": []

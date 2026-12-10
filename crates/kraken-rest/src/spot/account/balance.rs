@@ -1,6 +1,6 @@
 use crate::{
     Asset, Delivery, KeyedRows,
-    decimal::Wire,
+    decimal::Number,
     spot::{Endpoint, Private, RebaseMultiplier, sealed::Sealed},
 };
 use rust_decimal::Decimal;
@@ -27,14 +27,25 @@ impl Balances {
     pub fn get(&self, asset: &Asset) -> Option<Decimal> {
         self.0.get(asset).copied()
     }
+
+    /// Drops zero amounts at any scale or sign (`0.0000`, `-0.00`).
+    #[must_use]
+    pub fn without_zero(self) -> Self {
+        Self(
+            self.0
+                .into_iter()
+                .filter(|(_, amount)| !amount.is_zero())
+                .collect(),
+        )
+    }
 }
 
 impl<'de> Deserialize<'de> for Balances {
     fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-        let rows = KeyedRows::<Asset, Wire>::deserialize(d)?;
+        let rows = KeyedRows::<Asset, Number>::deserialize(d)?;
         Ok(Self(
             rows.into_iter()
-                .map(|(asset, Wire(amount))| (asset, amount))
+                .map(|(asset, Number(amount))| (asset, amount))
                 .collect(),
         ))
     }
@@ -99,6 +110,16 @@ mod tests {
             Some(dec!(1011.19088779))
         );
         assert!(balances.get(&Asset::from("BTC")).is_some());
+    }
+
+    #[test]
+    fn filtering_all_zero_balances_keeps_an_empty_object() {
+        let balances: Balances =
+            serde_json::from_str(r#"{ "ZUSD": "0.0000", "XXBT": 0 }"#).unwrap();
+        assert_eq!(
+            serde_json::to_string(&balances.without_zero()).unwrap(),
+            "{}"
+        );
     }
 
     #[test]

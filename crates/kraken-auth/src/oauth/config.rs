@@ -4,7 +4,7 @@ use url::Url;
 
 const PRODUCTION_AUTHORIZE_URL: &str = "https://www.kraken.com/oauth/authorize";
 const PRODUCTION_API_URL: &str = "https://api.kraken.com";
-pub const PRODUCTION_SIGN_IN_HOST: &str = "www.kraken.com";
+const PRODUCTION_SIGN_IN_HOST: &str = "www.kraken.com";
 const PRODUCTION_API_HOST: &str = "api.kraken.com";
 
 /// Registered as `http://localhost:<port>/callback` redirect URIs. They are below

@@ -2,7 +2,9 @@
 
 use crate::{
     domain_values::{DecisionKind, Zone},
-    subscription::{CHANNEL_OPTIONS_NOTE, SubscriptionOptions},
+    subscription::{
+        RECORDING_OPTIONS_NOTE, RecordableChannels, SubscriptionOptions, recording_help,
+    },
     value_types::SinkTarget,
 };
 use clap::Subcommand;
@@ -19,7 +21,7 @@ use kraken_core::SubscribableChannel;
 #[serde(rename_all = "kebab-case")]
 pub enum SessionCommand {
     /// Open a session window on the account journal and record its market tape.
-    #[command(after_help = CHANNEL_OPTIONS_NOTE)]
+    #[command(after_help = RECORDING_OPTIONS_NOTE, mut_args(recording_help))]
     Start(Start),
 
     #[command(flatten)]
@@ -35,7 +37,7 @@ pub struct Start {
     pub symbols: Vec<String>,
     /// Comma-separated market-data channels to capture (ticker, trade, book,
     /// ohlc); repeatable.
-    #[arg(long, value_delimiter = ',', ignore_case = true)]
+    #[arg(long, value_delimiter = ',', ignore_case = true, value_parser = RecordableChannels)]
     #[serde(default)]
     pub channels: Vec<SubscribableChannel>,
     /// Per-channel subscribe options, shared with `kraken record`.
@@ -112,7 +114,9 @@ pub enum SessionRequestCommand {
     /// Against the real account it first reconciles the journal from venue
     /// history — fills the mirror missed enter under their venue txids,
     /// idempotently — and adopts the venue balance snapshot. Idempotent on
-    /// an already-stopped session.
+    /// an already-stopped session. In a paper workspace, an aborted session
+    /// started with `--experiment` is refused, so a crashed run never counts
+    /// toward a lab plan.
     Stop(Stop),
     /// Show a session's window, status, and valuation.
     Show(Show),
@@ -316,7 +320,7 @@ fn stdout_and_jsonl() -> Vec<SinkTarget> {
 crate::tools! {
     /// The `kraken session` commands.
     fn session in ["session"] of SessionCommand {
-        Start as "start" => Workspace, Local, None, Stream
+        Start as "start" => Workspace, Local, SpotWhenLive, Stream
             example "kraken session start --symbols BTC/USD --channels trades --for 15m";
     }
 }
@@ -324,15 +328,15 @@ crate::tools! {
 crate::tools! {
     /// The `kraken session request` commands.
     fn session_request in ["session", "request"] of SessionRequestCommand {
-        Stop      as "stop"      => Workspace, Local,    None, Tool
+        Stop      as "stop"      => Workspace, Local,    SpotWhenLive, Tool
             example "kraken session stop -o json";
-        Show      as "show"      => Workspace, ReadOnly, None, Tool
+        Show      as "show"      => Workspace, ReadOnly, None,         Tool
             example "kraken session show -o json";
-        List      as "list"      => Workspace, ReadOnly, None, Tool
+        List      as "list"      => Workspace, ReadOnly, None,         Tool
             example "kraken session list -o json";
-        Note      as "note"      => Workspace, Local,    None, Tool
+        Note      as "note"      => Workspace, Local,    None,         Tool
             example "kraken session note --kind skip --reason \"spread too wide\" -o json";
-        Decisions as "decisions" => Workspace, ReadOnly, None, Tool
+        Decisions as "decisions" => Workspace, ReadOnly, None,         Tool
             example "kraken session decisions --session latest -o json";
     }
 }

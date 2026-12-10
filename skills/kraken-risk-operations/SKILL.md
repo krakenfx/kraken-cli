@@ -3,6 +3,7 @@ name: kraken-risk-operations
 version: 1.0.0
 description: "Operational risk controls for live agent trading sessions."
 metadata:
+  kraken_cli_version: "0.6.0"
   openclaw:
     category: "finance"
   requires:
@@ -10,6 +11,8 @@ metadata:
 ---
 
 # kraken-risk-operations
+
+Once per session for each distinct `metadata.kraken_cli_version`, pass this skill's stamp to `kraken whats-new --skill-cli-version <version>` or to `kraken_whats_new` as `skill_cli_version`. If the option is unavailable, compare the stamp with `kraken --version` or MCP `serverInfo.version`.
 
 Use this skill to reduce live-trading risk during automation.
 
@@ -45,10 +48,13 @@ kraken futures positions -o json 2>/dev/null
 
 ## Failure Handling
 
+`verify_first: true` on any category wins over `retryable`: see Error Routing in `kraken-shared`.
+
 - `network`: exponential backoff retry; if `verify_first` is `true`, check order or transfer state first
 - `rate_limit`: read `suggestion` and `docs_url` fields, reduce call frequency or switch to WebSocket
 - `auth`: stop and refresh credentials
-- `validation` or `api`: stop, fix request, do not blind retry
+- `validation`: fix the request before retrying.
+- `api`: when a read returns `retryable: true`, retry after a delay and increase it on successive failures. For `non_ecp`, stop and show the message to the user. Do not retry the order or change its pair. For `margin_pool_unavailable`, wait before sending the same order again. For other recognized codes, follow the matching section in `kraken-error-recovery`. For an unclassified refusal, fix the request using the message. Do not resend it unchanged.
 
 ## Hard Rules
 

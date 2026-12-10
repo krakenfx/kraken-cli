@@ -153,9 +153,11 @@ pub struct Transfer {
     pub aclass: AssetClass,
     pub asset: String,
     pub refid: String,
-    pub txid: String,
-    /// The address or account the funds moved to or from.
-    pub info: String,
+    /// Kraken omits it on some records.
+    pub txid: Option<String>,
+    /// The address or account the funds moved to or from; absent or `null` on
+    /// some records.
+    pub info: Option<String>,
     #[serde(with = "crate::decimal::string")]
     pub amount: Decimal,
     #[serde(default, with = "crate::decimal::string::option")]
@@ -468,6 +470,28 @@ mod tests {
             let deposits: Deposits = serde_json::from_value(page(key)).unwrap();
             assert!(matches!(deposits, Transfers::Page(_)), "{key}");
         }
+    }
+
+    /// Regression: one record without `txid`, or with `info: null`, failed the
+    /// whole `withdrawal status` / `deposit status` listing.
+    #[test]
+    fn a_record_without_txid_or_info_keeps_the_listing() {
+        let listing = r#"[
+            {"method":"Bank","aclass":"currency","asset":"ZUSD","refid":"r1","info":null,
+             "amount":"10","time":1,"status":"Success"},
+            {"method":"Bitcoin","aclass":"currency","asset":"XXBT","refid":"r2","txid":"t",
+             "info":"i","amount":"1","time":2,"status":"Success"}
+        ]"#;
+        let Withdrawals::List(rows) = serde_json::from_str(listing).unwrap() else {
+            panic!("a list reply decodes as a list");
+        };
+        assert_eq!(
+            (rows[0].txid.as_deref(), rows[0].info.as_deref()),
+            (None, None)
+        );
+        let published = serde_json::to_value(&rows[0]).unwrap();
+        assert!(published.get("txid").is_none() && published.get("info").is_none());
+        assert_eq!(rows[1].txid.as_deref(), Some("t"));
     }
 
     #[test]

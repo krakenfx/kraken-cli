@@ -31,32 +31,32 @@ pub struct Instrument {
     pub kind: Option<InstrumentType>,
     pub underlying: Option<String>,
     pub underlying_future: Option<String>,
-    #[serde(default, with = "crate::decimal::json::option")]
+    #[serde(default, with = "crate::decimal::number::option")]
     pub tick_size: Option<Decimal>,
-    #[serde(default, with = "crate::decimal::json::option")]
+    #[serde(default, with = "crate::decimal::number::option")]
     pub contract_size: Option<Decimal>,
     pub tradeable: bool,
-    #[serde(default, with = "crate::decimal::json::option")]
+    #[serde(default, with = "crate::decimal::number::option")]
     pub impact_mid_size: Option<Decimal>,
-    #[serde(default, with = "crate::decimal::json::option")]
+    #[serde(default, with = "crate::decimal::number::option")]
     pub max_position_size: Option<Decimal>,
-    #[serde(default, with = "crate::decimal::json::option")]
+    #[serde(default, with = "crate::decimal::number::option")]
     pub max_open_interest_usd: Option<Decimal>,
-    #[serde(default, with = "crate::decimal::json::option")]
+    #[serde(default, with = "crate::decimal::number::option")]
     pub max_open_interest_share: Option<Decimal>,
     pub opening_date: Option<String>,
     pub last_trading_time: Option<String>,
     pub margin_schedules: Option<KeyedRows<String, MarginSchedule>>,
     pub margin_levels: Option<Vec<MarginLevel>>,
     pub retail_margin_levels: Option<Vec<MarginLevel>>,
-    #[serde(default, with = "crate::decimal::json::option")]
+    #[serde(default, with = "crate::decimal::number::option")]
     pub funding_rate_coefficient: Option<Decimal>,
-    #[serde(default, with = "crate::decimal::json::option")]
+    #[serde(default, with = "crate::decimal::number::option")]
     pub max_relative_funding_rate: Option<Decimal>,
-    #[serde(default, with = "crate::decimal::json::option")]
+    #[serde(default, with = "crate::decimal::number::option")]
     pub min_relative_funding_rate: Option<Decimal>,
     pub isin: Option<String>,
-    #[serde(default, with = "crate::decimal::json::option")]
+    #[serde(default, with = "crate::decimal::number::option")]
     pub contract_value_trade_precision: Option<Decimal>,
     pub post_only: Option<bool>,
     pub suspended: Option<bool>,
@@ -142,51 +142,51 @@ pub struct MarketTicker {
     pub tag: ContractTag,
     pub pair: String,
     pub symbol: String,
-    #[serde(with = "crate::decimal::json")]
+    #[serde(with = "crate::decimal::number")]
     pub mark_price: Decimal,
-    #[serde(default, with = "crate::decimal::json::option")]
+    #[serde(default, with = "crate::decimal::number::option")]
     pub bid: Option<Decimal>,
-    #[serde(default, with = "crate::decimal::json::option")]
+    #[serde(default, with = "crate::decimal::number::option")]
     pub bid_size: Option<Decimal>,
-    #[serde(default, with = "crate::decimal::json::option")]
+    #[serde(default, with = "crate::decimal::number::option")]
     pub ask: Option<Decimal>,
-    #[serde(default, with = "crate::decimal::json::option")]
+    #[serde(default, with = "crate::decimal::number::option")]
     pub ask_size: Option<Decimal>,
-    #[serde(with = "crate::decimal::json")]
+    #[serde(with = "crate::decimal::number")]
     pub vol24h: Decimal,
-    #[serde(with = "crate::decimal::json")]
+    #[serde(with = "crate::decimal::number")]
     pub volume_quote: Decimal,
-    #[serde(with = "crate::decimal::json")]
+    #[serde(with = "crate::decimal::number")]
     pub open_interest: Decimal,
-    #[serde(default, with = "crate::decimal::json::option")]
+    #[serde(default, with = "crate::decimal::number::option")]
     pub open24h: Option<Decimal>,
-    #[serde(default, with = "crate::decimal::json::option")]
+    #[serde(default, with = "crate::decimal::number::option")]
     pub high24h: Option<Decimal>,
-    #[serde(default, with = "crate::decimal::json::option")]
+    #[serde(default, with = "crate::decimal::number::option")]
     pub low24h: Option<Decimal>,
     /// Sent live, though not in the API description.
-    #[serde(default, with = "crate::decimal::json::option")]
+    #[serde(default, with = "crate::decimal::number::option")]
     pub vwap24h: Option<Decimal>,
-    #[serde(with = "crate::decimal::json")]
+    #[serde(with = "crate::decimal::number")]
     pub index_price: Decimal,
-    #[serde(default, with = "crate::decimal::json::option")]
+    #[serde(default, with = "crate::decimal::number::option")]
     pub last: Option<Decimal>,
     pub last_time: Option<String>,
-    #[serde(default, with = "crate::decimal::json::option")]
+    #[serde(default, with = "crate::decimal::number::option")]
     pub last_size: Option<Decimal>,
     pub suspended: bool,
-    #[serde(default, with = "crate::decimal::json::option")]
+    #[serde(default, with = "crate::decimal::number::option")]
     pub funding_rate: Option<Decimal>,
-    #[serde(default, with = "crate::decimal::json::option")]
+    #[serde(default, with = "crate::decimal::number::option")]
     pub funding_rate_prediction: Option<Decimal>,
-    #[serde(default, with = "crate::decimal::json::option")]
+    #[serde(default, with = "crate::decimal::number::option")]
     pub relative_funding_rate: Option<Decimal>,
-    #[serde(default, with = "crate::decimal::json::option")]
+    #[serde(default, with = "crate::decimal::number::option")]
     pub relative_funding_rate_prediction: Option<Decimal>,
-    #[serde(default, with = "crate::decimal::json::option")]
+    #[serde(default, with = "crate::decimal::number::option")]
     pub extrinsic_value: Option<Decimal>,
     pub post_only: bool,
-    #[serde(with = "crate::decimal::json")]
+    #[serde(with = "crate::decimal::number")]
     pub change24h: Decimal,
     pub greeks: Option<Greeks>,
     pub is_underlying_market_closed: Option<bool>,
@@ -196,7 +196,7 @@ pub struct MarketTicker {
 #[serde(rename_all = "camelCase")]
 pub struct IndexTicker {
     pub symbol: String,
-    #[serde(with = "crate::decimal::json")]
+    #[serde(with = "crate::decimal::number")]
     pub last: Decimal,
     pub last_time: String,
 }
@@ -275,9 +275,9 @@ pub struct TradeHistory {
 pub struct PublicTrade {
     pub time: String,
     pub trade_id: Option<i64>,
-    #[serde(with = "crate::decimal::json")]
+    #[serde(with = "crate::decimal::number")]
     pub price: Decimal,
-    #[serde(default, with = "crate::decimal::json::option")]
+    #[serde(default, with = "crate::decimal::number::option")]
     pub size: Option<Decimal>,
     pub side: Option<OrderSide>,
     #[serde(rename = "type")]
@@ -327,11 +327,11 @@ pub struct FeeSchedule {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct FeeTier {
-    #[serde(with = "crate::decimal::json")]
+    #[serde(with = "crate::decimal::number")]
     pub maker_fee: Decimal,
-    #[serde(with = "crate::decimal::json")]
+    #[serde(with = "crate::decimal::number")]
     pub taker_fee: Decimal,
-    #[serde(with = "crate::decimal::json")]
+    #[serde(with = "crate::decimal::number")]
     pub usd_volume: Decimal,
 }
 
@@ -385,9 +385,9 @@ pub struct FundingRates {
 #[serde(rename_all = "camelCase")]
 pub struct FundingRate {
     pub timestamp: String,
-    #[serde(with = "crate::decimal::json")]
+    #[serde(with = "crate::decimal::number")]
     pub funding_rate: Decimal,
-    #[serde(with = "crate::decimal::json")]
+    #[serde(with = "crate::decimal::number")]
     pub relative_funding_rate: Decimal,
 }
 

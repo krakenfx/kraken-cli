@@ -24,8 +24,7 @@ pub use store::{recipe_dir, recipe_path, recipes_root, skill_path};
 
 pub type Result<T, E = RecipeError> = std::result::Result<T, E>;
 
-/// The recipe layer's failure modes. The binary maps each variant onto the
-/// JSON envelope exactly once, in its `errors` module.
+/// The recipe layer's failure modes, each under [`RecipeError::category`].
 #[derive(Debug, thiserror::Error)]
 pub enum RecipeError {
     /// A recipe that doesn't exist. → envelope `validation`.
@@ -50,28 +49,35 @@ pub enum RecipeError {
     /// Filesystem failure around the recipe store. → envelope `io`.
     #[error(transparent)]
     Store(#[from] std::io::Error),
-    /// Writing an artifact through the recording store failed; the envelope
-    /// mapping delegates to the recording bridge.
+    /// Writing an artifact through the recording store failed, under the
+    /// recording crate's category.
     #[error(transparent)]
     Recording(#[from] kraken_recording::Error),
 }
 
 impl RecipeError {
-    /// The stable envelope category this failure maps to. Kept in sync with
-    /// the binary's error bridge (pinned there by
-    /// `recipe_error_categories_are_pinned`) so crate tests can assert
-    /// routing without a round-trip through the CLI error type.
-    pub fn category(&self) -> &'static str {
+    pub fn category(&self) -> kraken_core::ErrorCategory {
+        use kraken_core::ErrorCategory;
         match self {
-            Self::NotFound(_) | Self::Exists(_) | Self::Spec(_) => "validation",
-            Self::Incompatible { .. } => "config",
-            Self::Damaged(_) => "parse",
-            Self::Store(_) => "io",
-            Self::Recording(e) => match e {
-                kraken_recording::Error::Rejected(_) => "validation",
-                kraken_recording::Error::Damaged(_) => "parse",
-                _ => "io",
-            },
+            Self::NotFound(_) | Self::Exists(_) | Self::Spec(_) => ErrorCategory::Validation,
+            Self::Incompatible { .. } => ErrorCategory::Config,
+            Self::Damaged(_) => ErrorCategory::Parse,
+            Self::Store(_) => ErrorCategory::Io,
+            Self::Recording(err) => err.category(),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The not-found hint is the agent skill's retry cue.
+    #[test]
+    fn a_missing_recipe_names_how_to_list_them() {
+        assert_eq!(
+            RecipeError::NotFound("btc-levels".into()).to_string(),
+            "recipe 'btc-levels' not found; list local recipes with 'kraken recipe list'"
+        );
     }
 }

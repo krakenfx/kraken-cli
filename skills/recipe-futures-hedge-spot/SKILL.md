@@ -3,6 +3,7 @@ name: recipe-futures-hedge-spot
 version: 1.0.0
 description: "Hedge a spot holding with a short futures position to lock in value."
 metadata:
+  kraken_cli_version: "0.6.0"
   openclaw:
     category: "recipe"
     domain: "strategy"
@@ -12,6 +13,8 @@ metadata:
 ---
 
 # Hedge Spot with Futures
+
+Once per session for each distinct `metadata.kraken_cli_version`, pass this skill's stamp to `kraken whats-new --skill-cli-version <version>` or to `kraken_whats_new` as `skill_cli_version`. If the option is unavailable, compare the stamp with `kraken --version` or MCP `serverInfo.version`.
 
 > **PREREQUISITE:** Load the following skills to execute this recipe: `kraken-spot-execution`, `kraken-futures-trading`, `kraken-futures-risk`
 

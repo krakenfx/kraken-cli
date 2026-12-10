@@ -35,7 +35,7 @@ Order execution, position management, and spot paper testing.
 |-------|-------------|
 | [kraken-spot-execution](./kraken-spot-execution/SKILL.md) | Safe spot order execution with validation and confirmation gates. |
 | [kraken-stop-take-profit](./kraken-stop-take-profit/SKILL.md) | Stop-loss and take-profit management for risk-bounded positions. |
-| [kraken-fee-optimization](./kraken-fee-optimization/SKILL.md) | Minimize fees through maker orders, volume tiers, and fee currency selection. |
+| [kraken-fee-optimization](./kraken-fee-optimization/SKILL.md) | Read live fee rates and tiers, and cut fees with maker orders, fee currency choice, and fee-aware sizing. |
 | [kraken-paper-strategy](./kraken-paper-strategy/SKILL.md) | Test spot strategies on paper trading before live deployment. |
 | [kraken-paper-to-live](./kraken-paper-to-live/SKILL.md) | Promote validated paper strategies (spot and futures) to live trading. |
 | [kraken-playground](./kraken-playground/SKILL.md) | Drive recorded paper-trading sessions (and the one-command playground demo) to test a hypothesis on live prices. |

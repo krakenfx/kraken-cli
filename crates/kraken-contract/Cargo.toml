@@ -9,13 +9,19 @@ rust-version.workspace = true
 version.workspace      = true
 
 [dependencies]
-chrono       = { workspace = true }
-clap         = { workspace = true }
-kraken-core  = { workspace = true, features = ["clap", "schema"] }
-rust_decimal = { workspace = true }
-schemars     = { workspace = true }
-serde        = { workspace = true }
-serde_json   = { workspace = true }
+chrono         = { workspace = true }
+clap           = { workspace = true }
+kraken-core    = { workspace = true, features = ["clap", "schema"] }
+kraken-fees    = { workspace = true, features = ["schema"] }
+kraken-release = { workspace = true }
+kraken-types   = { workspace = true, features = ["schema"] }
+rust_decimal   = { workspace = true }
+schemars       = { workspace = true, features = ["semver1"] }
+# Keys and secrets parse into `SecretString`, so a derived `Debug` redacts them.
+secrecy    = { workspace = true }
+semver     = { workspace = true }
+serde      = { workspace = true }
+serde_json = { workspace = true }
 # A tool call's refusal must name the argument that failed, not only the type it
 # wanted: `serde`'s own message carries no path.
 serde_path_to_error = { workspace = true }

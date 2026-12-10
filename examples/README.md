@@ -33,4 +33,70 @@ see here also works from a script. Ready-made agent scripts live in
 MCP clients via `kraken-mcp`.
 
 If you are new to the CLI itself (installation, market data, live trading),
-start with the [README](../README.md).
+start with the [README](../README.md) and the
+[quick start](../guides/quick-start.md).
+
+## One-liners
+
+Some of these use `jq` (`brew install jq` or `apt install jq`).
+
+<!-- prettier-ignore -->
+> [!CAUTION]
+> The order one-liners below use `--validate`, so Kraken only checks them.
+> Remove `--validate` and they trade real money on your account. The dead
+> man's switch is the exception: it is live as soon as you run it. Run them
+> with no workspace selected (`unset KRAKEN_WORKSPACE`). Inside a workspace the
+> buys use that workspace, `cancel-after` is refused, and the balance check
+> never passes.
+
+### Limit buy at the current price
+
+```bash
+PRICE=$(kraken ticker BTCUSD -o json | jq -r '.[].last_price')
+kraken order buy BTCUSD 0.001 --type limit --price "$PRICE" --validate -o json
+```
+
+### Buy at or below a price
+
+```bash
+kraken order buy BTCUSD --spend 20 --type limit --price 75000 --validate -o json
+```
+
+### Sell when your balance is above a threshold
+
+```bash
+if kraken balance -o json | jq -e '(.BTC // 0) > 0.001' >/dev/null; then
+  kraken order sell BTCUSD 0.001 --type market --validate -o json
+fi
+```
+
+`balance` is keyed by asset code (`BTC`, `USD`, `ETH`). BTC you hold in Earn
+appears under Kraken's raw code with a suffix, such as `XBT.F`, so add it to
+`BTC` when you report total BTC.
+
+### Real-time price stream
+
+```bash
+kraken ws ticker BTC/USD -o json | while read -r line; do
+  LAST=$(echo "$line" | jq -r '.data[0].last // empty')
+  [ -n "$LAST" ] && echo "BTC: $LAST"
+done
+```
+
+### Stream multiple tickers
+
+```bash
+kraken ws ticker BTC/USD ETH/USD SOL/USD -o json
+```
+
+### Dead man's switch
+
+```bash
+kraken order cancel-after 60
+```
+
+This has no `--validate`. It arms Kraken's dead man's switch: unless you call it
+again within 60 seconds, Kraken cancels all your open orders. Each call restarts
+the countdown, so a script keeps it alive by re-running it well inside the
+timeout, for example every 15 to 30 seconds. `kraken order cancel-after 0` turns
+it off. It needs API credentials and runs only with no workspace selected.

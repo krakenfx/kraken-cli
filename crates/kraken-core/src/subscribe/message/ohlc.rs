@@ -37,4 +37,12 @@ impl OhlcData {
     pub fn event_ts(&self) -> &str {
         self.timestamp.as_deref().unwrap_or(&self.interval_begin)
     }
+
+    /// The stamp [`event_ts`](Self::event_ts) reads, to rewrite in place.
+    pub fn event_ts_mut(&mut self) -> &mut String {
+        match &mut self.timestamp {
+            Some(timestamp) => timestamp,
+            None => &mut self.interval_begin,
+        }
+    }
 }

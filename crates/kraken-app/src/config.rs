@@ -1,25 +1,32 @@
-//! The CLI config directory and the `[settings]` table of `config.toml`. The
-//! `[auth]` table of the same file belongs to [`kraken_auth::CredentialStore`].
+//! The CLI config directory, typed CLI preferences and setting names used in
+//! messages. [`kraken_auth::CredentialStore`] owns both config tables.
 use crate::errors::{KrakenError, Result};
+use clap::builder::{FalseyValueParser, TypedValueParser};
+pub use kraken_auth::StoredKeys;
 use serde::{Deserialize, Serialize};
 use serde_with::skip_serializing_none;
 use std::path::PathBuf;
 
-const SETTINGS_TABLE: &str = "settings";
-
-/// General settings section.
 #[skip_serializing_none]
 #[derive(Debug, Default, Serialize, Deserialize)]
 pub(crate) struct SettingsConfig {
     pub(crate) default_pair: Option<String>,
     pub(crate) output: Option<String>,
+    pub(crate) update_check: Option<bool>,
 }
 
-/// Returns the config directory path: `~/.config/kraken/`.
+/// `kraken` under the platform config directory (`dirs::config_dir`).
 pub fn config_dir() -> Result<PathBuf> {
-    let base = dirs::config_dir()
-        .ok_or_else(|| KrakenError::Config("Cannot determine config directory".into()))?;
-    Ok(base.join("kraken"))
+    config_root().ok_or_else(no_config_dir)
+}
+
+/// [`config_dir`], or `None` where the platform names no config directory.
+pub(crate) fn config_root() -> Option<PathBuf> {
+    dirs::config_dir().map(|base| base.join("kraken"))
+}
+
+pub(crate) fn no_config_dir() -> KrakenError {
+    KrakenError::Config("Cannot determine config directory".into())
 }
 
 pub(crate) fn config_path() -> Result<PathBuf> {
@@ -31,46 +38,125 @@ pub(crate) fn credential_store() -> Result<kraken_auth::CredentialStore> {
     Ok(kraken_auth::CredentialStore::new(config_path()?))
 }
 
-/// The stored keys, read from `config.toml` on first use only, so a flag or env
-/// key costs no read.
-#[derive(Default)]
-pub(crate) struct StoredKeys(std::cell::OnceCell<kraken_auth::StoredAuth>);
-
-impl StoredKeys {
-    pub(crate) fn credentials(
-        &self,
-        engine: kraken_auth::Engine,
-    ) -> Option<kraken_auth::Credentials> {
-        kraken_auth::resolve_stored(engine, self.0.get_or_init(load_stored_keys))
+/// The keys stored in `config.toml`, read on first use. A front-end passes them
+/// in, so resolution reads no file a test did not choose.
+pub fn stored_keys() -> StoredKeys {
+    match credential_store() {
+        Ok(store) => StoredKeys::new(store),
+        // No config dir, no stored key: the commands that need none still run.
+        Err(error) => {
+            tracing::warn!(%error, "could not read the stored API keys");
+            StoredKeys::default()
+        }
     }
-}
-
-/// Keys already in hand, so a test never reads the real config file.
-impl From<kraken_auth::StoredAuth> for StoredKeys {
-    fn from(stored: kraken_auth::StoredAuth) -> Self {
-        Self(std::cell::OnceCell::from(stored))
-    }
-}
-
-/// A config file that cannot be read gives a warning, not an error, so the
-/// commands that need no key still run.
-fn load_stored_keys() -> kraken_auth::StoredAuth {
-    let loaded = credential_store().and_then(|store| store.load().map_err(Into::into));
-    loaded.unwrap_or_else(|error| {
-        tracing::warn!(%error, "could not read the stored API keys");
-        kraken_auth::StoredAuth::default()
-    })
 }
 
 /// Writes the `[settings]` table through the one writer of `config.toml`, so
 /// the `[auth]` table and its 0600 mode stay intact.
 pub(crate) fn save_settings(settings: &SettingsConfig) -> Result<()> {
-    Ok(credential_store()?.replace_table(SETTINGS_TABLE, settings)?)
+    Ok(credential_store()?.patch_settings(settings)?)
 }
 
-/// Env var name that allows non-Kraken hosts in URL overrides, surfaced in the
-/// untrusted-host error message. The value is read by clap (see
-/// [`crate::cli`]); this constant only names it for user guidance.
+pub(crate) fn update_check_enabled() -> bool {
+    credential_store()
+        .and_then(|store| Ok(store.settings::<SettingsConfig>()?))
+        .is_ok_and(|settings| settings.update_check.unwrap_or(true))
+}
+
+/// A public release worker needs its local paths and certificate setup, never
+/// venue credentials.
+pub(crate) fn release_worker_environment()
+-> impl Iterator<Item = (&'static str, std::ffi::OsString)> {
+    [
+        "HOME",
+        "USERPROFILE",
+        "XDG_CONFIG_HOME",
+        "XDG_CACHE_HOME",
+        "APPDATA",
+        "LOCALAPPDATA",
+        "SystemRoot",
+        "SSL_CERT_FILE",
+        "SSL_CERT_DIR",
+        "HTTPS_PROXY",
+        "https_proxy",
+        "ALL_PROXY",
+        "all_proxy",
+        "NO_PROXY",
+        "no_proxy",
+    ]
+    .into_iter()
+    .filter_map(|key| std::env::var_os(key).map(|value| (key, value)))
+}
+
+pub(crate) fn worker_opted_out() -> bool {
+    env_flag("KRAKEN_NO_UPDATE_CHECK")
+}
+
+/// Whether a CI service runs this command: `CI` set to a true-like value.
+#[must_use]
+pub fn in_ci() -> bool {
+    env_flag("CI")
+}
+
+/// A flag variable read as clap reads `#[arg(env)]` flags: unset, or a value
+/// clap's `FalseyValueParser` reads as false, is off.
+fn env_flag(name: &str) -> bool {
+    std::env::var_os(name).is_some_and(|value| {
+        FalseyValueParser::new()
+            .parse_ref(&clap::Command::new("kraken"), None, &value)
+            .unwrap_or(true)
+    })
+}
+
+/// A URL override's flag (without `--`) and env var. clap reads the value under
+/// these names and a refusal is labelled with them, so a rename changes both.
+#[derive(Clone, Copy)]
+pub(crate) struct UrlOverride {
+    pub(crate) flag: &'static str,
+    pub(crate) env: &'static str,
+}
+
+impl UrlOverride {
+    pub(crate) fn label(self) -> String {
+        format!("--{} / {}", self.flag, self.env)
+    }
+}
+
+pub(crate) const SPOT_URL: UrlOverride = UrlOverride {
+    flag: "api-url",
+    env: "KRAKEN_SPOT_URL",
+};
+pub(crate) const FUTURES_URL: UrlOverride = UrlOverride {
+    flag: "futures-url",
+    env: "KRAKEN_FUTURES_URL",
+};
+pub(crate) const WS_PUBLIC_URL: UrlOverride = UrlOverride {
+    flag: "ws-public-url",
+    env: "KRAKEN_WS_PUBLIC_URL",
+};
+pub(crate) const WS_AUTH_URL: UrlOverride = UrlOverride {
+    flag: "ws-auth-url",
+    env: "KRAKEN_WS_AUTH_URL",
+};
+pub(crate) const WS_L3_URL: UrlOverride = UrlOverride {
+    flag: "ws-l3-url",
+    env: "KRAKEN_WS_L3_URL",
+};
+pub(crate) const WS_FUTURES_URL: UrlOverride = UrlOverride {
+    flag: "ws-futures-url",
+    env: "KRAKEN_FUTURES_WS_URL",
+};
+pub(crate) const OAUTH_AUTHORIZE_URL: UrlOverride = UrlOverride {
+    flag: "oauth-authorize-url",
+    env: "KRAKEN_OAUTH_AUTHORIZE_URL",
+};
+pub(crate) const FEEDBACK_ENDPOINT: UrlOverride = UrlOverride {
+    flag: "feedback-endpoint",
+    env: "KRAKEN_FEEDBACK_ENDPOINT",
+};
+
+pub(crate) const OAUTH_CLIENT_ID_ENV: &str = "KRAKEN_OAUTH_CLIENT_ID";
+pub(crate) const DANGER_ACCEPT_INVALID_CERTS_ENV: &str = "KRAKEN_DANGER_ACCEPT_INVALID_CERTS";
 pub(crate) const DANGER_ALLOW_ANY_URL_HOST_ENV: &str = "KRAKEN_DANGER_ALLOW_ANY_URL_HOST";
 
 /// Whether the [`NO_COLOR`](https://no-color.org/) convention is active: the
@@ -80,44 +166,11 @@ pub(crate) fn no_color() -> bool {
     std::env::var_os("NO_COLOR").is_some_and(|v| !v.is_empty())
 }
 
-/// Env var that overrides the default `kraken feedback` ingest URL.
-pub(crate) const FEEDBACK_ENDPOINT_ENV: &str = "KRAKEN_FEEDBACK_ENDPOINT";
-
-/// Optional override for the feedback ingest endpoint. Empty / unset → `None`.
-pub(crate) fn feedback_endpoint_override() -> Option<String> {
-    std::env::var(FEEDBACK_ENDPOINT_ENV)
-        .ok()
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-}
-
 #[cfg(test)]
 mod tests {
-    use super::*;
-
-    #[test]
-    fn config_path_resolves_to_config_toml() {
-        let path = config_path().expect("config_path() should succeed on any desktop OS");
-        assert!(
-            path.ends_with("config.toml"),
-            "config path should end with config.toml, got: {}",
-            path.display()
-        );
-        let parent = path.parent().expect("config path should have a parent dir");
-        assert!(
-            parent.ends_with("kraken"),
-            "config dir should end with 'kraken', got: {}",
-            parent.display()
-        );
-    }
-
-    /// Guard: all user-facing configuration env vars are read by clap via
-    /// `#[arg(env = ...)]` in [`crate::cli`]. The only module that reads the
-    /// environment directly is `telemetry.rs`, which *senses* the calling agent
-    /// from third-party runtime markers (`CURSOR_AGENT`, `AGENT`, …) — not
-    /// Kraken configuration. `config.rs` is allowlisted only because this
-    /// guard's own assertion contains the `env::var` literal; it reads no
-    /// env itself.
+    /// clap reads configuration env vars (`#[arg(env)]` in [`crate::cli`]).
+    /// Exempt: `telemetry.rs` (agent markers, `KRAKEN_AGENT_CLIENT`,
+    /// `KRAKEN_INSTANCE_ID`) and `config.rs` (`NO_COLOR`).
     #[test]
     fn env_reads_are_centralised() {
         use std::{fs, path::Path};

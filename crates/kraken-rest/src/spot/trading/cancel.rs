@@ -3,7 +3,8 @@ use crate::{
     Id,
     spot::{Endpoint, Private, account::Order, sealed::Sealed},
 };
-use serde::{Deserialize, Serialize, Serializer};
+use kraken_types::trade::{CancelOrderBatchRequest, CancelTarget};
+use serde::{Deserialize, Serialize};
 use serde_with::skip_serializing_none;
 
 /// `POST /0/private/CancelOrder`: one order. Never resent after a timeout,
@@ -14,26 +15,43 @@ pub struct CancelOrder {
     pub order: OrderRef,
 }
 
-/// `POST /0/private/CancelOrderBatch`: up to 50 orders, by txid and client id.
-/// Never resent after a timeout, like every other order write.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+/// `POST /0/private/CancelOrderBatch`, built only from a checked
+/// [`CancelOrderBatchRequest`]. Never resent after a timeout, like every order
+/// write.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct CancelOrderBatch {
-    #[serde(serialize_with = "txid_objects", skip_serializing_if = "Vec::is_empty")]
-    pub orders: Vec<Id<Order>>,
-    #[serde(
-        serialize_with = "client_id_objects",
-        skip_serializing_if = "Vec::is_empty"
-    )]
-    pub cl_ord_ids: Vec<String>,
+    // Bare values: Kraken refuses the published schema's `{"txid": …}` and
+    // `{"cl_ord_id": …}` objects with `EOrder:Invalid order`.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    orders: Vec<BatchCancelOrder>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    cl_ord_ids: Vec<String>,
 }
 
-/// Kraken names each order as an object, `{"txid": …}`, not as a bare string.
-fn txid_objects<S: Serializer>(txids: &[Id<Order>], s: S) -> Result<S::Ok, S::Error> {
-    s.collect_seq(txids.iter().cloned().map(OrderRef::Txid))
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(untagged)]
+enum BatchCancelOrder {
+    Txid(Id<Order>),
+    UserRef(i32),
 }
 
-fn client_id_objects<S: Serializer>(ids: &[String], s: S) -> Result<S::Ok, S::Error> {
-    s.collect_seq(ids.iter().cloned().map(OrderRef::ClientOrderId))
+impl From<CancelTarget> for BatchCancelOrder {
+    fn from(target: CancelTarget) -> Self {
+        match target {
+            CancelTarget::TxId(txid) => Self::Txid(txid.as_str().into()),
+            CancelTarget::UserRef(userref) => Self::UserRef(userref),
+        }
+    }
+}
+
+impl From<CancelOrderBatchRequest> for CancelOrderBatch {
+    fn from(batch: CancelOrderBatchRequest) -> Self {
+        let (targets, cl_ord_ids) = batch.into_parts();
+        Self {
+            orders: targets.into_iter().map(Into::into).collect(),
+            cl_ord_ids,
+        }
+    }
 }
 
 /// `POST /0/private/CancelAll`: every open order on the account.
@@ -100,14 +118,15 @@ mod tests {
     use serde_json::json;
 
     #[test]
-    fn a_batch_names_each_order_as_an_object() {
-        let batch = CancelOrderBatch {
-            orders: vec!["OA".into()],
-            cl_ord_ids: vec!["mine-1".into()],
-        };
+    fn a_batch_names_each_id_as_a_bare_value() {
+        let batch = CancelOrderBatchRequest::new(
+            CancelTarget::listed(&["OA", "42"]).map(Result::unwrap),
+            ["mine-1".into()],
+        )
+        .unwrap();
         assert_eq!(
-            serde_json::to_value(batch).unwrap(),
-            json!({"orders": [{"txid": "OA"}], "cl_ord_ids": [{"cl_ord_id": "mine-1"}]})
+            serde_json::to_value(CancelOrderBatch::from(batch)).unwrap(),
+            json!({"orders": ["OA", 42], "cl_ord_ids": ["mine-1"]})
         );
     }
 

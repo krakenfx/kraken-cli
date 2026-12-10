@@ -6,7 +6,6 @@ use super::{
     OrderError, OrderEvent, OrderLifecycle, OrderPlacementStatus, OrderUpdateReason, Private,
     Reply, sealed::Sealed,
 };
-use crate::CommaList;
 use kraken_core::OrderSide;
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize, Serializer};
@@ -87,6 +86,15 @@ pub enum TriggerSignal {
 pub enum DeviationUnit {
     Percent,
     QuoteCurrency,
+}
+
+impl From<DeviationUnit> for kraken_types::futures::DeviationUnit {
+    fn from(unit: DeviationUnit) -> Self {
+        match unit {
+            DeviationUnit::Percent => Self::Percent,
+            DeviationUnit::QuoteCurrency => Self::QuoteCurrency,
+        }
+    }
 }
 
 #[skip_serializing_none]
@@ -328,7 +336,7 @@ pub struct DeadManSwitchTimes {
 /// `json` parameter.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BatchOrder {
-    pub instructions: BatchInstructions,
+    pub instructions: Vec<BatchInstruction>,
 }
 
 impl Serialize for BatchOrder {
@@ -337,16 +345,17 @@ impl Serialize for BatchOrder {
         struct Params {
             json: String,
         }
-        let json = serde_json::to_string(&self.instructions).map_err(serde::ser::Error::custom)?;
+        #[derive(Serialize)]
+        struct Envelope<Instructions> {
+            #[serde(rename = "batchOrder")]
+            batch_order: Instructions,
+        }
+        let json = serde_json::to_string(&Envelope {
+            batch_order: &self.instructions,
+        })
+        .map_err(serde::ser::Error::custom)?;
         Params { json }.serialize(s)
     }
-}
-
-/// The batch as the caller writes it.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct BatchInstructions {
-    pub batch_order: Vec<BatchInstruction>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -359,7 +368,7 @@ pub enum BatchInstruction {
 
 #[skip_serializing_none]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct BatchSend {
     /// Ties this instruction to its result in the reply.
     #[serde(rename = "order_tag")]
@@ -367,41 +376,41 @@ pub struct BatchSend {
     pub order_type: OrderTypeCode,
     pub symbol: String,
     pub side: OrderSide,
-    #[serde(with = "crate::decimal::json")]
+    #[serde(with = "crate::decimal::written")]
     pub size: Decimal,
-    #[serde(default, with = "crate::decimal::json::option")]
+    #[serde(default, with = "crate::decimal::written::option")]
     pub limit_price: Option<Decimal>,
-    #[serde(default, with = "crate::decimal::json::option")]
+    #[serde(default, with = "crate::decimal::written::option")]
     pub stop_price: Option<Decimal>,
     pub cli_ord_id: Option<String>,
     pub trigger_signal: Option<TriggerSignal>,
     pub reduce_only: Option<bool>,
-    #[serde(default, with = "crate::decimal::json::option")]
+    #[serde(default, with = "crate::decimal::written::option")]
     pub trailing_stop_max_deviation: Option<Decimal>,
     pub trailing_stop_deviation_unit: Option<DeviationUnit>,
 }
 
 #[skip_serializing_none]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct BatchEdit {
     #[serde(rename = "order_id")]
     pub order_id: Option<String>,
     pub cli_ord_id: Option<String>,
-    #[serde(default, with = "crate::decimal::json::option")]
+    #[serde(default, with = "crate::decimal::written::option")]
     pub size: Option<Decimal>,
-    #[serde(default, with = "crate::decimal::json::option")]
+    #[serde(default, with = "crate::decimal::written::option")]
     pub limit_price: Option<Decimal>,
-    #[serde(default, with = "crate::decimal::json::option")]
+    #[serde(default, with = "crate::decimal::written::option")]
     pub stop_price: Option<Decimal>,
-    #[serde(default, with = "crate::decimal::json::option")]
+    #[serde(default, with = "crate::decimal::written::option")]
     pub trailing_stop_max_deviation: Option<Decimal>,
     pub trailing_stop_deviation_unit: Option<DeviationUnit>,
 }
 
 #[skip_serializing_none]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct BatchCancel {
     #[serde(rename = "order_id")]
     pub order_id: Option<String>,
@@ -428,16 +437,27 @@ pub struct BatchResult {
     pub order_events: Vec<OrderEvent>,
 }
 
-/// `POST /orders/status`: up to 100 orders by id.
+/// `POST /orders/status`: up to 100 orders by id, one `orderIds` pair each.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct OrdersStatusQuery {
-    pub order_ids: CommaList<String>,
+    pub order_ids: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OrdersStatus {
+    #[serde(serialize_with = "serialize_order_statuses")]
     pub orders: Vec<OrderStatusDetails>,
+}
+
+fn serialize_order_statuses<S: Serializer>(
+    orders: &[OrderStatusDetails],
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    serializer.collect_seq(orders.iter().map(|details| kraken_types::OrderReply {
+        order_id: Some(&details.order.order_id),
+        details,
+    }))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -459,11 +479,11 @@ pub struct CachedOrder {
     pub cli_ord_id: Option<String>,
     pub symbol: String,
     pub side: OrderSide,
-    #[serde(default, with = "crate::decimal::json::option")]
+    #[serde(default, with = "crate::decimal::number::option")]
     pub quantity: Option<Decimal>,
-    #[serde(default, with = "crate::decimal::json::option")]
+    #[serde(default, with = "crate::decimal::number::option")]
     pub filled: Option<Decimal>,
-    #[serde(default, with = "crate::decimal::json::option")]
+    #[serde(default, with = "crate::decimal::number::option")]
     pub limit_price: Option<Decimal>,
     pub reduce_only: bool,
     pub timestamp: String,
@@ -483,7 +503,7 @@ pub enum CachedOrderKind {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PriceTriggerOptions {
-    #[serde(with = "crate::decimal::json")]
+    #[serde(with = "crate::decimal::number")]
     pub trigger_price: Decimal,
     pub trigger_side: TriggerDirection,
     pub trigger_signal: CachedTriggerSignal,
@@ -508,29 +528,55 @@ pub enum CachedTriggerSignal {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TrailingStopOptions {
-    #[serde(with = "crate::decimal::json")]
+    #[serde(with = "crate::decimal::number")]
     pub max_deviation: Decimal,
     pub unit: DeviationUnit,
 }
 
 macro_rules! order_entry {
-    ($request:ty, $path:literal, $response:ty) => {
+    ($request:ty, $path:literal, $response:ty $(, refused by $refusal:expr)?) => {
         impl Sealed for $request {}
         impl Endpoint for $request {
             const PATH: &'static str = $path;
             const METHOD: Method = Method::Post;
             type Access = Private;
             type Response = Reply<$response>;
+
+            $(
+                fn refusal(response: &Self::Response) -> Option<String> {
+                    let refusal: fn(&$response) -> Option<String> = $refusal;
+                    refusal(&response.body)
+                }
+            )?
         }
     };
 }
 
-order_entry!(SendOrder, "sendorder", Sent);
-order_entry!(EditOrder, "editorder", Edited);
-order_entry!(CancelOrder, "cancelorder", Cancelled);
+order_entry!(SendOrder, "sendorder", Sent, refused by |sent| {
+    refused(sent.send_status.status, OrderPlacementStatus::is_refused)
+});
+order_entry!(EditOrder, "editorder", Edited, refused by |edited| {
+    refused(edited.edit_status.status, EditStatus::is_refused)
+});
+order_entry!(CancelOrder, "cancelorder", Cancelled, refused by |cancelled| {
+    refused(cancelled.cancel_status.status, CancelStatus::is_refused)
+});
 order_entry!(CancelAllOrders, "cancelallorders", AllCancelled);
 order_entry!(CancelAllOrdersAfter, "cancelallordersafter", DeadManSwitch);
+// Each row carries its own status: one refused row must not hide the rest.
 order_entry!(BatchOrder, "batchorder", BatchPlaced);
+
+/// `status` as Kraken spelled it, when `is_refused` says it refuses.
+fn refused<S: Serialize + std::fmt::Debug + Copy>(
+    status: S,
+    is_refused: fn(S) -> bool,
+) -> Option<String> {
+    is_refused(status).then(|| match serde_json::to_value(status) {
+        Ok(serde_json::Value::String(token)) => token,
+        // Unreachable for a unit variant; the variant name still names it.
+        _ => format!("{status:?}"),
+    })
+}
 
 impl Sealed for OrdersStatusQuery {}
 impl Endpoint for OrdersStatusQuery {
@@ -548,7 +594,10 @@ impl Endpoint for OrdersStatusQuery {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::futures::{Delivery, envelope::decode_fixture};
+    use crate::futures::{
+        Delivery, EditedOrder, EngineOffsetUnit,
+        envelope::{assert_round_trips, decode_fixture},
+    };
     use rust_decimal_macros::dec;
 
     #[test]
@@ -563,6 +612,36 @@ mod tests {
         let _: Reply<BatchPlaced> = decode_fixture("trading.post_batchorder.json").unwrap();
         let _: Reply<OrdersStatus> =
             decode_fixture("trading.post_orders_status.synthetic.json").unwrap();
+    }
+
+    /// Regression: an edit of a trigger applied at the venue, but its reply
+    /// reports the order in the trigger shape and failed to decode, asking to
+    /// verify first. These are the replies as Kraken sent them.
+    #[test]
+    fn an_edited_trigger_republishes_as_kraken_sent_it() {
+        for capture in [
+            "trading.post_editorder.stop.json",
+            "trading.post_editorder.stop_limit.json",
+            "trading.post_editorder.stop_size.json",
+            "trading.post_editorder.trailing_stop.json",
+        ] {
+            assert_round_trips::<Reply<Edited>>(capture);
+        }
+    }
+
+    #[test]
+    fn an_edited_trigger_reads_as_a_trigger() {
+        let edited: Reply<Edited> =
+            decode_fixture("trading.post_editorder.trailing_stop.json").unwrap();
+        let Some(EditedOrder::Trigger(new)) = &edited.body.edit_status.order_events[0].new else {
+            panic!("not a trigger: {edited:?}");
+        };
+        assert_eq!(new.quantity, Some(dec!(0.0002)));
+        assert_eq!(new.trailing_stop_max_deviation, Some(dec!(5)));
+        assert_eq!(
+            new.trailing_stop_deviation_unit,
+            Some(EngineOffsetUnit::Percent)
+        );
     }
 
     #[test]
@@ -601,19 +680,44 @@ mod tests {
         assert!(form.contains("triggerSignal=mark"), "{form}");
     }
 
+    /// Regression: `reduce_only` and `limitprice` were dropped from real
+    /// orders.
     #[test]
-    fn a_misspelt_batch_key_is_refused() {
-        let err = serde_json::from_str::<BatchInstructions>(r#"{"batchOrders":[]}"#).unwrap_err();
-        assert!(err.to_string().contains("batchOrders"), "{err}");
+    fn a_misspelt_instruction_field_is_refused() {
+        for (instruction, misspelt) in [
+            (
+                r#"{"order":"send","order_tag":"1","orderType":"lmt","symbol":"PF_XBTUSD","side":"sell","size":1,"limitPrice":90000,"reduce_only":true}"#,
+                "reduce_only",
+            ),
+            (
+                r#"{"order":"edit","order_id":"abc","limitprice":90000}"#,
+                "limitprice",
+            ),
+            (r#"{"order":"cancel","orderId":"abc"}"#, "orderId"),
+        ] {
+            let err = serde_json::from_str::<BatchInstruction>(instruction).unwrap_err();
+            assert!(err.to_string().contains(misspelt), "{err}");
+        }
+    }
+
+    /// Regression: `"size": "0_01"` went out as size 1.
+    #[test]
+    fn a_batch_amount_string_outside_the_grammar_is_refused() {
+        let instruction = r#"{"order":"send","order_tag":"1","orderType":"lmt","symbol":"PF_XBTUSD","side":"buy","size":"0_01","limitPrice":5}"#;
+        let err = serde_json::from_str::<BatchInstruction>(instruction).unwrap_err();
+        assert!(
+            err.to_string().contains("\"0_01\" is not an amount"),
+            "{err}"
+        );
     }
 
     #[test]
     fn a_batch_is_sent_as_its_json_parameter() {
         let batch = BatchOrder {
-            instructions: serde_json::from_str(
-                r#"{"batchOrder":[{"order":"cancel","order_id":"abc"}]}"#,
-            )
-            .unwrap(),
+            instructions: vec![BatchInstruction::Cancel(BatchCancel {
+                order_id: Some("abc".into()),
+                cli_ord_id: None,
+            })],
         };
         let form = crate::futures::form::encode(&batch).unwrap();
         assert!(form.starts_with("json=%7B%22batchOrder%22"), "{form}");

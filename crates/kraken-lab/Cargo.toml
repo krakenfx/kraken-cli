@@ -16,6 +16,7 @@ kraken-paper        = { workspace = true }
 kraken-recording    = { workspace = true }
 kraken-replay       = { workspace = true }
 kraken-session      = { workspace = true }
+kraken-types        = { workspace = true }
 rust_decimal        = { workspace = true }
 rust_decimal_macros = { workspace = true }
 serde               = { workspace = true }

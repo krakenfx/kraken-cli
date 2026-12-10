@@ -5,6 +5,13 @@ pub enum Engine {
     Futures,
 }
 
+/// The env vars that hold an engine's key pair.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct EnvNames {
+    pub key: &'static str,
+    pub secret: &'static str,
+}
+
 impl Engine {
     pub fn label(self) -> &'static str {
         match self {
@@ -13,12 +20,18 @@ impl Engine {
         }
     }
 
-    /// The `(key, secret)` env var names. clap reads them; these names only
-    /// appear in messages.
-    pub fn env_names(self) -> (&'static str, &'static str) {
+    /// The one spelling of these names: clap reads the vars under them, and
+    /// every message that names a var cites them.
+    pub const fn env_names(self) -> EnvNames {
         match self {
-            Self::Spot => ("KRAKEN_API_KEY", "KRAKEN_API_SECRET"),
-            Self::Futures => ("KRAKEN_FUTURES_API_KEY", "KRAKEN_FUTURES_API_SECRET"),
+            Self::Spot => EnvNames {
+                key: "KRAKEN_API_KEY",
+                secret: "KRAKEN_API_SECRET",
+            },
+            Self::Futures => EnvNames {
+                key: "KRAKEN_FUTURES_API_KEY",
+                secret: "KRAKEN_FUTURES_API_SECRET",
+            },
         }
     }
 }

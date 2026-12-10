@@ -1,8 +1,8 @@
 use super::pages::PairPage;
 use crate::{
     Delivery, Pair,
-    decimal::Wire,
-    spot::{Endpoint, Public, sealed::Sealed, vocabulary::AssetClass},
+    decimal::Number,
+    spot::{Endpoint, Public, sealed::Sealed, vocabulary::PairClass},
 };
 use rust_decimal::Decimal;
 use serde::{Deserialize, Deserializer, Serialize};
@@ -17,7 +17,7 @@ pub struct OhlcQuery {
     pub interval: u32,
     /// Exclusive lower bound: a previous page's `last`.
     pub since: Option<String>,
-    pub asset_class: Option<AssetClass>,
+    pub asset_class: Option<PairClass>,
 }
 
 /// A page of candles. `pair` is Kraken's wire name until the caller echoes
@@ -44,8 +44,16 @@ pub struct Candle {
 
 impl<'de> Deserialize<'de> for Candle {
     fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-        let (time, Wire(open), Wire(high), Wire(low), Wire(close), Wire(vwap), Wire(volume), count) =
-            Deserialize::deserialize(d)?;
+        let (
+            time,
+            Number(open),
+            Number(high),
+            Number(low),
+            Number(close),
+            Number(vwap),
+            Number(volume),
+            count,
+        ) = Deserialize::deserialize(d)?;
         Ok(Self {
             time,
             open,

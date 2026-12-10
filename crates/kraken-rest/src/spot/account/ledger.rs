@@ -71,6 +71,11 @@ impl Endpoint for LedgerQuery {
     fn delivery(&self) -> Delivery {
         Delivery::Retryable
     }
+
+    fn normalise(&self, mut ledger: Ledger) -> Ledger {
+        ledger.count = self.window.total(ledger.count);
+        ledger
+    }
 }
 
 impl Sealed for QueryLedgerQuery {}

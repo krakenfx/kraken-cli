@@ -1,6 +1,6 @@
 ---
 source: crates/kraken-lab/tests/snapshots.rs
-expression: folded
+expression: json_text(folded)
 ---
 {
   "curve": {
@@ -9,19 +9,19 @@ expression: folded
       {
         "at": "2026-01-01T00:00:00Z",
         "seq": 1,
-        "value": 10000.0,
+        "value": 10000,
         "complete": true
       },
       {
         "at": "2026-01-01T00:00:02Z",
         "seq": 3,
-        "value": 9987.0,
+        "value": 9987.00000,
         "complete": true
       },
       {
         "at": "2026-01-01T00:00:03Z",
         "seq": 4,
-        "value": 10087.0,
+        "value": 10087.00000,
         "complete": true
       }
     ],

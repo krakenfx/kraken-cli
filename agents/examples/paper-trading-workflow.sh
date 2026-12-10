@@ -18,7 +18,7 @@ if kraken workspace show -o json >/dev/null 2>&1; then
   # --yes: the reset only touches this script's own paper workspace.
   INIT=$(kraken paper reset --balance "$INITIAL_BALANCE" --yes -o json 2>/dev/null)
 else
-  INIT=$(kraken paper init --balance "$INITIAL_BALANCE" -o json 2>/dev/null)
+  INIT=$(kraken paper init --fee-rate "${PAPER_FEE_RATE:?set the flat fee fraction to simulate}" --balance "$INITIAL_BALANCE" -o json 2>/dev/null)
 fi
 echo "$INIT" | jq '.'
 

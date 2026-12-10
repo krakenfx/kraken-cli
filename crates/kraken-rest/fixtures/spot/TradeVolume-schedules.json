@@ -1,0 +1,255 @@
+{
+  "error": [],
+  "result": {
+    "currency": "ZUSD",
+    "asset_class": "currency",
+    "volume": "875.00000",
+    "inputs": {
+      "domain_spot_volume_30d": "875.00000",
+      "domain_futures_volume_30d": "569.00000",
+      "domain_assets_on_platform": "696629.00000"
+    },
+    "fees": {
+      "XXBTZUSD": {
+        "fee": "0.2000",
+        "minfee": "0.0500",
+        "maxfee": "0.8000",
+        "nextfee": "0.1800",
+        "tiervolume": "500000.00000",
+        "tierfuturesvolume": "75000000.00000",
+        "nextvolume": "1000000.00000",
+        "nextfuturesvolume": "100000000.00000"
+      },
+      "USDTZUSD": {
+        "fee": "0.2000",
+        "minfee": "0.0010",
+        "maxfee": "0.2000",
+        "nextfee": "0.1600",
+        "tiervolume": "0.00000",
+        "nextvolume": "50000.00000"
+      },
+      "AAPLxUSD": {
+        "fee": "0.1000",
+        "minfee": "0.0800",
+        "maxfee": "0.1000",
+        "nextfee": "0.0800",
+        "tiervolume": "0.00000",
+        "nextvolume": "100000000.00000"
+      }
+    },
+    "fees_maker": {
+      "XXBTZUSD": {
+        "fee": "0.0800",
+        "minfee": "0.0000",
+        "maxfee": "0.4000",
+        "nextfee": "0.0600",
+        "tiervolume": "500000.00000",
+        "tierfuturesvolume": "75000000.00000",
+        "nextvolume": "1000000.00000",
+        "nextfuturesvolume": "100000000.00000"
+      },
+      "USDTZUSD": {
+        "fee": "0.2000",
+        "minfee": "0.0000",
+        "maxfee": "0.2000",
+        "nextfee": "0.1600",
+        "tiervolume": "0.00000",
+        "nextvolume": "50000.00000"
+      },
+      "AAPLxUSD": {
+        "fee": "-0.0200",
+        "minfee": "-0.0200",
+        "maxfee": "-0.0200",
+        "nextfee": "-0.0200",
+        "tiervolume": "0.00000",
+        "nextvolume": "100000000.00000"
+      }
+    },
+    "schedules": [
+      {
+        "pair": "XXBTZUSD",
+        "class": "forex",
+        "tiers": [
+          {
+            "maker_fee": "0.4000",
+            "taker_fee": "0.8000"
+          },
+          {
+            "min_spot_volume": "2500.00000",
+            "min_futures_volume": "5000000.00000",
+            "maker_fee": "0.3000",
+            "taker_fee": "0.6000"
+          },
+          {
+            "min_spot_volume": "10000.00000",
+            "min_futures_volume": "10000000.00000",
+            "min_assets_on_platform": "20000.00000",
+            "maker_fee": "0.2200",
+            "taker_fee": "0.3800"
+          },
+          {
+            "min_spot_volume": "25000.00000",
+            "min_futures_volume": "15000000.00000",
+            "min_assets_on_platform": "50000.00000",
+            "maker_fee": "0.2000",
+            "taker_fee": "0.3500"
+          },
+          {
+            "min_spot_volume": "50000.00000",
+            "min_futures_volume": "25000000.00000",
+            "min_assets_on_platform": "100000.00000",
+            "maker_fee": "0.1500",
+            "taker_fee": "0.3000"
+          },
+          {
+            "min_spot_volume": "100000.00000",
+            "min_futures_volume": "40000000.00000",
+            "min_assets_on_platform": "200000.00000",
+            "maker_fee": "0.1200",
+            "taker_fee": "0.2500"
+          },
+          {
+            "min_spot_volume": "250000.00000",
+            "min_futures_volume": "50000000.00000",
+            "min_assets_on_platform": "400000.00000",
+            "maker_fee": "0.1000",
+            "taker_fee": "0.2200"
+          },
+          {
+            "min_spot_volume": "500000.00000",
+            "min_futures_volume": "75000000.00000",
+            "min_assets_on_platform": "600000.00000",
+            "maker_fee": "0.0800",
+            "taker_fee": "0.2000",
+            "active": true
+          },
+          {
+            "min_spot_volume": "1000000.00000",
+            "min_futures_volume": "100000000.00000",
+            "min_assets_on_platform": "1000000.00000",
+            "maker_fee": "0.0600",
+            "taker_fee": "0.1800"
+          },
+          {
+            "min_spot_volume": "2500000.00000",
+            "min_futures_volume": "150000000.00000",
+            "min_assets_on_platform": "2500000.00000",
+            "maker_fee": "0.0400",
+            "taker_fee": "0.1500"
+          },
+          {
+            "min_spot_volume": "5000000.00000",
+            "min_futures_volume": "250000000.00000",
+            "min_assets_on_platform": "5000000.00000",
+            "maker_fee": "0.0200",
+            "taker_fee": "0.1200"
+          },
+          {
+            "min_spot_volume": "10000000.00000",
+            "min_futures_volume": "300000000.00000",
+            "min_assets_on_platform": "10000000.00000",
+            "maker_fee": "0.0000",
+            "taker_fee": "0.1000"
+          },
+          {
+            "min_spot_volume": "50000000.00000",
+            "min_futures_volume": "400000000.00000",
+            "min_assets_on_platform": "20000000.00000",
+            "maker_fee": "0.0000",
+            "taker_fee": "0.0900"
+          },
+          {
+            "min_spot_volume": "100000000.00000",
+            "min_futures_volume": "500000000.00000",
+            "min_assets_on_platform": "25000000.00000",
+            "maker_fee": "0.0000",
+            "taker_fee": "0.0800"
+          },
+          {
+            "min_spot_volume": "250000000.00000",
+            "min_futures_volume": "1000000000.00000",
+            "min_assets_on_platform": "50000000.00000",
+            "maker_fee": "0.0000",
+            "taker_fee": "0.0700"
+          },
+          {
+            "min_spot_volume": "400000000.00000",
+            "min_futures_volume": "2000000000.00000",
+            "min_assets_on_platform": "80000000.00000",
+            "maker_fee": "0.0000",
+            "taker_fee": "0.0600"
+          },
+          {
+            "min_spot_volume": "500000000.00000",
+            "min_futures_volume": "5000000000.00000",
+            "min_assets_on_platform": "100000000.00000",
+            "maker_fee": "0.0000",
+            "taker_fee": "0.0500"
+          }
+        ]
+      },
+      {
+        "pair": "USDTZUSD",
+        "class": "forex",
+        "tiers": [
+          {
+            "maker_fee": "0.2000",
+            "taker_fee": "0.2000",
+            "active": true
+          },
+          {
+            "min_spot_volume": "50000.00000",
+            "maker_fee": "0.1600",
+            "taker_fee": "0.1600"
+          },
+          {
+            "min_spot_volume": "100000.00000",
+            "maker_fee": "0.1200",
+            "taker_fee": "0.1200"
+          },
+          {
+            "min_spot_volume": "250000.00000",
+            "maker_fee": "0.0800",
+            "taker_fee": "0.0800"
+          },
+          {
+            "min_spot_volume": "500000.00000",
+            "maker_fee": "0.0400",
+            "taker_fee": "0.0400"
+          },
+          {
+            "min_spot_volume": "1000000.00000",
+            "maker_fee": "0.0200",
+            "taker_fee": "0.0200"
+          },
+          {
+            "min_spot_volume": "10000000.00000",
+            "maker_fee": "0.0000",
+            "taker_fee": "0.0100"
+          },
+          {
+            "min_spot_volume": "100000000.00000",
+            "maker_fee": "0.0000",
+            "taker_fee": "0.0010"
+          }
+        ]
+      },
+      {
+        "pair": "AAPLxUSD",
+        "class": "forex",
+        "tiers": [
+          {
+            "maker_fee": "-0.0200",
+            "taker_fee": "0.1000",
+            "active": true
+          },
+          {
+            "min_spot_volume": "100000000.00000",
+            "maker_fee": "-0.0200",
+            "taker_fee": "0.0800"
+          }
+        ]
+      }
+    ]
+  }
+}

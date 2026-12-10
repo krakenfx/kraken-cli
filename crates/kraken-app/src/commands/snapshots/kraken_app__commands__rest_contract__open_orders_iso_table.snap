@@ -1,0 +1,47 @@
+---
+source: crates/kraken-app/src/commands/rest_contract.rs
+expression: "json_text(json!({\"headers\": iso.headers, \"rows\": iso.rows}))"
+---
+{
+  "headers": [
+    "TXID",
+    "Status",
+    "Side",
+    "Pair",
+    "Price",
+    "Volume",
+    "Type",
+    "Opened (UTC)",
+    "Closed (UTC)",
+    "Start (UTC)",
+    "Expiry (UTC)"
+  ],
+  "rows": [
+    [
+      "OQCLML-BW3P3-BUCMWZ",
+      "open",
+      "buy",
+      "XBTUSD",
+      "30010.0",
+      "1.25000000",
+      "limit",
+      "2023-07-06T18:02:39.8974Z",
+      "-",
+      "2023-07-06T18:10:00Z",
+      "2023-07-06T19:00:00Z"
+    ],
+    [
+      "OB5VMB-B4U2U-DK2WRW",
+      "open",
+      "buy",
+      "XBTUSD",
+      "14500.0",
+      "0.27500000",
+      "limit",
+      "2023-07-06T17:51:39.5699Z",
+      "-",
+      "-",
+      "-"
+    ]
+  ]
+}

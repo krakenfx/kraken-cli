@@ -1,39 +1,39 @@
 ---
 source: crates/kraken-app/src/commands/rest_contract.rs
-expression: "json!({\n    \"data\": output.data, \"headers\": output.headers, \"rows\": output.rows,\n    \"footer\": output.footer,\n})"
+expression: json_text(&published)
 ---
 {
   "data": {
     "asks": [
       {
-        "price": 81401.4,
+        "price": 81401.40000,
         "volume": 0.898,
         "timestamp": 1792499898
       },
       {
-        "price": 81401.6,
+        "price": 81401.60000,
         "volume": 0.708,
         "timestamp": 1792499898
       },
       {
-        "price": 81402.3,
+        "price": 81402.30000,
         "volume": 2.119,
         "timestamp": 1792499898
       }
     ],
     "bids": [
       {
-        "price": 81401.3,
+        "price": 81401.30000,
         "volume": 0.001,
         "timestamp": 1792499898
       },
       {
-        "price": 81399.5,
+        "price": 81399.50000,
         "volume": 0.001,
         "timestamp": 1792499890
       },
       {
-        "price": 81398.2,
+        "price": 81398.20000,
         "volume": 0.002,
         "timestamp": 1792499899
       }
@@ -47,32 +47,32 @@ expression: "json!({\n    \"data\": output.data, \"headers\": output.headers, \"
   "rows": [
     [
       "ASK",
-      "81401.4",
+      "81401.40000",
       "0.898"
     ],
     [
       "ASK",
-      "81401.6",
+      "81401.60000",
       "0.708"
     ],
     [
       "ASK",
-      "81402.3",
+      "81402.30000",
       "2.119"
     ],
     [
       "BID",
-      "81401.3",
+      "81401.30000",
       "0.001"
     ],
     [
       "BID",
-      "81399.5",
+      "81399.50000",
       "0.001"
     ],
     [
       "BID",
-      "81398.2",
+      "81398.20000",
       "0.002"
     ]
   ],

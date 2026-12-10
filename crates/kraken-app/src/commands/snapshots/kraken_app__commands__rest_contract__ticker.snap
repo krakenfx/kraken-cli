@@ -1,50 +1,50 @@
 ---
 source: crates/kraken-app/src/commands/rest_contract.rs
-expression: "json!({\n    \"data\": output.data, \"headers\": output.headers, \"rows\": output.rows,\n    \"footer\": output.footer,\n})"
+expression: json_text(&published)
 ---
 {
   "data": {
     "XETHZUSD": {
-      "ask_price": 2388.75,
-      "ask_whole_lot_volume": 1.0,
-      "ask_lot_volume": 1.0,
-      "bid_price": 2388.74,
-      "bid_whole_lot_volume": 7.0,
-      "bid_lot_volume": 7.0,
-      "last_price": 2388.95,
-      "last_volume": 0.016,
+      "ask_price": 2388.75000,
+      "ask_whole_lot_volume": 1,
+      "ask_lot_volume": 1.000,
+      "bid_price": 2388.74000,
+      "bid_whole_lot_volume": 7,
+      "bid_lot_volume": 7.000,
+      "last_price": 2388.95000,
+      "last_volume": 0.01600000,
       "volume_today": 8898.23425957,
       "volume_24h": 19210.05308236,
       "vwap_today": 2389.31013,
       "vwap_24h": 2395.42882,
       "trades_today": 20842,
       "trades_24h": 46745,
-      "low_today": 2370.41,
-      "low_24h": 2370.41,
-      "high_today": 2414.78,
-      "high_24h": 2427.3,
-      "open": 2405.43
+      "low_today": 2370.41000,
+      "low_24h": 2370.41000,
+      "high_today": 2414.78000,
+      "high_24h": 2427.30000,
+      "open": 2405.43000
     },
     "XXBTZUSD": {
-      "ask_price": 81401.4,
-      "ask_whole_lot_volume": 1.0,
-      "ask_lot_volume": 1.0,
-      "bid_price": 81401.3,
-      "bid_whole_lot_volume": 1.0,
-      "bid_lot_volume": 1.0,
-      "last_price": 81401.3,
+      "ask_price": 81401.40000,
+      "ask_whole_lot_volume": 1,
+      "ask_lot_volume": 1.000,
+      "bid_price": 81401.30000,
+      "bid_whole_lot_volume": 1,
+      "bid_lot_volume": 1.000,
+      "last_price": 81401.30000,
       "last_volume": 0.00188397,
-      "volume_today": 570.7486853,
+      "volume_today": 570.74868530,
       "volume_24h": 1371.76541087,
       "vwap_today": 81559.59151,
       "vwap_24h": 81830.00711,
       "trades_today": 74533,
       "trades_24h": 149364,
-      "low_today": 81099.7,
-      "low_24h": 81099.7,
-      "high_today": 82157.5,
-      "high_24h": 82670.3,
-      "open": 81843.0
+      "low_today": 81099.70000,
+      "low_24h": 81099.70000,
+      "high_today": 82157.50000,
+      "high_24h": 82670.30000,
+      "open": 81843.00000
     }
   },
   "headers": [
@@ -59,21 +59,21 @@ expression: "json!({\n    \"data\": output.data, \"headers\": output.headers, \"
   "rows": [
     [
       "XETHZUSD",
-      "2388.75",
-      "2388.74",
-      "2388.95",
+      "2388.75000",
+      "2388.74000",
+      "2388.95000",
       "19210.05308236",
-      "2427.3",
-      "2370.41"
+      "2427.30000",
+      "2370.41000"
     ],
     [
       "XXBTZUSD",
-      "81401.4",
-      "81401.3",
-      "81401.3",
+      "81401.40000",
+      "81401.30000",
+      "81401.30000",
       "1371.76541087",
-      "82670.3",
-      "81099.7"
+      "82670.30000",
+      "81099.70000"
     ]
   ],
   "footer": []

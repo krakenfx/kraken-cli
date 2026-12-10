@@ -3,9 +3,12 @@
 //! A separate broadcast consumer measures latency, gaps, throughput, and
 //! liveness without affecting capture. Advisory JSONL stays on stderr.
 
+use crate::{
+    stream::{Lifecycle, StreamEvent},
+    venue::Event,
+};
 use chrono::{DateTime, Utc};
 use kraken_core::{Channel, ChannelData, ChannelMessage, MethodResponse, endpoint::Endpoint};
-use kraken_ws::Event;
 use serde::Serialize;
 use serde_with::skip_serializing_none;
 use std::{
@@ -110,7 +113,7 @@ pub(crate) async fn run_monitor(mut rx: broadcast::Receiver<Event>, cfg: Monitor
                 // socket" alert would be false.
                 if let Some(alert) = liveness_alert(
                     monitor.any_connected(),
-                    monitor.total_connects(),
+                    monitor.lifecycle.total_connects(),
                     monitor.connect_failures(),
                     cfg.heartbeat_timeout,
                 ) {
@@ -139,8 +142,8 @@ impl Reset {
         data: true,
         liveness: true,
     };
-    /// A heartbeat or (re)connect: proves the socket is alive, but carried no
-    /// data.
+    /// A heartbeat, a (re)connect or a `status` frame: proves the socket is
+    /// alive, but carried no market data.
     const LIVENESS: Self = Self {
         data: false,
         liveness: true,
@@ -436,18 +439,13 @@ fn liveness_alert(
     }
 }
 
-/// Per-endpoint connection state. `streamd`/`record` open one socket per
-/// endpoint (public data plus an authenticated socket), so liveness is tracked
-/// per endpoint and the global picture derived from all of them — a drop on one
-/// endpoint doesn't read as the whole stream going down while another is still
-/// delivering data.
+/// One socket's state, so a drop on one endpoint never reads as the stream
+/// going down while another still delivers. Reconnects live in the shared
+/// [`Lifecycle`], so the tape and the monitor count the same ones.
 #[derive(Debug, Default, Clone, Copy)]
 struct EndpointState {
     /// Whether this endpoint currently has a live socket.
     connected: bool,
-    /// Successful connects on this endpoint; the count past the first are its
-    /// reconnects.
-    connects: u64,
     /// Established sockets on this endpoint that later dropped.
     disconnects: u64,
     /// Connect attempts on this endpoint that failed before a socket came up.
@@ -495,11 +493,14 @@ struct Monitor {
     /// Missing trades summed from jumps within one epoch, reported as
     /// `stream_gap_trades`.
     stream_gap_trades: u64,
-    /// Per-endpoint connection state; every global connection figure
-    /// (`connected`, `reconnects`, `total_connects`, `disconnects`,
-    /// `connect_failures`), each channel's trade-gap epoch, and the
-    /// per-endpoint `endpoints` breakdown are all derived from it.
+    /// Per-endpoint connection state: `connected`, `disconnects`,
+    /// `connect_failures` and the per-endpoint `endpoints` breakdown are
+    /// derived from it.
     endpoints: HashMap<Endpoint, EndpointState>,
+    /// Connects per endpoint and dropped frames, tallied by the same rule as
+    /// the tape: `reconnects`, `frames_unparsed` and each channel's trade-gap
+    /// epoch read it.
+    lifecycle: Lifecycle<Endpoint>,
     /// Count of `Ack` events, reported as `subscribe_acks`.
     subscribe_acks: u64,
     /// Count of `ApiError` events, reported as `subscribe_errors`.
@@ -508,9 +509,6 @@ struct Monitor {
     local_drops: u64,
     /// Timestamps that failed RFC3339 parsing, reported as `parse_errors`.
     parse_errors: u64,
-    /// `ParseFailure` events: frames dropped at the connection, reported as
-    /// `frames_unparsed`.
-    frames_unparsed: u64,
     /// Instant of the last market-data frame; `last_data_age_s` is measured
     /// from it.
     last_data: Option<Instant>,
@@ -528,13 +526,12 @@ impl Monitor {
     /// it resets. `wall` is the local receive instant (wall clock),
     /// captured once by the caller.
     fn observe(&mut self, event: Event, wall: DateTime<Utc>) -> Reset {
+        self.lifecycle.observe(&event.signal());
         match event {
             Event::Message(frame) => self.observe_message(&frame, wall),
             Event::Heartbeat => Reset::LIVENESS,
             Event::Connected(endpoint) => {
-                let state = self.endpoints.entry(endpoint).or_default();
-                state.connected = true;
-                state.connects += 1;
+                self.endpoints.entry(endpoint).or_default().connected = true;
                 Reset::LIVENESS
             }
             Event::Disconnected(endpoint) => {
@@ -552,10 +549,7 @@ impl Monitor {
             // A dropped inbound frame is a capture hole, not liveness: the actor
             // deliberately skips its idle reset for unparseable frames, and the
             // watchdogs mirror that so an all-junk feed still alerts.
-            Event::ParseFailure(_) => {
-                self.frames_unparsed += 1;
-                Reset::NONE
-            }
+            Event::ParseFailure(_) => Reset::NONE,
             // Terminal give-up: no reconnect follows, so the endpoint must read as
             // down-for-good in every later summary, not merely disconnected.
             Event::Aborted { endpoint, .. } => {
@@ -635,7 +629,13 @@ impl Monitor {
             }
         }
 
-        Reset::DATA
+        // Kraken pushes `status` about every 10 s on any subscription, so it must
+        // not hold off the no-data alert of a stalled market stream.
+        if matches!(frame.body, ChannelData::Status(_)) {
+            Reset::LIVENESS
+        } else {
+            Reset::DATA
+        }
     }
 
     /// The reconnect generation of the socket that serves `channel`: connects
@@ -648,7 +648,7 @@ impl Monitor {
             // System feeds ride the public socket.
             Channel::Status | Channel::Heartbeat => Endpoint::Public,
         };
-        self.endpoints.get(&endpoint).map_or(0, |e| e.connects)
+        self.lifecycle.connects(endpoint)
     }
 
     /// Fold each frame timestamp's latency (`wall − event_ts`) into the channel
@@ -711,7 +711,10 @@ impl Monitor {
     /// clock-offset estimate (`wall − time_out`) from an ack's wire
     /// timestamps, when present.
     fn record_ack_timing(&mut self, resp: &MethodResponse, wall: DateTime<Utc>) {
-        let (Some(tin), Some(tout)) = (resp.time_in.as_deref(), resp.time_out.as_deref()) else {
+        let (Some(tin), Some(tout)) = (
+            resp.correlation.time_in.as_deref(),
+            resp.correlation.time_out.as_deref(),
+        ) else {
             return;
         };
         let (Some(time_in), Some(time_out)) = (parse_rfc3339(tin), parse_rfc3339(tout)) else {
@@ -725,12 +728,6 @@ impl Monitor {
         self.endpoints.values().any(|e| e.connected)
     }
 
-    /// Connects summed across all endpoints; `0` means no socket has ever come
-    /// up.
-    fn total_connects(&self) -> u64 {
-        self.endpoints.values().map(|e| e.connects).sum()
-    }
-
     /// Established sockets that later dropped, summed across all endpoints.
     fn disconnects(&self) -> u64 {
         self.endpoints.values().map(|e| e.disconnects).sum()
@@ -740,14 +737,6 @@ impl Monitor {
     /// endpoints.
     fn connect_failures(&self) -> u64 {
         self.endpoints.values().map(|e| e.connect_failures).sum()
-    }
-
-    /// Reconnects across every endpoint: connects past the first on each.
-    fn reconnects(&self) -> u64 {
-        self.endpoints
-            .values()
-            .map(|e| e.connects.saturating_sub(1))
-            .sum()
     }
 
     /// Classify connection health from whether any socket is up and the
@@ -808,8 +797,8 @@ impl Monitor {
                     endpoint.to_string(),
                     EndpointHealth {
                         connected: state.connected,
-                        connects: state.connects,
-                        reconnects: state.connects.saturating_sub(1),
+                        connects: self.lifecycle.connects(*endpoint),
+                        reconnects: self.lifecycle.reconnects_on(*endpoint),
                         disconnects: state.disconnects,
                         connect_failures: state.connect_failures,
                         aborted: state.aborted,
@@ -824,14 +813,14 @@ impl Monitor {
             uptime_s: round2(self.started.elapsed().as_secs_f64()),
             status: Self::status(connected, last_liveness_age_s, cfg),
             connected,
-            reconnects: self.reconnects(),
+            reconnects: self.lifecycle.reconnects(),
             disconnects: self.disconnects(),
             connect_failures: self.connect_failures(),
             subscribe_acks: self.subscribe_acks,
             subscribe_errors: self.subscribe_errors,
             local_drops: self.local_drops,
             parse_errors: self.parse_errors,
-            frames_unparsed: self.frames_unparsed,
+            frames_unparsed: self.lifecycle.frames_unparsed(),
             trade_gap_events: self.trade_gap_events,
             reconnect_gap_trades: self.reconnect_gap_trades,
             stream_gap_trades: self.stream_gap_trades,
@@ -990,6 +979,7 @@ fn emit<T: Serialize>(line: &T) {
 mod tests {
     use super::*;
     use kraken_core::endpoint::Endpoint;
+    use kraken_recording::RecordingIntegrity;
 
     fn msg(raw: &str) -> Event {
         Event::Message(ChannelMessage::parse(raw).expect("frame parses"))
@@ -1258,7 +1248,7 @@ mod tests {
         m.observe(Event::Connected(Endpoint::Public), now); // initial connect, not a reconnect
         m.observe(Event::Disconnected(Endpoint::Public), now);
         m.observe(Event::Connected(Endpoint::Public), now); // reconnect #1
-        assert_eq!(m.reconnects(), 1);
+        assert_eq!(m.lifecycle.reconnects(), 1);
         assert_eq!(m.disconnects(), 1);
         assert!(m.any_connected());
     }
@@ -1303,7 +1293,7 @@ mod tests {
         m.observe(Event::Connected(Endpoint::Public), now); // initial connect #1
         m.observe(Event::Connected(Endpoint::Auth), now); // initial connect #2, different socket
         assert_eq!(
-            m.reconnects(),
+            m.lifecycle.reconnects(),
             0,
             "two endpoints' first connects are not reconnects"
         );
@@ -1316,7 +1306,11 @@ mod tests {
         );
 
         m.observe(Event::Connected(Endpoint::Auth), now); // auth reconnect
-        assert_eq!(m.reconnects(), 1, "only the auth socket reconnected");
+        assert_eq!(
+            m.lifecycle.reconnects(),
+            1,
+            "only the auth socket reconnected"
+        );
 
         m.observe(Event::Disconnected(Endpoint::Public), now);
         m.observe(Event::Disconnected(Endpoint::Auth), now);
@@ -1338,7 +1332,7 @@ mod tests {
         let reset = m.observe(
             Event::Aborted {
                 endpoint: Endpoint::Auth,
-                cause: kraken_ws::AbortCause::AllSubscriptionsRejected { reason: None },
+                cause: crate::venue::AbortCause::AllSubscriptionsRejected { reason: None },
             },
             now,
         );
@@ -1358,6 +1352,20 @@ mod tests {
     }
 
     #[test]
+    fn a_status_update_proves_liveness_not_market_data() {
+        // Kraken's periodic status frame, as the live public feed sends it.
+        let status = msg(
+            r#"{"channel":"status","type":"update","data":[{"version":"2.0.10","system":"online",
+            "api_version":"v2","upcoming_maintenance":[],"emergency":[]}]}"#,
+        );
+        let reset = Monitor::default().observe(status, Utc::now());
+        assert!(
+            reset.liveness && !reset.data,
+            "a status frame must not hold off the no-data alert"
+        );
+    }
+
+    #[test]
     fn connect_failures_are_counted_and_reset_neither_watchdog() {
         // A feed that never comes up (unreachable host / network down): the only events
         // are failed connect attempts. They must be visible structurally —
@@ -1373,7 +1381,11 @@ mod tests {
         );
         m.observe(Event::ConnectFailed(Endpoint::Public), now);
         assert_eq!(m.connect_failures(), 2);
-        assert_eq!(m.total_connects(), 0, "a failed attempt is not a connect");
+        assert_eq!(
+            m.lifecycle.total_connects(),
+            0,
+            "a failed attempt is not a connect"
+        );
         assert!(
             !m.any_connected(),
             "a failed attempt never marks a socket connected"
@@ -1392,9 +1404,11 @@ mod tests {
             success: Some(true),
             error: None,
             symbol: None,
-            req_id: None,
-            time_in: Some("2026-01-01T00:00:00.000000Z".into()),
-            time_out: Some("2026-01-01T00:00:00.050000Z".into()),
+            correlation: kraken_core::Correlation {
+                req_id: None,
+                time_in: Some("2026-01-01T00:00:00.000000Z".into()),
+                time_out: Some("2026-01-01T00:00:00.050000Z".into()),
+            },
         };
         m.observe(Event::Ack(resp), Utc::now());
         assert_eq!(m.subscribe_acks, 1);
@@ -1546,5 +1560,66 @@ mod tests {
         )
         .await
         .expect("monitor should stop when the broadcast closes");
+    }
+
+    /// Keeps the integrity summary the sink driver stamps at finalize.
+    struct SummaryProbe(std::sync::Arc<std::sync::Mutex<Option<RecordingIntegrity>>>);
+
+    impl kraken_recording::Sink for SummaryProbe {
+        type Item = ChannelMessage;
+
+        fn record(&mut self, _batch: &[ChannelMessage]) -> kraken_recording::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl kraken_recording::CaptureSink for SummaryProbe {
+        fn finalize(self, summary: RecordingIntegrity) -> kraken_recording::Result<()> {
+            *self.0.lock().unwrap() = Some(summary);
+            Ok(())
+        }
+    }
+
+    /// The tape's integrity summary and the monitor's summary line read the
+    /// same events, so they must report the same reconnects and holes.
+    #[tokio::test]
+    async fn the_tape_and_the_monitor_agree_on_reconnects_and_unparsed_frames() {
+        let events = vec![
+            Event::Connected(Endpoint::Public),
+            Event::Connected(Endpoint::Auth),
+            Event::ParseFailure(Endpoint::Public),
+            Event::Disconnected(Endpoint::Public),
+            Event::Connected(Endpoint::Public),
+            Event::Disconnected(Endpoint::Auth),
+            Event::Connected(Endpoint::Auth),
+            Event::Connected(Endpoint::Public),
+            Event::ParseFailure(Endpoint::Auth),
+        ];
+
+        let mut monitor = Monitor::default();
+        for event in events.clone() {
+            monitor.observe(event, Utc::now());
+        }
+        let line = monitor.snapshot(SnapshotKind::Summary, &MonitorConfig::new(10, 30, 5));
+
+        let stamped = std::sync::Arc::default();
+        let (tx, rx) = broadcast::channel(events.len());
+        for event in events {
+            tx.send(event).unwrap();
+        }
+        drop(tx);
+        crate::sink::driver::run(SummaryProbe(std::sync::Arc::clone(&stamped)), rx)
+            .await
+            .unwrap()
+            .unwrap();
+        let tape = stamped
+            .lock()
+            .unwrap()
+            .take()
+            .expect("finalize stamps a summary");
+
+        assert_eq!(line.reconnects, 3);
+        assert_eq!(tape.reconnect_count, line.reconnects);
+        assert_eq!(tape.frames_unparsed, line.frames_unparsed);
     }
 }

@@ -17,7 +17,7 @@ pub(crate) mod test_support;
 mod token;
 
 pub use client::{AuthClient, Grant, PendingLogin};
-pub use config::{ClientId, Config, Endpoints, PRODUCTION_SIGN_IN_HOST};
+pub use config::{ClientId, Config, Endpoints};
 pub use fast_key::ApiKey;
 pub use key_lifetime::KeyLifetime;
 pub use key_name::KeyName;

@@ -3,7 +3,7 @@
 //! files, so this is exactly what a fresh agent context replays.
 
 use kraken_lab::{Criteria, Lab, LabError, experiments_root, score};
-use kraken_paper::{OrderSide, account::Origin};
+use kraken_paper::{OrderSide, spot::account::Origin};
 use kraken_session::{
     manifest::SessionOutcome,
     timeline::fixtures::{self, SessionBuilder},
@@ -33,6 +33,7 @@ fn stopped_session() -> kraken_session::timeline::SessionTimeline {
         ended_at: "2026-01-01T00:00:04Z".parse().unwrap(),
         final_value: dec!(10_187),
         pnl: dec!(187),
+        reconciled: None,
     });
     builder.session(None, manifest)
 }

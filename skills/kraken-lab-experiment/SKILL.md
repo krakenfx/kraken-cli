@@ -3,6 +3,7 @@ name: kraken-lab-experiment
 version: 2.0.0
 description: "Run the Autoresearch Lab lifecycle end-to-end: freeze a hypothesis with mechanical success criteria and a sealed session plan, drive recorded and replayed paper runs, score them honestly, and read the verdict — resumable from disk at every step, designed for /loop."
 metadata:
+  kraken_cli_version: "0.6.0"
   openclaw:
     category: "lab"
     domain: "sessions"
@@ -12,6 +13,8 @@ metadata:
 ---
 
 # Lab Experiment Lifecycle
+
+Once per session for each distinct `metadata.kraken_cli_version`, pass this skill's stamp to `kraken whats-new --skill-cli-version <version>` or to `kraken_whats_new` as `skill_cli_version`. If the option is unavailable, compare the stamp with `kraken --version` or MCP `serverInfo.version`.
 
 > **PREREQUISITE:** Load `kraken-playground` to understand what a session is
 > and where it lives.
@@ -62,7 +65,17 @@ kraken lab next momentum-1 -o json 2>/dev/null
 runs consume plan entries in order, aborted sessions keep their ordinals and
 count for nothing, and a replay entry whose tape no longer matches its
 sealed hash is refused outright. Stop and score a finished run *before*
-asking again — an unstopped run has no summary and reads as aborted.
+asking again — an unstopped run has no summary and reads as aborted. A run
+that crashed, or a live run whose stream gave up (12 reconnects without a
+stable session), is aborted too: it is dead evidence. In a paper workspace
+`session stop` refuses it, so start a fresh run. On the real account or a live
+workspace, run `kraken session stop` on it first: the stop pulls the fills the
+venue made into the journal, and without it the next run opens on the wrong
+holdings. The sealed run then uses up its plan entry as a completed run, so
+`lab next` moves past it and never re-runs it. Tell the user which session
+crashed. Run what `lab next` prints, but never conclude or promote on that
+plan, even when `lab next` later says `plan_complete`, because one of its runs
+crashed.
 
 For a plan-less experiment (registered before run plans existed), fall back
 to the manual table:
@@ -186,7 +199,10 @@ kraken lab score --session latest --experiment momentum-1 -o json 2>/dev/null \
 The retry cues are in the error envelopes themselves: "still recording — stop
 it with 'kraken session stop' first" means go back to Step 3; "was aborted
 before it stopped … only a stopped session can be scored" means that session
-is dead evidence — start a fresh one; "experiment '…' not found; run 'kraken
+is dead evidence — in a paper workspace start a fresh one; on the real account
+or a live workspace run `kraken session stop` on it first, tell the user which
+session crashed, and never conclude or promote on that plan, even at
+`plan_complete`; "experiment '…' not found; run 'kraken
 lab new …' first" means Step 1 never happened in this scope.
 
 ## Step 5: Conclude — or run again

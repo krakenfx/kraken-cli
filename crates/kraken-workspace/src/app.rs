@@ -9,8 +9,11 @@ use crate::{
 };
 use chrono::{DateTime, Utc};
 use kraken_paper::{
-    AccountEvent, CommandEntry, CommandOutcome, PaperConfig, PaperState,
-    account::{Origin, PaperAccount},
+    Rate,
+    spot::{
+        FeeRates, PaperConfig, PaperState,
+        account::{Origin, PaperAccount},
+    },
 };
 use rust_decimal::Decimal;
 use serde::Serialize;
@@ -24,7 +27,7 @@ pub struct CreateSpec {
     pub capital: Decimal,
     pub currency: String,
     pub mode: WorkspaceMode,
-    pub fee_rate: Decimal,
+    pub fees: FeeRates,
     pub slippage_rate: Decimal,
     /// `None` = unrestricted; `Some([])` = deny-all.
     pub allowed_pairs: Option<Vec<String>>,
@@ -35,7 +38,7 @@ pub struct CreateSpec {
 pub struct ResetOverrides {
     pub capital: Option<Decimal>,
     pub currency: Option<String>,
-    pub fee_rate: Option<Decimal>,
+    pub fees: FeeRateOverrides,
     pub slippage_rate: Option<Decimal>,
 }
 
@@ -43,8 +46,69 @@ impl ResetOverrides {
     fn is_empty(&self) -> bool {
         self.capital.is_none()
             && self.currency.is_none()
-            && self.fee_rate.is_none()
+            && self.fees.is_empty()
             && self.slippage_rate.is_none()
+    }
+}
+
+/// The fee rates a command sets; a role it leaves `None` keeps its rate.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct FeeRateOverrides {
+    pub maker: Option<Rate>,
+    pub taker: Option<Rate>,
+}
+
+impl TryFrom<&kraken_fees::PairFees> for FeeRateOverrides {
+    type Error = WorkspaceError;
+
+    fn try_from(pair: &kraken_fees::PairFees) -> Result<Self> {
+        let rate = |role, quoted: kraken_fees::FeeRate| {
+            let percent = quoted.percent();
+            if let Ok(rate) = Rate::try_from((percent / Decimal::ONE_HUNDRED).normalize())
+                && rate.percent() == percent
+            {
+                return Ok(rate);
+            }
+            let reason = if (Decimal::ZERO..=Decimal::ONE_HUNDRED).contains(&percent) {
+                "cannot be represented exactly as a paper fee rate"
+            } else {
+                "is outside the paper fee range of 0% to 100%"
+            };
+            Err(WorkspaceError::Spec(format!(
+                "{} {role} fee {percent}% {reason}",
+                pair.pair()
+            )))
+        };
+        Ok(Self {
+            maker: Some(rate("maker", pair.fees().maker())?),
+            taker: Some(rate("taker", pair.fees().taker())?),
+        })
+    }
+}
+
+impl FeeRateOverrides {
+    /// Resolve a new workspace's fee terms. A paper account charges both roles.
+    pub fn for_new_account(self, mode: WorkspaceMode) -> Result<FeeRates> {
+        if mode == WorkspaceMode::Live {
+            // The live manifest retains its historical layout. The venue charges
+            // actual fills independently of these simulator fields.
+            return Ok(self.applied_to(FeeRates::DEFAULT));
+        }
+        match (self.maker, self.taker) {
+            (Some(maker), Some(taker)) => Ok(FeeRates::new(maker, taker)),
+            _ => Err(WorkspaceError::MissingPaperFees),
+        }
+    }
+
+    fn is_empty(self) -> bool {
+        self.maker.is_none() && self.taker.is_none()
+    }
+
+    fn applied_to(self, kept: FeeRates) -> FeeRates {
+        FeeRates::new(
+            self.maker.unwrap_or(kept.maker()),
+            self.taker.unwrap_or(kept.taker()),
+        )
     }
 }
 
@@ -93,8 +157,8 @@ pub struct WorkspaceOverview {
     #[serde(with = "rust_decimal::serde::str_option")]
     pub capital: Option<Decimal>,
     pub currency: Option<String>,
-    #[serde(with = "rust_decimal::serde::str_option")]
-    pub fee_rate: Option<Decimal>,
+    #[serde(flatten)]
+    pub fees: Option<FeeRates>,
     #[serde(with = "rust_decimal::serde::str_option")]
     pub slippage_rate: Option<Decimal>,
     pub allowed_pairs: Option<Vec<String>>,
@@ -109,7 +173,7 @@ impl WorkspaceOverview {
             mode: WorkspaceMode::Live,
             capital: None,
             currency: None,
-            fee_rate: None,
+            fees: None,
             slippage_rate: None,
             allowed_pairs: None,
             created_at: None,
@@ -125,7 +189,7 @@ impl From<WorkspaceManifest> for WorkspaceOverview {
             mode: manifest.mode,
             capital: Some(manifest.capital),
             currency: Some(manifest.currency),
-            fee_rate: Some(manifest.fee_rate),
+            fees: Some(manifest.fees),
             slippage_rate: Some(manifest.slippage_rate),
             allowed_pairs: manifest.allowed_pairs,
             created_at: Some(manifest.created_at),
@@ -146,12 +210,29 @@ pub struct AssetBalance {
     pub available: Decimal,
 }
 
+impl AssetBalance {
+    /// Every amount is zero, including any funds held against orders.
+    #[must_use]
+    pub fn is_zero(&self) -> bool {
+        self.total.is_zero() && self.reserved.is_zero() && self.available.is_zero()
+    }
+}
+
 /// The locally projected `workspace balance` payload.
 #[derive(Debug, Serialize)]
 pub struct WorkspaceBalances {
     pub workspace: String,
     pub mode: WorkspaceMode,
     pub balances: BTreeMap<String, AssetBalance>,
+}
+
+impl WorkspaceBalances {
+    /// Drops [`AssetBalance::is_zero`] rows; dust and held funds stay.
+    #[must_use]
+    pub fn without_zero(mut self) -> Self {
+        self.balances.retain(|_, balance| !balance.is_zero());
+        self
+    }
 }
 
 /// Application service over the workspace store. `base` is the outer config
@@ -173,50 +254,48 @@ impl Workspaces {
         store::ensure_exists(&self.base, name)
     }
 
+    /// Check local creation requirements before obtaining fee terms. Creation
+    /// rechecks availability.
+    pub fn check_create(
+        &self,
+        name: &WorkspaceName,
+        mode: WorkspaceMode,
+        capital: Decimal,
+        slippage_rate: Decimal,
+        allowed_pairs: Option<&[String]>,
+    ) -> Result<()> {
+        creation_terms(name, mode, capital, slippage_rate, allowed_pairs)?;
+        store::ensure_available(&self.base, name)
+    }
+
     /// Creates and funds as one logical operation; failed funding removes the
     /// contract.
     pub fn create(&self, spec: CreateSpec, origin: Origin) -> Result<WorkspaceManifest> {
-        if spec.name.is_default() {
-            return Err(WorkspaceError::CapitalManaged(format!(
-                "'{DEFAULT_WORKSPACE}' is the real Kraken account; its capital is managed by the \
-                 venue. Create a named workspace instead."
-            )));
-        }
-        crate::policy::ensure_mode_creatable(spec.mode, spec.name.as_ref())?;
-        kraken_paper::validate_money(spec.capital, "capital")?;
-        ensure_rate(spec.fee_rate, "fee rate")?;
-        ensure_rate(spec.slippage_rate, "slippage rate")?;
-        // Persist canonical pairs so order-time policy cannot diverge from engine
-        // parsing.
+        let (slippage, allowed_pairs) = creation_terms(
+            &spec.name,
+            spec.mode,
+            spec.capital,
+            spec.slippage_rate,
+            spec.allowed_pairs.as_deref(),
+        )?;
+        // Persist canonical pairs and currency so order-time policy cannot
+        // diverge from engine parsing, and fills credit the capital's ledger.
+        let currency: String = kraken_types::AssetCode::from_wire(&spec.currency).into();
+        let config = paper_config(spec.capital, &currency, spec.fees, slippage);
         let spec = CreateSpec {
-            allowed_pairs: spec
-                .allowed_pairs
-                .as_deref()
-                .map(crate::policy::canonicalize_pairs)
-                .transpose()?,
+            currency,
+            allowed_pairs,
             ..spec
         };
 
         let manifest = store::create(&self.base, &spec)?;
-        let funded = self.fund(&spec, origin);
+        let funded = PaperAccount::open_at(self.journal_path(&spec.name), origin)
+            .and_then(|mut account| account.fund(config));
         if let Err(err) = funded {
             store::discard_created(&self.base, &spec.name);
-            return Err(err);
+            return Err(err.into());
         }
         Ok(manifest)
-    }
-
-    fn fund(&self, spec: &CreateSpec, origin: Origin) -> Result<()> {
-        let mut account = PaperAccount::open_at(self.journal_path(&spec.name), origin)?;
-        let config = PaperConfig {
-            balance: spec.capital,
-            currency: spec.currency.clone(),
-            fee_rate: spec.fee_rate,
-            slippage_rate: spec.slippage_rate,
-        };
-        let records = account.stamp(vec![AccountEvent::Initialized(config)]);
-        account.append_if_uninitialized(&records)?;
-        Ok(())
     }
 
     /// Every account, the real one first: `default` is synthesized (mode
@@ -269,9 +348,13 @@ impl Workspaces {
                 claims.complete = false;
                 continue;
             };
+            // Both sides in modern form: a stored `XBT` claims the same coins
+            // as `BTC`.
             if manifest.mode != WorkspaceMode::Live
                 || name.as_ref() == exclude.as_ref() as &str
-                || !manifest.currency.eq_ignore_ascii_case(asset)
+                || !kraken_types::AssetCode::from_wire(&manifest.currency)
+                    .as_str()
+                    .eq_ignore_ascii_case(asset)
             {
                 continue;
             }
@@ -303,15 +386,23 @@ impl Workspaces {
         })
     }
 
-    /// Return a paper account to its starting capital: a `Reset(capital)`
-    /// epoch on the journal. History survives — a reset is a new epoch, not
-    /// an erasure.
-    pub fn reset(
+    /// Check the current account and overrides before obtaining replacement fee
+    /// terms.
+    pub fn check_reset(
         &self,
         name: &WorkspaceName,
-        origin: Origin,
-        overrides: ResetOverrides,
-    ) -> Result<WorkspaceManifest> {
+        capital: Option<Decimal>,
+        slippage_rate: Option<Decimal>,
+    ) -> Result<()> {
+        self.reset_terms(name, capital, slippage_rate).map(drop)
+    }
+
+    fn reset_terms(
+        &self,
+        name: &WorkspaceName,
+        capital: Option<Decimal>,
+        slippage_rate: Option<Decimal>,
+    ) -> Result<(WorkspaceManifest, Rate)> {
         let mut manifest = store::load(&self.base, name)?;
         if manifest.mode != WorkspaceMode::Paper {
             return Err(WorkspaceError::CapitalManaged(format!(
@@ -326,45 +417,39 @@ impl Workspaces {
                 session: run.to_string(),
             });
         }
-        // Re-parameterization updates the contract BEFORE the epoch is
-        // written: validated first, persisted after the epoch lands, so a
-        // failed journal append leaves both untouched.
-        let reparameterized = !overrides.is_empty();
-        if let Some(capital) = overrides.capital {
+        if let Some(capital) = capital {
             kraken_paper::validate_money(capital, "capital")?;
             manifest.capital = capital;
         }
+        manifest.slippage_rate = slippage_rate.unwrap_or(manifest.slippage_rate);
+        let slippage = checked_slippage(manifest.slippage_rate)?;
+        Ok((manifest, slippage))
+    }
+
+    /// Return a paper account to its starting capital: a `Reset(capital)`
+    /// epoch on the journal. History survives — a reset is a new epoch, not
+    /// an erasure.
+    pub fn reset(
+        &self,
+        name: &WorkspaceName,
+        origin: Origin,
+        overrides: ResetOverrides,
+    ) -> Result<WorkspaceManifest> {
+        let (mut manifest, slippage) =
+            self.reset_terms(name, overrides.capital, overrides.slippage_rate)?;
+        let reparameterized = !overrides.is_empty();
         if let Some(currency) = overrides.currency {
-            manifest.currency = currency.to_uppercase();
+            manifest.currency = kraken_types::AssetCode::from_wire(&currency.to_uppercase()).into();
         }
-        if let Some(fee_rate) = overrides.fee_rate {
-            ensure_rate(fee_rate, "fee rate")?;
-            manifest.fee_rate = fee_rate;
-        }
-        if let Some(slippage_rate) = overrides.slippage_rate {
-            ensure_rate(slippage_rate, "slippage rate")?;
-            manifest.slippage_rate = slippage_rate;
-        }
-        let mut account = PaperAccount::open_at(self.journal_path(name), origin)?;
-        let config = PaperConfig {
-            balance: manifest.capital,
-            currency: manifest.currency.clone(),
-            fee_rate: manifest.fee_rate,
-            slippage_rate: manifest.slippage_rate,
-        };
-        let entry = CommandEntry {
-            name: "workspace reset".to_string(),
-            balance: Some(manifest.capital),
-            currency: Some(manifest.currency.clone()),
-            fee_rate: Some(manifest.fee_rate),
-            slippage_rate: Some(manifest.slippage_rate),
-            outcome: CommandOutcome::Ok {
-                order_ids: Vec::new(),
-                trade_ids: Vec::new(),
-            },
-            ..CommandEntry::default()
-        };
-        account.commit(vec![AccountEvent::Reset(config)], entry)?;
+        manifest.fees = overrides.fees.applied_to(manifest.fees);
+        let config = paper_config(
+            manifest.capital,
+            &manifest.currency,
+            manifest.fees,
+            slippage,
+        );
+        // Persist the changed contract only after its journal epoch lands.
+        PaperAccount::open_at(self.journal_path(name), origin)?.reset(config, "workspace reset")?;
         if reparameterized {
             kraken_recording::write_json_atomic(&store::manifest_path(&self.base, name), &manifest)
                 .map_err(WorkspaceError::Recording)?;
@@ -390,7 +475,7 @@ impl Workspaces {
         let mut account = PaperAccount::open_at(self.journal_path(name), origin)?;
         evidence.active_session =
             crate::session::active(&crate::workspace_dir(&self.base, name))?.is_some();
-        evidence.open_paper_orders = account.state()?.open_orders.len();
+        evidence.open_paper_orders = account.state()?.open_orders().len();
         let checklist = crate::promote::evaluate(&manifest, evidence);
         if !checklist.promotable {
             return Err(WorkspaceError::NotPromotable {
@@ -399,39 +484,15 @@ impl Workspaces {
             });
         }
 
-        // One journal now spans both eras. The divide marker (a bare reset
-        // epoch is indistinguishable from a user-invoked reset) and the epoch
-        // that starts live accounting from the allocation rather than
-        // simulated P&L land as ONE durable batch: a half-landed promotion
-        // would leave a still-paper journal claiming venue fills.
-        let config = PaperConfig {
-            balance: manifest.capital,
-            currency: manifest.currency.clone(),
-            fee_rate: manifest.fee_rate,
-            slippage_rate: manifest.slippage_rate,
-        };
-        let entry = CommandEntry {
-            name: "workspace promote".to_string(),
-            balance: Some(manifest.capital),
-            currency: Some(manifest.currency.clone()),
-            fee_rate: Some(manifest.fee_rate),
-            slippage_rate: Some(manifest.slippage_rate),
-            outcome: CommandOutcome::Ok {
-                order_ids: Vec::new(),
-                trade_ids: Vec::new(),
-            },
-            ..CommandEntry::default()
-        };
-        account.commit(
-            vec![
-                AccountEvent::FillSourceChanged {
-                    from: kraken_paper::FillSource::Simulated,
-                    to: kraken_paper::FillSource::Venue,
-                },
-                AccountEvent::Reset(config),
-            ],
-            entry,
-        )?;
+        // One journal now spans both eras: live accounting starts from the
+        // allocation, behind a divide marker readers can tell from a reset.
+        let config = paper_config(
+            manifest.capital,
+            &manifest.currency,
+            manifest.fees,
+            checked_slippage(manifest.slippage_rate)?,
+        );
+        account.promote(config, "workspace promote")?;
         // Journal before manifest: a crash here leaves marker + epoch down
         // with the mode still paper, and the retry appends a fresh batch
         // (readers take the LAST marker). The reverse order would let real
@@ -465,19 +526,51 @@ pub fn journal_balances(
     Ok(asset_balances(account.state()?))
 }
 
-fn ensure_rate(rate: Decimal, what: &str) -> Result<()> {
-    if rate < Decimal::ZERO || rate > Decimal::ONE {
-        return Err(WorkspaceError::Spec(format!(
-            "{what} must be between 0 and 1, got {rate}"
+fn checked_slippage(rate: Decimal) -> Result<Rate> {
+    Rate::try_from(rate)
+        .map_err(|out_of_range| WorkspaceError::Spec(format!("slippage rate {out_of_range}")))
+}
+
+fn creation_terms(
+    name: &WorkspaceName,
+    mode: WorkspaceMode,
+    capital: Decimal,
+    slippage_rate: Decimal,
+    allowed_pairs: Option<&[String]>,
+) -> Result<(Rate, Option<Vec<String>>)> {
+    if name.is_default() {
+        return Err(WorkspaceError::CapitalManaged(format!(
+            "'{DEFAULT_WORKSPACE}' is the real Kraken account; its capital is managed by the \
+             venue. Create a named workspace instead."
         )));
     }
-    Ok(())
+    crate::policy::ensure_mode_creatable(mode, name.as_ref())?;
+    kraken_paper::validate_money(capital, "capital")?;
+    let slippage = checked_slippage(slippage_rate)?;
+    let allowed_pairs = allowed_pairs
+        .map(crate::policy::canonicalize_pairs)
+        .transpose()?;
+    Ok((slippage, allowed_pairs))
+}
+
+fn paper_config(
+    balance: Decimal,
+    currency: &str,
+    fees: FeeRates,
+    slippage_rate: Rate,
+) -> PaperConfig {
+    PaperConfig {
+        balance,
+        currency: currency.to_owned(),
+        fees,
+        slippage_rate,
+    }
 }
 
 fn asset_balances(state: &PaperState) -> BTreeMap<String, AssetBalance> {
     let mut rows = BTreeMap::new();
-    for (asset, &total) in &state.balances {
-        let reserved = state.reserved.get(asset).copied().unwrap_or(Decimal::ZERO);
+    for (asset, &total) in state.balances() {
+        let reserved = state.reserved(asset);
         rows.insert(
             asset.clone(),
             AssetBalance {
@@ -493,7 +586,108 @@ fn asset_balances(state: &PaperState) -> BTreeMap<String, AssetBalance> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use kraken_paper::spot::{AccountEvent, CommandEntry};
     use rust_decimal_macros::dec;
+
+    #[test]
+    fn zero_filter_drops_scaled_zero_but_keeps_a_row_with_any_held_amount() {
+        let row = |total, reserved, available| AssetBalance {
+            total,
+            reserved,
+            available,
+        };
+        let balances = WorkspaceBalances {
+            workspace: "sim".into(),
+            mode: WorkspaceMode::Paper,
+            balances: [
+                ("BTC".into(), row(dec!(0.0000), dec!(0), dec!(0.00))),
+                ("ETH".into(), row(dec!(0), dec!(0.5), dec!(-0.5))),
+                ("DOGE".into(), row(dec!(0.0001), dec!(0), dec!(0.0001))),
+            ]
+            .into(),
+        }
+        .without_zero();
+
+        assert_eq!(
+            balances.balances.keys().collect::<Vec<_>>(),
+            ["DOGE", "ETH"]
+        );
+    }
+
+    #[test]
+    fn copied_fee_rates_must_fit_the_paper_fraction_exactly() {
+        use kraken_fees::{FeeRate, FeeReport, FeeSchedule, PairRates, TierInputs, Volume};
+
+        let copy = |percent| {
+            let fees = FeeSchedule::from_quoted(FeeRate::from_percent(percent), None);
+            let report = FeeReport::assemble(
+                chrono::DateTime::UNIX_EPOCH,
+                Volume::new(dec!(0), "USD"),
+                TierInputs::new(dec!(0), dec!(0), dec!(0)),
+                [("BTC/USD".into(), ())],
+                &[((), PairRates::new(fees, None))].into(),
+            )
+            .unwrap();
+            FeeRateOverrides::try_from(&report.pairs()[0])
+        };
+        let tiny = Decimal::new(1, 28);
+        assert_eq!(
+            [copy(-tiny), copy(tiny)].map(|result| result.err().map(|e| e.to_string())),
+            [
+                Some(format!(
+                    "BTC/USD maker fee -{tiny}% is outside the paper fee range of 0% to 100%"
+                )),
+                Some(format!(
+                    "BTC/USD maker fee {tiny}% cannot be represented exactly as a paper fee rate"
+                )),
+            ]
+        );
+        assert_eq!(
+            copy(Decimal::new(1, 26)).unwrap().maker.unwrap().get(),
+            tiny
+        );
+    }
+
+    #[test]
+    fn new_paper_accounts_require_both_roles_even_when_one_is_free() {
+        for (maker, taker) in [
+            (None, None),
+            (Some(Rate::ZERO), None),
+            (None, Some(Rate::ZERO)),
+        ] {
+            assert!(matches!(
+                FeeRateOverrides { maker, taker }.for_new_account(WorkspaceMode::Paper),
+                Err(WorkspaceError::MissingPaperFees)
+            ));
+        }
+        let free = FeeRateOverrides {
+            maker: Some(Rate::ZERO),
+            taker: Some(Rate::ZERO),
+        };
+        assert_eq!(
+            free.for_new_account(WorkspaceMode::Paper).unwrap(),
+            FeeRates::flat(Rate::ZERO)
+        );
+    }
+
+    #[test]
+    fn new_live_accounts_keep_defaults_for_unset_fee_roles() {
+        let live = |maker, taker| {
+            FeeRateOverrides { maker, taker }
+                .for_new_account(WorkspaceMode::Live)
+                .unwrap()
+        };
+        let defaults = FeeRates::DEFAULT;
+        assert_eq!(live(None, None), defaults);
+        assert_eq!(
+            live(Some(Rate::ZERO), None),
+            FeeRates::new(Rate::ZERO, defaults.taker())
+        );
+        assert_eq!(
+            live(None, Some(Rate::ZERO)),
+            FeeRates::new(defaults.maker(), Rate::ZERO)
+        );
+    }
 
     fn spec(name: &str) -> CreateSpec {
         CreateSpec {
@@ -501,10 +695,39 @@ mod tests {
             capital: dec!(10000),
             currency: "USD".to_string(),
             mode: WorkspaceMode::Paper,
-            fee_rate: dec!(0.0026),
+            fees: FeeRates::DEFAULT,
             slippage_rate: dec!(0),
             allowed_pairs: None,
         }
+    }
+
+    #[test]
+    fn writes_recheck_workspace_state_after_a_successful_preflight() {
+        let base = tempfile::tempdir().unwrap();
+        let workspaces = Workspaces::new(base.path());
+        let create = spec("demo");
+        let name = create.name.clone();
+        workspaces
+            .check_create(
+                &name,
+                create.mode,
+                create.capital,
+                create.slippage_rate,
+                None,
+            )
+            .unwrap();
+        workspaces.create(create.clone(), Origin::Cli).unwrap();
+        assert!(matches!(
+            workspaces.create(create, Origin::Cli),
+            Err(WorkspaceError::Exists(_))
+        ));
+
+        workspaces.check_reset(&name, None, None).unwrap();
+        workspaces.activate_live(&name).unwrap();
+        assert!(matches!(
+            workspaces.reset(&name, Origin::Cli, ResetOverrides::default()),
+            Err(WorkspaceError::CapitalManaged(_))
+        ));
     }
 
     #[test]
@@ -521,6 +744,47 @@ mod tests {
         assert_eq!(balances.balances["USD"].available, dec!(10000));
     }
 
+    /// Regression: `--currency XBT` stored XBT, so an ETH/BTC buy found no
+    /// BTC to pay with.
+    #[test]
+    fn create_and_reset_store_the_currency_in_modern_form() {
+        let base = tempfile::tempdir().expect("tempdir");
+        let workspaces = Workspaces::new(base.path());
+        let mut sats = spec("sats");
+        sats.currency = "xbt".to_string();
+        let manifest = workspaces.create(sats, Origin::Cli).expect("create");
+        assert_eq!(manifest.currency, "BTC");
+        let name: WorkspaceName = "sats".parse().expect("valid name");
+        let balances = workspaces.balances(&name, Origin::Cli).expect("balances");
+        assert_eq!(balances.balances["BTC"].total, dec!(10000));
+
+        let overrides = ResetOverrides {
+            currency: Some("XXBT".to_string()),
+            ..ResetOverrides::default()
+        };
+        let reset = workspaces
+            .reset(&name, Origin::Cli, overrides)
+            .expect("reset");
+        assert_eq!(reset.currency, "BTC");
+    }
+
+    /// A live neighbour whose manifest holds `XBT` claims the same coins as a
+    /// `BTC` workspace; missing it would let two workspaces fund one balance.
+    #[test]
+    fn a_live_neighbour_s_legacy_currency_counts_toward_its_modern_code() {
+        let base = tempfile::tempdir().expect("tempdir");
+        let mut neighbour = spec("old-sats");
+        neighbour.mode = WorkspaceMode::Live;
+        neighbour.currency = "XBT".to_string();
+        store::create(base.path(), &neighbour).expect("write the manifest as stored");
+
+        let me: WorkspaceName = "new-sats".parse().expect("valid name");
+        let claims = Workspaces::new(base.path())
+            .allocated_elsewhere(&me, "BTC")
+            .expect("claims");
+        assert_eq!(claims.total, dec!(10000));
+    }
+
     #[test]
     fn create_refuses_the_default_name_as_capital_managed() {
         let base = tempfile::tempdir().expect("tempdir");
@@ -528,7 +792,7 @@ mod tests {
             .create(spec("default"), Origin::Cli)
             .expect_err("must refuse");
         assert!(matches!(err, WorkspaceError::CapitalManaged(_)), "{err}");
-        assert_eq!(err.category(), "validation");
+        assert_eq!(err.category(), kraken_core::ErrorCategory::Validation);
     }
 
     #[test]
@@ -598,6 +862,36 @@ mod tests {
         );
     }
 
+    /// A journal whose epoch is gone (a crashed first fund, a hand edit) has
+    /// no paper history to promote, so nothing reaches the record.
+    #[test]
+    fn promotion_refuses_a_journal_without_an_epoch() {
+        let base = tempfile::tempdir().expect("tempdir");
+        let workspaces = Workspaces::new(base.path());
+        workspaces
+            .create(spec("scalper"), Origin::Cli)
+            .expect("paper create");
+        let name: WorkspaceName = "scalper".parse().expect("valid name");
+        std::fs::write(workspaces.journal_path(&name), "").expect("truncate");
+        let evidence = crate::promote::PromotionInputs {
+            experiments: vec![crate::promote::ExperimentEvidence {
+                experiment: "momentum".into(),
+                total_sessions: 2,
+                passing_sessions: 2,
+                passing_live_sessions: 1,
+            }],
+            ..crate::promote::PromotionInputs::default()
+        };
+        let err = workspaces
+            .promote(&name, evidence, Origin::Cli)
+            .expect_err("no epoch to promote");
+        assert!(err.to_string().contains("not initialized"), "{err}");
+        assert_eq!(
+            std::fs::read_to_string(workspaces.journal_path(&name)).unwrap(),
+            ""
+        );
+    }
+
     /// A blocker that appears after the caller measured its evidence (the
     /// confirmation prompt is an open race window) must refuse the promotion
     /// with nothing on the record: a durable divide marker on a still-paper
@@ -619,9 +913,10 @@ mod tests {
             .expect("state")
             .decide_limit_order(
                 kraken_paper::OrderSide::Buy,
-                "BTC/USD",
+                &"BTC/USD".parse().unwrap(),
                 dec!(0.1),
                 dec!(100),
+                chrono::Utc::now(),
             )
             .expect("decide");
         account

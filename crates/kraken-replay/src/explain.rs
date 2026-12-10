@@ -10,10 +10,12 @@ use self::report::{
 };
 use crate::{ReplayError, Result};
 use chrono::{DateTime, Utc};
-use kraken_core::{ChannelData, OrderSide};
+use kraken_core::{ChannelData, OrderSide, PairVenue};
 use kraken_paper::{
-    AccountEvent, PaperOrder, PaperOrderType, PaperState, PaperTrade, account::Origin,
-    canonical_key, valid_quote,
+    OrderId, Quote,
+    spot::{
+        AccountEvent, FeeRates, PaperOrder, PaperOrderType, PaperState, PaperTrade, account::Origin,
+    },
 };
 use kraken_recording::{CaptureState, RecordingManifest};
 use kraken_session::{
@@ -23,9 +25,12 @@ use kraken_session::{
         event::{EventPayload, TimelineEvent, final_epoch_start},
     },
 };
+use kraken_types::Symbol;
 use rust_decimal::{Decimal, RoundingStrategy};
-use rust_decimal_macros::dec;
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::{
+    collections::{BTreeSet, HashMap, HashSet},
+    ops::RangeInclusive,
+};
 
 pub(crate) mod report;
 
@@ -37,7 +42,8 @@ const MISSED_FILL_ASSUMPTIONS: &str = "the paper engine reconciles resting order
                                        with what actually happened in either direction — and a \
                                        cancelled order may have been cancelled before any cross";
 
-/// Keeps typical component values within lossless f64 JSON precision.
+/// The places a component prints: finer than any Kraken price or fee, so
+/// division noise stays out of the report.
 const COMPONENT_SCALE: u32 = 8;
 
 /// Decomposes a stopped session, failing closed on incomplete account data.
@@ -60,9 +66,17 @@ pub fn explain_pnl(session: &SessionTimeline) -> Result<PnlReport> {
         });
     };
     let index = MarketIndex::build(&session.events);
-    let sc = epoch.state.starting_currency.clone();
+    let anchor_currency = epoch.state.starting_currency();
 
     let mut caveats = Vec::new();
+    if !manifest.window.opening_complete {
+        caveats.push(
+            "the opening valuation could not price every holding, so the opening equity counts \
+             cash and priced holdings only and the total P&L can hold the value of a holding \
+             priced only at the close; a scorecard gives no return for it"
+                .to_string(),
+        );
+    }
     if epoch.epochs_skipped > 0 {
         caveats.push(format!(
             "{} earlier account epoch(s) on the journal were skipped; the anchor and every \
@@ -71,8 +85,13 @@ pub fn explain_pnl(session: &SessionTimeline) -> Result<PnlReport> {
         ));
     }
 
-    let decomposition = components(&epoch, &index, &sc, outcome.pnl, &mut caveats);
-    let missed = missed_fills(&epoch, &index, session.capture.as_ref(), &sc);
+    // Older paper accounts could be funded in a qualified quote such as USD:BTNL.
+    // Keep the journal's anchor label and price its holdings in the settlement
+    // currency.
+    let currency =
+        PairVenue::split_qualified(anchor_currency).map_or(anchor_currency, |(asset, _)| asset);
+    let decomposition = components(&epoch, &index, currency, outcome.pnl, &mut caveats);
+    let missed = missed_fills(&epoch, &index, session.capture.as_ref(), currency);
     let attribution = attribution(&decomposition.trades);
     let window = window_summary(&index, session.capture.as_ref());
 
@@ -82,11 +101,11 @@ pub fn explain_pnl(session: &SessionTimeline) -> Result<PnlReport> {
         session: manifest.id.clone(),
         strategy: manifest.strategy.as_ref().map(|s| s.name.clone()),
         anchor: Anchor {
-            starting_balance: epoch.state.starting_balance,
+            starting_balance: epoch.state.starting_balance(),
             final_value: outcome.final_value,
             total_pnl: outcome.pnl,
             ended_at: outcome.ended_at,
-            currency: sc,
+            currency: anchor_currency.to_owned(),
         },
         components: decomposition.components,
         trades: decomposition.trades,
@@ -110,13 +129,13 @@ struct FinalEpoch {
     fills: Vec<Fill>,
     /// Submitted (resting) orders by id — the recorded `order_type` and the
     /// submitting actor. Market fills never journal a submission.
-    submissions: HashMap<String, Submission>,
+    submissions: HashMap<OrderId, Submission>,
     /// Cancellation instants by order id (the record's `ts` is authoritative
     /// for cancellations).
-    cancelled_at: HashMap<String, DateTime<Utc>>,
+    cancelled_at: HashMap<OrderId, DateTime<Utc>>,
     /// `--reason` rationale by order id, final-epoch decisions only (order
     /// ids restart per epoch, so an older epoch's decision must not join).
-    reasons: HashMap<String, String>,
+    reasons: HashMap<OrderId, String>,
     epochs_skipped: usize,
 }
 
@@ -134,7 +153,7 @@ struct Submission {
 
 /// `None` when no `Initialized`/`Reset` is on the record: folding from
 /// [`PaperState::default`] would conjure an account no writer created (the
-/// journal's own projection in `kraken_paper::account` refuses the same).
+/// journal's own projection in `kraken_paper::spot::account` refuses the same).
 fn final_epoch(events: &[TimelineEvent]) -> Option<FinalEpoch> {
     let epoch_start = final_epoch_start(events);
     let start = epoch_start.start?;
@@ -149,7 +168,7 @@ fn final_epoch(events: &[TimelineEvent]) -> Option<FinalEpoch> {
     for event in &events[start..] {
         match &event.payload {
             EventPayload::Account(record) => {
-                epoch.state.apply(record.ts, &record.event);
+                epoch.state.apply(&record.event);
                 match &record.event {
                     AccountEvent::OrderSubmitted { order } => {
                         epoch.submissions.insert(
@@ -183,7 +202,7 @@ fn final_epoch(events: &[TimelineEvent]) -> Option<FinalEpoch> {
                 if let Some(order_id) = &decision.order_id {
                     epoch
                         .reasons
-                        .insert(order_id.clone(), decision.reason.clone());
+                        .insert(OrderId::from(order_id.as_str()), decision.reason.clone());
                 }
             }
             EventPayload::Market(_) => {}
@@ -195,14 +214,7 @@ fn final_epoch(events: &[TimelineEvent]) -> Option<FinalEpoch> {
 /// A recorded ticker top-of-book at one timeline instant.
 struct TickerPoint {
     at: DateTime<Utc>,
-    bid: Decimal,
-    ask: Decimal,
-}
-
-impl TickerPoint {
-    fn mid(&self) -> Decimal {
-        (self.ask + self.bid) / dec!(2)
-    }
+    quote: Quote,
 }
 
 /// One instrument's recorded market series.
@@ -214,16 +226,32 @@ struct SymbolSeries {
     frames: usize,
 }
 
-/// The recorded market, indexed by canonical `(base, quote)` — never by the
-/// pair string: `parse_pair` canonicalizes XBT→BTC only in its base/quote
-/// outputs, so string keys would not collide `XBTUSD` with `BTC/USD`.
+impl SymbolSeries {
+    /// The recorded end mark for this market: last ticker bid
+    /// (mirroring `PaperState::valuation`'s bid marking, so the residual
+    /// stays "live vs recorded"), falling back to last trade price, then
+    /// last OHLC close.
+    fn end_mark(&self) -> Option<(Decimal, EndMarkSource)> {
+        if let Some(point) = self.ticker.last() {
+            return Some((point.quote.bid, EndMarkSource::TickerBid));
+        }
+        if let Some(price) = self.last_trade_price {
+            return Some((price, EndMarkSource::TradePrice));
+        }
+        self.last_ohlc_close
+            .map(|close| (close, EndMarkSource::OhlcClose))
+    }
+}
+
+/// The recorded market, indexed by canonical [`Symbol`] — never by the pair
+/// string, which would not collide `XBTUSD` with `BTC/USD`.
 struct MarketIndex {
-    series: HashMap<(String, String), SymbolSeries>,
+    series: HashMap<Symbol, SymbolSeries>,
 }
 
 impl MarketIndex {
     fn build(events: &[TimelineEvent]) -> Self {
-        let mut series: HashMap<(String, String), SymbolSeries> = HashMap::new();
+        let mut series: HashMap<Symbol, SymbolSeries> = HashMap::new();
         let mut unparseable: HashSet<String> = HashSet::new();
         for event in events {
             let EventPayload::Market(frame) = &event.payload else {
@@ -237,11 +265,10 @@ impl MarketIndex {
                             continue;
                         };
                         entry.frames += 1;
-                        if valid_quote(ticker.ask, ticker.bid) {
+                        if let Some(quote) = Quote::checked(ticker.ask, ticker.bid) {
                             entry.ticker.push(TickerPoint {
                                 at: event.at,
-                                bid: ticker.bid,
-                                ask: ticker.ask,
+                                quote,
                             });
                         }
                     }
@@ -290,35 +317,33 @@ impl MarketIndex {
         Self { series }
     }
 
-    fn series(&self, base: &str, quote: &str) -> Option<&SymbolSeries> {
-        self.series.get(&(base.to_string(), quote.to_string()))
-    }
-
-    /// The recorded end mark for `base` priced in `quote`: last ticker bid
-    /// (mirroring `compute_portfolio_value`'s bid marking, so the residual
-    /// stays "live vs recorded"), falling back to last trade price, then
-    /// last OHLC close.
-    fn end_mark(&self, base: &str, quote: &str) -> Option<(Decimal, EndMarkSource)> {
-        let series = self.series(base, quote)?;
-        if let Some(point) = series.ticker.last() {
-            return Some((point.bid, EndMarkSource::TickerBid));
-        }
-        if let Some(price) = series.last_trade_price {
-            return Some((price, EndMarkSource::TradePrice));
-        }
-        series
-            .last_ohlc_close
-            .map(|close| (close, EndMarkSource::OhlcClose))
-    }
-
     /// Value of one unit of `asset` in the starting currency at the recorded
     /// end: `1` for the starting currency itself.
     fn rate(&self, asset: &str, starting_currency: &str) -> Option<Decimal> {
         if asset == starting_currency {
             return Some(Decimal::ONE);
         }
-        self.end_mark(asset, starting_currency)
+        self.series
+            .get(format!("{asset}/{starting_currency}").as_str())?
+            .end_mark()
             .map(|(mark, _)| mark)
+    }
+
+    /// A qualified market prices its own fills. Its end mark is in the
+    /// settlement quote, which may differ from the account currency.
+    fn base_rate(
+        &self,
+        market: &Symbol,
+        starting_currency: &str,
+        quote_rate: Decimal,
+    ) -> Option<Decimal> {
+        if market.base() == starting_currency
+            || PairVenue::split_qualified(market.as_str()).is_none()
+        {
+            return self.rate(market.base(), starting_currency);
+        }
+        let (mark, _) = self.series.get(market)?.end_mark()?;
+        mark.checked_mul(quote_rate)
     }
 
     fn is_empty(&self) -> bool {
@@ -327,16 +352,16 @@ impl MarketIndex {
 }
 
 /// The market track tolerates unknown vocabulary like every other reader:
-/// a symbol `parse_pair` cannot split is warned once and skipped, never a
-/// silent hole in the index.
+/// a symbol [`Symbol::from_wire`] cannot read is warned once and skipped,
+/// never a silent hole in the index.
 fn entry_for<'series>(
-    series: &'series mut HashMap<(String, String), SymbolSeries>,
+    series: &'series mut HashMap<Symbol, SymbolSeries>,
     unparseable: &mut HashSet<String>,
     symbol: &str,
 ) -> Option<&'series mut SymbolSeries> {
-    match canonical_key(symbol) {
-        Some(key) => Some(series.entry(key).or_default()),
-        None => {
+    match Symbol::from_wire(symbol) {
+        Ok(canonical) => Some(series.entry(canonical).or_default()),
+        Err(_) => {
             if unparseable.insert(symbol.to_string()) {
                 tracing::warn!(symbol, "skipping market frames for unparseable symbol");
             }
@@ -366,11 +391,13 @@ struct Decomposition {
 /// - price movement: `s·(B − m·q)` — the frictionless twin, executed at mid and
 ///   marked at the recorded end
 /// - fees: `−fee·q`
-/// - spread: market fills pay the half-spread (`ask−m` buy / `m−bid` sell, ×
-///   volume); limit fills carry `−s·(p−m)` — with detection-time quotes this is
-///   a *cost* (the market has already moved through the resting price when the
-///   fill is detected), never "price improvement"
-/// - slippage: market buy `−(p−ask)·v`, market sell `−(bid−p)·v`, limit `0`
+/// - spread: taker fills (market orders and limits that crossed on placement)
+///   pay the half-spread (`ask−m` buy / `m−bid` sell, × volume); resting limit
+///   fills carry `−s·(p−m)` — with detection-time quotes this is a *cost* (the
+///   market has already moved through the resting price when the fill is
+///   detected), never "price improvement"
+/// - slippage: taker buy `−(p−ask)·v`, taker sell `−(bid−p)·v`, resting limit
+///   `0`
 ///
 /// The split reconstructs `s·(p−m)` exactly in every case, so the
 /// recorded-mark identity is exact; whatever cannot be attributed (no reference
@@ -432,7 +459,7 @@ struct FillTotals {
     friction_derived: usize,
     fills_without_quote: usize,
     unconverted_quotes: BTreeSet<String>,
-    unmarked_bases: BTreeSet<String>,
+    unmarked_markets: BTreeSet<String>,
 }
 
 /// One fill's decomposition into its [`TradeLine`], folding the
@@ -446,7 +473,10 @@ fn fill_line(
 ) -> TradeLine {
     let trade = &fill.trade;
     let submission = epoch.submissions.get(&trade.order_id);
-    let order_type = submission.map_or(PaperOrderType::Market, |sub| sub.order_type);
+    // Friction follows how the fill priced: one with no submission was decided
+    // at placement against the touch, as a taker, even a crossing limit.
+    let priced_as = submission.map_or(PaperOrderType::Market, |sub| sub.order_type);
+    let order_type = trade.order_type.unwrap_or(priced_as);
     let s = signed(trade.side, trade.volume);
     let mid = trade.reference_quote.map(|quote| quote.mid());
     if mid.is_none() {
@@ -471,10 +501,12 @@ fn fill_line(
         reason: epoch.reasons.get(&trade.order_id).cloned(),
     };
 
-    let Some(q) = index.rate(&trade.quote, sc) else {
+    let market = trade.symbol().ok();
+    let quote_asset = market.as_ref().map_or(trade.quote.as_str(), Symbol::quote);
+    let Some(q) = index.rate(quote_asset, sc) else {
         // Nothing about this fill converts to the anchor currency; the
         // residual absorbs its whole effect.
-        totals.unconverted_quotes.insert(trade.quote.clone());
+        totals.unconverted_quotes.insert(quote_asset.to_owned());
         return line;
     };
     totals.converted_fills += 1;
@@ -486,7 +518,7 @@ fn fill_line(
     // `m := p` when no reference quote survived: friction is forced to
     // zero and rides inside price movement instead.
     let m = mid.unwrap_or(trade.price);
-    let (spread_quote, slippage_quote) = match (order_type, trade.reference_quote) {
+    let (spread_quote, slippage_quote) = match (priced_as, trade.reference_quote) {
         (_, None) => (Decimal::ZERO, Decimal::ZERO),
         (PaperOrderType::Limit, Some(_)) => (-s * (trade.price - m), Decimal::ZERO),
         (PaperOrderType::Market, Some(quote)) => match trade.side {
@@ -506,7 +538,7 @@ fn fill_line(
     line.slippage = slippage_quote * q;
     totals.fees += line.fees;
     totals.slippage += line.slippage;
-    match order_type {
+    match priced_as {
         PaperOrderType::Market => {
             totals.market_fills += 1;
             totals.market_spread += line.spread;
@@ -517,7 +549,10 @@ fn fill_line(
         }
     }
 
-    match index.rate(&trade.base, sc) {
+    match market
+        .as_ref()
+        .and_then(|market| index.base_rate(market, sc, q))
+    {
         Some(base_rate) => {
             let movement = s * (base_rate - m * q);
             line.price_movement = Some(movement);
@@ -525,7 +560,7 @@ fn fill_line(
             totals.movement_derived += 1;
         }
         None => {
-            totals.unmarked_bases.insert(trade.base.clone());
+            totals.unmarked_markets.insert(trade.pair.clone());
         }
     }
     line
@@ -587,9 +622,10 @@ fn degradation_caveats(totals: &FillTotals, evidence: FrictionEvidence) -> Vec<S
              their components are folded into the residual"
         ));
     }
-    for base in &totals.unmarked_bases {
+    for market in &totals.unmarked_markets {
         caveats.push(format!(
-            "{base} has no recorded end mark; its price movement is folded into the residual"
+            "fills on {market} have no recorded end mark in the account currency; their price \
+             movement is folded into the residual"
         ));
     }
     caveats
@@ -621,8 +657,8 @@ fn component_lines(
             + fees
             + spread.unwrap_or(Decimal::ZERO)
             + slippage.unwrap_or(Decimal::ZERO));
-    let fee_rate_pct = epoch.state.fee_rate * dec!(100);
-    let slippage_rate_pct = epoch.state.slippage_rate * dec!(100);
+    let fee_rates = fee_rates_phrase(epoch.state.fees());
+    let slippage_rate_pct = epoch.state.slippage_rate().percent();
     vec![
         ComponentLine {
             kind: ComponentKind::PriceMovement,
@@ -642,7 +678,7 @@ fn component_lines(
             amount: Some(fees),
             explanation: match evidence {
                 FrictionEvidence::Complete => format!(
-                    "paid across {} fill(s) at the account's {fee_rate_pct:.2}% fee rate",
+                    "paid across {} fill(s) at the account's {fee_rates}",
                     totals.converted_fills
                 ),
                 // Naming the contract's rate here would read as a promise about
@@ -658,8 +694,9 @@ fn component_lines(
             amount: spread,
             explanation: if spread.is_some() {
                 format!(
-                    "{} market fill(s) paid the half-spread ({:.2}); {} limit fill(s) executed at \
-                     their resting price vs mid ({:.2}) — a cost of late fill detection",
+                    "{} taker fill(s) paid the half-spread ({:.2}); {} resting limit fill(s) \
+                     executed at their resting price vs mid ({:.2}) — a cost of late fill \
+                     detection",
                     totals.market_fills,
                     totals.market_spread,
                     totals.limit_fills,
@@ -673,7 +710,7 @@ fn component_lines(
             kind: ComponentKind::Slippage,
             amount: slippage,
             explanation: if slippage.is_some() {
-                format!("simulated slippage on market fills (rate {slippage_rate_pct:.2}%)")
+                format!("simulated slippage on taker fills (rate {slippage_rate_pct:.2}%)")
             } else {
                 UNMEASURABLE_FRICTION.to_string()
             },
@@ -683,8 +720,7 @@ fn component_lines(
             amount: Some(residual),
             explanation: "the gap between the live prices 'session stop' marked at and this \
                           session's recorded prices (plus anything the caveats folded in); \
-                          components + residual sum to the total, exactly in the engine and to \
-                          double precision on this JSON wire"
+                          components + residual sum to the total exactly"
                 .to_string(),
         },
     ]
@@ -702,13 +738,13 @@ fn missed_fills(
 ) -> Vec<MissedFill> {
     let candidates = epoch
         .state
-        .cancelled_orders
+        .cancelled_orders()
         .iter()
         .map(|order| (order, MissedOutcome::Cancelled))
         .chain(
             epoch
                 .state
-                .open_orders
+                .open_orders()
                 .iter()
                 .map(|order| (order, MissedOutcome::StillOpen)),
         )
@@ -740,9 +776,9 @@ fn missed_fills(
             };
             match coverage_window(order, capture, resting_until) {
                 Err(reason) => missed.uncovered_reason = Some(reason),
-                Ok((from, until)) => {
+                Ok((symbol, window)) => {
                     missed.coverage = Coverage::Covered;
-                    scan_crossing(&mut missed, epoch, index, order, sc, from, until);
+                    scan_crossing(&mut missed, epoch, index, order, sc, &symbol, window);
                 }
             }
             missed
@@ -757,7 +793,7 @@ fn coverage_window(
     order: &PaperOrder,
     capture: Option<&RecordingManifest>,
     resting_until: Option<DateTime<Utc>>,
-) -> std::result::Result<(DateTime<Utc>, DateTime<Utc>), String> {
+) -> std::result::Result<(Symbol, RangeInclusive<DateTime<Utc>>), String> {
     let (report, summary) = match CaptureState::of(capture) {
         CaptureState::Absent => return Err("session has no market recording".to_string()),
         CaptureState::Unfinalized(_) => {
@@ -788,14 +824,14 @@ fn coverage_window(
             summary.reconnect_count
         ));
     }
-    let Some(order_key) = canonical_key(&order.pair) else {
+    let Ok(order_symbol) = order.symbol() else {
         return Err(format!("the order's pair {} is unparseable", order.pair));
     };
     let recorded_pair = report
         .meta
         .symbols
         .iter()
-        .any(|symbol| canonical_key(symbol).as_ref() == Some(&order_key));
+        .any(|symbol| Symbol::from_wire(symbol).as_ref() == Ok(&order_symbol));
     if !recorded_pair {
         return Err(format!("pair {} was not recorded", order.pair));
     }
@@ -818,7 +854,7 @@ fn coverage_window(
     if from < window_start || until > window_end || from > until {
         return Err("the order rested outside the recorded window".to_string());
     }
-    Ok((from, until))
+    Ok((order_symbol, from..=until))
 }
 
 fn scan_crossing(
@@ -827,15 +863,16 @@ fn scan_crossing(
     index: &MarketIndex,
     order: &PaperOrder,
     sc: &str,
-    from: DateTime<Utc>,
-    until: DateTime<Utc>,
+    market: &Symbol,
+    window: RangeInclusive<DateTime<Utc>>,
 ) {
     let first_cross = index
-        .series(&order.base, &order.quote)
+        .series
+        .get(market)
         .into_iter()
         .flat_map(|series| &series.ticker)
-        .filter(|point| point.at >= from && point.at <= until)
-        .find(|point| order.crosses(point.ask, point.bid));
+        .filter(|point| window.contains(&point.at))
+        .find(|point| order.crosses(&point.quote));
     missed.crossed = Some(first_cross.is_some());
     let Some(cross) = first_cross else {
         return;
@@ -843,11 +880,23 @@ fn scan_crossing(
     missed.first_crossed_at = Some(cross.at);
     // The hypothetical fill, at the limit price with the engine's fee rule,
     // marked at the recorded end — only when both conversion marks exist.
-    if let (Some(base_rate), Some(q)) = (index.rate(&order.base, sc), index.rate(&order.quote, sc))
+    if let Some(q) = index.rate(market.quote(), sc)
+        && let Some(base_rate) = index.base_rate(market, sc, q)
     {
         let s = signed(order.side, order.volume);
-        let fee = order.price * order.volume * epoch.state.fee_rate;
+        let fee = epoch.state.fees().resting_fee(order.price * order.volume);
         missed.hypothetical_pnl = Some(s * (base_rate - order.price * q) - fee * q);
+    }
+}
+
+/// `0.26% fee rate` for one rate on both roles, as 0.5.x accounts have, else
+/// `0.40% maker and 0.80% taker fee rates`.
+fn fee_rates_phrase(rates: FeeRates) -> String {
+    let (maker, taker) = (rates.maker().percent(), rates.taker().percent());
+    if maker == taker {
+        format!("{maker:.2}% fee rate")
+    } else {
+        format!("{maker:.2}% maker and {taker:.2}% taker fee rates")
     }
 }
 
@@ -901,27 +950,31 @@ fn window_summary(
     let mut symbols: Vec<SymbolWindow> = index
         .series
         .iter()
-        .map(|((base, quote), series)| {
-            let first_mid = series.ticker.first().map(TickerPoint::mid);
-            let last_mid = series.ticker.last().map(TickerPoint::mid);
+        .map(|(symbol, series)| {
+            let first_mid = series.ticker.first().map(|p| p.quote.mid());
+            let last_mid = series.ticker.last().map(|p| p.quote.mid());
             let move_pct = match (first_mid, last_mid) {
                 (Some(first), Some(last)) if first > Decimal::ZERO => {
-                    Some((last - first) / first * dec!(100))
+                    Some(kraken_paper::Pnl::between(first, last).pct)
                 }
                 _ => None,
             };
             let avg_spread = (!series.ticker.is_empty()).then(|| {
-                series.ticker.iter().map(|p| p.ask - p.bid).sum::<Decimal>()
+                series
+                    .ticker
+                    .iter()
+                    .map(|p| p.quote.ask - p.quote.bid)
+                    .sum::<Decimal>()
                     / Decimal::from(series.ticker.len())
             });
             SymbolWindow {
-                symbol: format!("{base}{quote}"),
+                symbol: symbol.as_str().replace('/', ""),
                 first_mid,
                 last_mid,
                 move_pct,
                 avg_spread,
                 frames: series.frames,
-                end_mark_source: index.end_mark(base, quote).map(|(_, source)| source),
+                end_mark_source: series.end_mark().map(|(_, source)| source),
             }
         })
         .collect();
@@ -943,12 +996,23 @@ fn window_summary(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use kraken_paper::PaperConfig;
+    use kraken_paper::spot::{PaperConfig, Quotes};
     use kraken_recording::RecordingIntegrity;
     use kraken_session::{
         manifest::SessionOutcome,
         timeline::fixtures::{self, SessionBuilder, T0},
     };
+    use kraken_types::Symbol;
+    use rust_decimal_macros::dec;
+
+    fn eur_account(balance: Decimal) -> PaperState {
+        PaperState::from(PaperConfig {
+            balance,
+            currency: "EUR".into(),
+            fees: kraken_paper::spot::FeeRates::DEFAULT,
+            slippage_rate: kraken_paper::spot::DEFAULT_SLIPPAGE_RATE,
+        })
+    }
 
     fn stopped_manifest(final_value: Decimal, starting_balance: Decimal) -> SessionManifest {
         let mut manifest = fixtures::manifest(vec![]);
@@ -956,6 +1020,7 @@ mod tests {
             ended_at: "2026-01-01T01:00:00Z".parse().unwrap(),
             final_value,
             pnl: final_value - starting_balance,
+            reconciled: None,
         });
         manifest
     }
@@ -1064,78 +1129,39 @@ mod tests {
         assert_close(sum, report.anchor.total_pnl, "sum equals the anchor");
     }
 
-    /// The identity as a consumer sees it: components whose exact Decimals
-    /// exceed what a JSON double carries must still re-sum to the anchor
-    /// total digit-for-digit on the emitted wire (regression for the
-    /// unquantized f64 wire, where each line rounded independently). This
-    /// pins the digit-exact regime — an anchor total within
-    /// [`COMPONENT_SCALE`] decimals; the sibling test pins the bound beyond.
+    /// The identity as a consumer sees it: the emitted lines re-sum to the
+    /// emitted total digit for digit, also when the total has more places than
+    /// [`COMPONENT_SCALE`] and the residual takes them.
     #[test]
     fn emitted_component_lines_re_sum_to_the_emitted_total_digit_for_digit() {
-        let mut builder = SessionBuilder::with_rates(dec!(10_000.0), dec!(0.0026), dec!(0.001));
-        // 0.12345678 × 50_000.12 × 1.001 × 0.0026 fee rate → fees
-        // 16.065469338433875…: 17+ significant digits before quantization.
-        builder.market_fill(
-            "2026-01-01T00:10:00Z",
-            Origin::Cli,
-            OrderSide::Buy,
-            "BTCUSD",
-            dec!(0.12345678),
-            (dec!(50_000.12), dec!(49_900.99)),
-        );
-        builder.ticker(
-            "2026-01-01T00:50:00Z",
-            "BTC/USD",
-            dec!(51_000.37),
-            dec!(51_100.11),
-        );
-        let session = builder.session(None, stopped_manifest(dec!(10_123.45), dec!(10_000.0)));
+        for final_value in [dec!(10_123.45), dec!(11_716.9715859185314)] {
+            let mut builder = SessionBuilder::with_rates(dec!(10_000.0), dec!(0.0026), dec!(0.001));
+            // 0.12345678 × 50_000.12 × 1.001 × 0.0026 fee rate → fees
+            // 16.065469338433875…: 17+ significant digits before quantization.
+            builder.market_fill(
+                "2026-01-01T00:10:00Z",
+                Origin::Cli,
+                OrderSide::Buy,
+                "BTCUSD",
+                dec!(0.12345678),
+                (dec!(50_000.12), dec!(49_900.99)),
+            );
+            builder.ticker(
+                "2026-01-01T00:50:00Z",
+                "BTC/USD",
+                dec!(51_000.37),
+                dec!(51_100.11),
+            );
+            let session = builder.session(None, stopped_manifest(final_value, dec!(10_000.0)));
 
-        let report = explain_pnl(&session).unwrap();
-        let json = serde_json::to_value(&report).unwrap();
-        assert_eq!(
-            wire_component_sum(&json),
-            wire(&json["anchor"]["total_pnl"])
-        );
-    }
-
-    /// The other regime: an anchor total shaped like the manifest's f64
-    /// wire (scale beyond [`COMPONENT_SCALE`]) makes the residual inherit
-    /// that scale, so digit-exactness can fall to double precision. One f64
-    /// ulp at this magnitude is ~1e-13; this pins the identity inside the
-    /// module's 1e-9 closeness envelope, a loose ceiling over that bound
-    /// that still fails any quantization regression (those surface at
-    /// ≥ 1e-8, the component scale).
-    #[test]
-    fn wire_scale_anchor_re_sums_within_double_precision() {
-        let mut builder = SessionBuilder::with_rates(dec!(10_000.0), dec!(0.0026), dec!(0.001));
-        builder.market_fill(
-            "2026-01-01T00:10:00Z",
-            Origin::Cli,
-            OrderSide::Buy,
-            "BTCUSD",
-            dec!(0.12345678),
-            (dec!(50_000.12), dec!(49_900.99)),
-        );
-        builder.ticker(
-            "2026-01-01T00:50:00Z",
-            "BTC/USD",
-            dec!(51_000.37),
-            dec!(51_100.11),
-        );
-        // pnl = 1_716.9715859185314: 13 decimals, a shortest-f64 shape.
-        let session = builder.session(
-            None,
-            stopped_manifest(dec!(11_716.9715859185314), dec!(10_000.0)),
-        );
-
-        let report = explain_pnl(&session).unwrap();
-        let json = serde_json::to_value(&report).unwrap();
-        assert_close(
-            wire_component_sum(&json),
-            wire(&json["anchor"]["total_pnl"]),
-            "wire re-sum vs emitted total",
-        );
+            let report = explain_pnl(&session).unwrap();
+            let json = serde_json::to_value(&report).unwrap();
+            assert_eq!(
+                wire_component_sum(&json),
+                wire(&json["anchor"]["total_pnl"]),
+                "{final_value}"
+            );
+        }
     }
 
     #[test]
@@ -1214,6 +1240,55 @@ mod tests {
         );
     }
 
+    /// Regression: a limit the book crossed on placement journals no
+    /// submission, so explain labelled its fill `market`. It is a limit that
+    /// took the touch, so it keeps a taker's spread/slippage split.
+    #[test]
+    fn a_crossing_limit_fill_is_labelled_limit_and_priced_as_a_taker() {
+        let mut builder = SessionBuilder::with_rates(dec!(10_000.0), dec!(0.0026), dec!(0.001));
+        let at = "2026-01-01T00:05:00Z";
+        let trade = builder
+            .state
+            .decide_crossing_limit(
+                OrderSide::Buy,
+                &"BTCUSD".parse().unwrap(),
+                dec!(0.1),
+                dec!(60_000.0),
+                kraken_paper::Quote {
+                    ask: dec!(50_000.0),
+                    bid: dec!(49_900.0),
+                },
+                at.parse().unwrap(),
+            )
+            .unwrap()
+            .unwrap();
+        builder.account(at, Origin::Cli, AccountEvent::OrderFilled { trade });
+        builder.ticker(
+            "2026-01-01T00:50:00Z",
+            "BTC/USD",
+            dec!(51_000.0),
+            dec!(51_100.0),
+        );
+        let session = builder.session(None, stopped_manifest(dec!(10_000.0), dec!(10_000.0)));
+        let report = explain_pnl(&session).unwrap();
+
+        let fill = &report.trades[0];
+        assert_eq!(fill.order_type, PaperOrderType::Limit);
+        // half-spread (ask − m) = 50 → −5.0; slippage (p − ask) = 50 → −5.0
+        assert_close(fill.spread, -dec!(5.0), "taker half-spread");
+        assert_close(fill.slippage, -dec!(5.0), "taker slippage");
+        let spread = report
+            .components
+            .iter()
+            .find(|line| line.kind == ComponentKind::Spread)
+            .unwrap();
+        assert!(
+            spread.explanation.starts_with("1 taker fill(s)"),
+            "{}",
+            spread.explanation
+        );
+    }
+
     #[test]
     fn fill_without_reference_quote_contributes_zero_friction_and_is_caveated() {
         let mut builder = SessionBuilder::with_rates(dec!(10_000.0), dec!(0.0026), dec!(0.001));
@@ -1221,10 +1296,13 @@ mod tests {
             .state
             .decide_market_order(
                 OrderSide::Buy,
-                "BTCUSD",
+                &"BTCUSD".parse().unwrap(),
                 dec!(0.1),
-                dec!(50_000.0),
-                dec!(49_900.0),
+                kraken_paper::Quote {
+                    ask: dec!(50_000.0),
+                    bid: dec!(49_900.0),
+                },
+                chrono::Utc::now(),
             )
             .unwrap();
         trade.filled_at = "2026-01-01T00:10:00Z".parse().unwrap();
@@ -1308,6 +1386,22 @@ mod tests {
     }
 
     #[test]
+    fn an_incomplete_opening_is_caveated() {
+        let builder = SessionBuilder::with_rates(dec!(10_000.0), dec!(0.0026), dec!(0.0));
+        let mut manifest = stopped_manifest(dec!(10_000.0), dec!(10_000.0));
+        manifest.window.opening_complete = false;
+        let report = explain_pnl(&builder.session(None, manifest)).unwrap();
+        assert!(
+            report
+                .caveats
+                .iter()
+                .any(|c| c.contains("opening valuation could not price every holding")),
+            "caveats: {:?}",
+            report.caveats
+        );
+    }
+
+    #[test]
     fn unstopped_session_is_a_validation_error() {
         let builder = SessionBuilder::with_rates(dec!(10_000.0), dec!(0.0026), dec!(0.0));
         let session = builder.session(None, fixtures::manifest(vec![])); // summary: None
@@ -1355,7 +1449,7 @@ mod tests {
             dec!(0.1),
             dec!(44_000.0),
         );
-        builder.cancel("2026-01-01T00:30:00Z", Origin::Cli, &order.id);
+        builder.cancel("2026-01-01T00:30:00Z", Origin::Cli, order.id.as_str());
         let session = builder.session(None, stopped_manifest(dec!(10_000.0), dec!(10_000.0)));
         let report = explain_pnl(&session).unwrap();
 
@@ -1373,8 +1467,112 @@ mod tests {
     }
 
     #[test]
+    fn retail_fill_marks_and_limit_crossings_follow_the_recorded_retail_market() {
+        let retail = "XBT/USD:BTNL";
+        for (markets, crossed, movement) in [
+            (vec![("BTC/USD", dec!(100))], None, None),
+            (vec![(retail, dec!(100))], Some(true), Some(dec!(-6))),
+            (
+                vec![("BTC/USD", dec!(100)), (retail, dec!(110))],
+                Some(false),
+                Some(dec!(4)),
+            ),
+            (
+                vec![("BTC/USD", dec!(110)), (retail, dec!(100))],
+                Some(true),
+                Some(dec!(-6)),
+            ),
+        ] {
+            let mut builder = SessionBuilder::with_rates(dec!(10_000), dec!(0), dec!(0));
+            builder.market_fill(
+                "2026-01-01T00:04:00Z",
+                Origin::Cli,
+                OrderSide::Buy,
+                retail,
+                dec!(1),
+                (dec!(105), dec!(105)),
+            );
+            builder.submit_limit(
+                "2026-01-01T00:05:00Z",
+                Origin::Cli,
+                OrderSide::Buy,
+                retail,
+                dec!(1),
+                dec!(105),
+            );
+            let mut capture = finalized_capture();
+            capture.meta.symbols = markets
+                .iter()
+                .map(|(symbol, _)| (*symbol).to_owned())
+                .collect();
+            for (symbol, ask) in markets {
+                builder.ticker("2026-01-01T00:30:00Z", symbol, ask - Decimal::ONE, ask);
+            }
+            let session =
+                builder.session(Some(capture), stopped_manifest(dec!(10_000), dec!(10_000)));
+            let report = explain_pnl(&session).unwrap();
+            let missed = &report.missed_fills.orders[0];
+            assert_eq!(report.trades[0].price_movement, movement);
+            assert_eq!(missed.crossed, crossed);
+            assert_eq!(
+                missed.hypothetical_pnl,
+                movement.filter(|_| crossed == Some(true))
+            );
+            let retail_window = report
+                .window
+                .as_ref()
+                .unwrap()
+                .symbols
+                .iter()
+                .find(|row| row.symbol == "BTCUSD:BTNL");
+            assert_eq!(
+                retail_window.and_then(|row| row.end_mark_source),
+                crossed.map(|_| EndMarkSource::TickerBid)
+            );
+            if crossed.is_none() {
+                assert_eq!(missed.coverage, Coverage::Uncovered);
+                assert_eq!(
+                    missed.uncovered_reason.as_deref(),
+                    Some("pair XBTUSD:BTNL was not recorded")
+                );
+                assert!(missed.first_crossed_at.is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn a_legacy_retail_funding_currency_keeps_the_fills_notional_fee_and_mark() {
+        let mut builder = SessionBuilder::with_rates(dec!(10_000), dec!(0), dec!(0));
+        // These are the currency and quote spellings an older paper journal persisted.
+        let reset =
+            serde_json::json!({"event": "reset", "balance": "10000", "currency": "USD:BTNL"});
+        let fill = serde_json::json!({"event": "order_filled", "trade": {
+            "id": "PAPER-00002", "order_id": "PAPER-00001", "pair": "XBTUSD:BTNL",
+            "base": "BTC", "quote": "USD:BTNL", "side": "buy", "volume": "1",
+            "price": "105", "cost": "105", "fee": "2", "filled_at": "2026-01-01T00:05:00Z"
+        }});
+        builder.account(T0, Origin::Cli, serde_json::from_value(reset).unwrap());
+        builder.account(
+            "2026-01-01T00:05:00Z",
+            Origin::Cli,
+            serde_json::from_value(fill).unwrap(),
+        );
+        builder.ticker("2026-01-01T00:30:00Z", "BTC/USD:BTNL", dec!(99), dec!(100));
+        let session = builder.session(None, stopped_manifest(dec!(9992), dec!(10_000)));
+        let report = explain_pnl(&session).unwrap();
+
+        assert_eq!(report.anchor.currency, "USD:BTNL");
+        let trade = &report.trades[0];
+        assert_eq!(trade.notional, Some(dec!(105)));
+        assert_eq!(trade.fees, dec!(-2));
+        assert_eq!(trade.price_movement, Some(dec!(-6)));
+    }
+
+    #[test]
     fn missed_fill_uses_the_engine_crossing_predicate() {
-        let mut builder = SessionBuilder::with_rates(dec!(10_000.0), dec!(0.0026), dec!(0.0));
+        let rate = |value| kraken_paper::Rate::try_from(value).unwrap();
+        let rates = FeeRates::new(rate(dec!(0.004)), rate(dec!(0.008)));
+        let mut builder = SessionBuilder::with_fees(dec!(10_000.0), rates, dec!(0.0));
         let order = builder.submit_limit(
             "2026-01-01T00:05:00Z",
             Origin::Cli,
@@ -1395,7 +1593,7 @@ mod tests {
             dec!(43_800.0),
             dec!(43_900.0),
         ); // ask ≤ 44_000
-        builder.cancel("2026-01-01T00:30:00Z", Origin::Cli, &order.id);
+        builder.cancel("2026-01-01T00:30:00Z", Origin::Cli, order.id.as_str());
         builder.ticker(
             "2026-01-01T00:40:00Z",
             "BTC/USD",
@@ -1415,12 +1613,43 @@ mod tests {
             missed.first_crossed_at,
             Some("2026-01-01T00:20:00Z".parse().unwrap())
         );
-        // 0.1·(45_000 − 44_000) − 44_000·0.1·0.0026 = 100 − 11.44
-        assert_close(
-            missed.hypothetical_pnl.unwrap(),
-            dec!(88.56),
-            "hypothetical",
+        // A resting fill pays maker: 0.1·(45_000 − 44_000) − 4_400·0.004 =
+        // 100 − 17.6. The taker rate would give 64.8.
+        assert_close(missed.hypothetical_pnl.unwrap(), dec!(82.4), "hypothetical");
+    }
+
+    /// Regression: the order's slashless `XRPRLUSD` read again as XRPRL/USD,
+    /// so a recorded XRP/RLUSD pair was reported as not recorded.
+    #[test]
+    fn an_order_quoted_outside_the_known_quotes_matches_its_recorded_pair() {
+        let mut builder = SessionBuilder::with_rates(dec!(10_000.0), dec!(0.0026), dec!(0.0));
+        builder.market_fill(
+            "2026-01-01T00:01:00Z",
+            Origin::Cli,
+            OrderSide::Buy,
+            "RLUSD/USD",
+            dec!(100.0),
+            (dec!(1.0), dec!(1.0)),
         );
+        let order = builder.submit_limit(
+            "2026-01-01T00:05:00Z",
+            Origin::Cli,
+            OrderSide::Buy,
+            "XRP/RLUSD",
+            dec!(10.0),
+            dec!(2.0),
+        );
+        builder.ticker("2026-01-01T00:10:00Z", "XRP/RLUSD", dec!(2.10), dec!(2.11));
+        builder.cancel("2026-01-01T00:30:00Z", Origin::Cli, order.id.as_str());
+        let mut capture = finalized_capture();
+        capture.meta.symbols = vec!["XRP/RLUSD".to_string()];
+        let session = builder.session(
+            Some(capture),
+            stopped_manifest(dec!(10_000.0), dec!(10_000.0)),
+        );
+        let report = explain_pnl(&session).unwrap();
+
+        assert_eq!(report.missed_fills.orders[0].coverage, Coverage::Covered);
     }
 
     #[test]
@@ -1440,7 +1669,7 @@ mod tests {
             dec!(44_400.0),
             dec!(44_500.0),
         ); // no cross
-        builder.cancel("2026-01-01T00:15:00Z", Origin::Cli, &order.id);
+        builder.cancel("2026-01-01T00:15:00Z", Origin::Cli, order.id.as_str());
         builder.ticker(
             "2026-01-01T00:20:00Z",
             "BTC/USD",
@@ -1518,7 +1747,7 @@ mod tests {
             dec!(43_800.0),
             dec!(43_900.0),
         );
-        builder.cancel("2026-01-01T00:30:00Z", Origin::Cli, &order.id);
+        builder.cancel("2026-01-01T00:30:00Z", Origin::Cli, order.id.as_str());
         let mut capture = finalized_capture();
         if let Some(summary) = &mut capture.summary {
             summary.reconnect_count = 1;
@@ -1561,7 +1790,7 @@ mod tests {
             dec!(43_800.0),
             dec!(43_900.0),
         );
-        builder.cancel("2026-01-01T00:30:00Z", Origin::Cli, &order.id);
+        builder.cancel("2026-01-01T00:30:00Z", Origin::Cli, order.id.as_str());
         let mut capture = finalized_capture();
         if let Some(summary) = &mut capture.summary {
             summary.frames_unparsed = 1;
@@ -1601,8 +1830,8 @@ mod tests {
             AccountEvent::Reset(PaperConfig {
                 balance: dec!(5_000.0),
                 currency: "USD".to_string(),
-                fee_rate: dec!(0.0026),
-                slippage_rate: dec!(0.0),
+                fees: kraken_paper::spot::FeeRates::DEFAULT,
+                slippage_rate: kraken_paper::Rate::try_from(dec!(0.0)).unwrap(),
             }),
         );
         builder.market_fill(
@@ -1692,7 +1921,11 @@ mod tests {
             dec!(0.1),
             (dec!(50_000.0), dec!(49_900.0)),
         );
-        builder.decision("2026-01-01T00:05:00Z", &trade.order_id, "dip below 20d MA");
+        builder.decision(
+            "2026-01-01T00:05:00Z",
+            trade.order_id.as_str(),
+            "dip below 20d MA",
+        );
         builder.ticker(
             "2026-01-01T00:50:00Z",
             "BTC/USD",
@@ -1760,17 +1993,18 @@ mod tests {
             (dec!(50_000.0), dec!(49_900.0)),
         );
         // Hand-built EUR-quoted fill: EUR has no recorded end mark below.
-        let state = PaperState::new(dec!(10_000.0), "EUR");
-        let mut trade = state
+        let trade = eur_account(dec!(10_000.0))
             .decide_market_order(
                 OrderSide::Buy,
-                "BTCEUR",
+                &"BTCEUR".parse().unwrap(),
                 dec!(0.01),
-                dec!(46_000.0),
-                dec!(45_900.0),
+                Quote {
+                    ask: dec!(46_000.0),
+                    bid: dec!(45_900.0),
+                },
+                "2026-01-01T00:06:00Z".parse().unwrap(),
             )
             .unwrap();
-        trade.filled_at = "2026-01-01T00:06:00Z".parse().unwrap();
         builder.account(
             "2026-01-01T00:06:00Z",
             Origin::Cli,
@@ -1799,22 +2033,77 @@ mod tests {
     }
 
     #[test]
+    fn a_maker_and_a_taker_fill_name_both_rates() {
+        let rate = |value| kraken_paper::Rate::try_from(value).unwrap();
+        let rates = FeeRates::new(rate(dec!(0.004)), rate(dec!(0.008)));
+        let mut builder = SessionBuilder::with_fees(dec!(10_000.0), rates, dec!(0.0));
+        builder.market_fill(
+            "2026-01-01T00:05:00Z",
+            Origin::Cli,
+            OrderSide::Buy,
+            "BTCUSD",
+            dec!(0.01),
+            (dec!(50_000.0), dec!(49_900.0)),
+        );
+        builder.submit_limit(
+            "2026-01-01T00:06:00Z",
+            Origin::Cli,
+            OrderSide::Buy,
+            "BTCUSD",
+            dec!(0.01),
+            dec!(49_000.0),
+        );
+        builder.fill_pending(
+            "2026-01-01T00:07:00Z",
+            Origin::Cli,
+            "BTCUSD",
+            dec!(48_900.0),
+            dec!(48_800.0),
+        );
+        builder.ticker(
+            "2026-01-01T00:50:00Z",
+            "BTC/USD",
+            dec!(51_000.0),
+            dec!(51_100.0),
+        );
+        let session = builder.session(None, stopped_manifest(dec!(10_000.0), dec!(10_000.0)));
+        let report = explain_pnl(&session).unwrap();
+
+        // 0.80% taker on 500 plus 0.40% maker on 490.
+        assert_close(
+            amount(&report, ComponentKind::Fees).unwrap(),
+            -dec!(5.96),
+            "fees",
+        );
+        let fees = report
+            .components
+            .iter()
+            .find(|line| line.kind == ComponentKind::Fees)
+            .unwrap();
+        assert_eq!(
+            fees.explanation,
+            "paid across 2 fill(s) at the account's 0.40% maker and 0.80% taker fee rates"
+        );
+    }
+
+    #[test]
     fn attribution_notional_is_converted_to_the_anchor_currency() {
         // A BTC/EUR fill on a USD account: cost is EUR, and both the trade
         // line and the origin slice must carry it multiplied by the EUR/USD
         // end mark, never the raw quote-currency figure.
         let mut builder = SessionBuilder::with_rates(dec!(10_000.0), dec!(0.0026), dec!(0.0));
-        let state = PaperState::new(dec!(100_000.0), "EUR");
-        let mut trade = state
+        let trade = eur_account(dec!(100_000.0))
             .decide_market_order(
                 OrderSide::Buy,
-                "BTCEUR",
+                &"BTCEUR".parse().unwrap(),
                 dec!(1.0),
-                dec!(45_000.0),
-                dec!(44_900.0),
+                Quote {
+                    ask: dec!(45_000.0),
+                    bid: dec!(44_900.0),
+                },
+                "2026-01-01T00:05:00Z".parse().unwrap(),
             )
             .unwrap();
-        trade.filled_at = "2026-01-01T00:05:00Z".parse().unwrap();
         builder.account(
             "2026-01-01T00:05:00Z",
             Origin::Mcp,
@@ -1902,7 +2191,13 @@ mod tests {
                     let limit_price = if op.buy { ask } else { bid };
                     if builder
                         .state
-                        .decide_limit_order(side, "BTCUSD", op.volume, limit_price)
+                        .decide_limit_order(
+                            side,
+                            &"BTCUSD".parse().unwrap(),
+                            op.volume,
+                            limit_price,
+                            chrono::Utc::now(),
+                        )
                         .is_ok()
                     {
                         builder.submit_limit(
@@ -1918,7 +2213,13 @@ mod tests {
                     }
                 } else if builder
                     .state
-                    .decide_market_order(side, "BTCUSD", op.volume, ask, bid)
+                    .decide_market_order(
+                        side,
+                        &"BTCUSD".parse().unwrap(),
+                        op.volume,
+                        kraken_paper::Quote { ask, bid },
+                        chrono::Utc::now(),
+                    )
                     .is_ok()
                 {
                     let trade = builder.market_fill(
@@ -1985,9 +2286,11 @@ mod tests {
             ) {
                 let slippage_rate = Decimal::from_f64(slippage_rate).unwrap();
                 let (builder, gross, last_quote) = random_session(&ops, slippage_rate);
-                let prices = HashMap::from([("BTCUSD".to_string(), last_quote)]);
-                let (final_value, complete) = builder.state.compute_portfolio_value(&prices);
-                prop_assume!(complete);
+                let (ask, bid) = last_quote;
+                let prices = Quotes::from([(Symbol::from_wire("BTCUSD").unwrap(), Quote { ask, bid })]);
+                let valuation = builder.state.valuation(&prices);
+                prop_assume!(valuation.is_complete());
+                let final_value = valuation.value;
                 let session =
                     builder.session(None, stopped_manifest(final_value, dec!(1_000_000.0)));
                 let report = explain_pnl(&session).unwrap();

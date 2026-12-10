@@ -17,8 +17,8 @@ pub struct TradesHistoryQuery {
     /// Include the fill ids related to each position.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub trades: bool,
-    #[serde(skip_serializing_if = "std::ops::Not::not")]
-    pub consolidate_taker: bool,
+    /// Explicit false keeps every fill and its own ledger links.
+    pub consolidate_taker: Option<bool>,
     /// Include each fill's ledger ids.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub ledgers: bool,
@@ -56,6 +56,7 @@ pub struct QueryTradesQuery {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TradesHistory {
     pub trades: KeyedRows<Id<Fill>, Fill>,
+    /// Absent when the query asked `without_count`.
     pub count: Option<u64>,
     pub cursor: Option<Cursor>,
 }
@@ -122,6 +123,11 @@ impl Endpoint for TradesHistoryQuery {
 
     fn delivery(&self) -> Delivery {
         Delivery::Retryable
+    }
+
+    fn normalise(&self, mut history: TradesHistory) -> TradesHistory {
+        history.count = self.window.total(history.count);
+        history
     }
 }
 

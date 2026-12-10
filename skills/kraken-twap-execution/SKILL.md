@@ -3,6 +3,7 @@ name: kraken-twap-execution
 version: 1.0.0
 description: "Execute large orders as time-weighted slices to reduce market impact."
 metadata:
+  kraken_cli_version: "0.6.0"
   openclaw:
     category: "finance"
   requires:
@@ -11,6 +12,8 @@ metadata:
 ---
 
 # kraken-twap-execution
+
+Once per session for each distinct `metadata.kraken_cli_version`, pass this skill's stamp to `kraken whats-new --skill-cli-version <version>` or to `kraken_whats_new` as `skill_cli_version`. If the option is unavailable, compare the stamp with `kraken --version` or MCP `serverInfo.version`.
 
 Use this skill for:
 - breaking a large order into smaller time-spaced slices
@@ -31,21 +34,30 @@ Time-Weighted Average Price (TWAP) splits a large order into N equal slices exec
 
 ## Paper TWAP Test
 
+Create `sandbox` once in a separate Bash call. Stop if setup fails. Skip setup on later runs in this workspace.
+
 ```bash
-kraken workspace create sandbox --capital 50000 --mode paper -o json 2>/dev/null
-export KRAKEN_WORKSPACE=sandbox
-
-# Simulate 5 slices of 0.01 BTC each, 60s apart
-kraken paper buy BTCUSD 0.01 -o json 2>/dev/null
-# wait 60s
-kraken paper buy BTCUSD 0.01 -o json 2>/dev/null
-# wait 60s
-kraken paper buy BTCUSD 0.01 -o json 2>/dev/null
-# repeat...
-
-kraken paper history -o json 2>/dev/null
-kraken workspace status -o json 2>/dev/null
+set -e
+kraken workspace create sandbox --capital 50000 --mode paper \
+  --fee-rate "${PAPER_FEE_RATE:?Set PAPER_FEE_RATE to your chosen fee fraction}" -o json
 ```
+
+After setup succeeds, run the TWAP block.
+
+```bash
+(
+  set -euo pipefail
+  # This paper check skips the delay between slices.
+  kraken --workspace sandbox paper buy BTCUSD 0.01 -o json
+  kraken --workspace sandbox paper buy BTCUSD 0.01 -o json
+  kraken --workspace sandbox paper buy BTCUSD 0.01 -o json
+
+  kraken --workspace sandbox paper history -o json
+  kraken workspace status sandbox -o json
+)
+```
+
+Repeat the TWAP block for another set of slices in the same paper workspace.
 
 ## Live TWAP Loop
 
@@ -59,13 +71,15 @@ Live orders run outside the paper workspace, so clear it first:
 unset KRAKEN_WORKSPACE
 TOTAL_VOLUME=0.05
 SLICES=5
-SLICE_VOL=$(echo "scale=8; $TOTAL_VOLUME / $SLICES" | bc)
+# bc prints .01000000; printf adds the leading zero an amount needs.
+SLICE_VOL=$(LC_ALL=C printf '%.8f' "$(echo "scale=8; $TOTAL_VOLUME / $SLICES" | bc)")
 INTERVAL=60
 
+RUN=$(date +%s)
 for i in $(seq 1 $SLICES); do
-  kraken order buy BTCUSD $SLICE_VOL --type market --validate -o json 2>/dev/null || break
-  # A failure prints its envelope here; on "verify_first": true, check open-orders before any retry.
-  kraken order buy BTCUSD $SLICE_VOL --type market -o json 2>/dev/null || break
+  kraken order buy BTCUSD $SLICE_VOL --type market --cl-ord-id "twap-$RUN-$i" --validate -o json 2>/dev/null || break
+  # A failure prints its envelope here; on "verify_first": true, follow kraken-error-recovery before any retry.
+  kraken order buy BTCUSD $SLICE_VOL --type market --cl-ord-id "twap-$RUN-$i" -o json 2>/dev/null || break
   [ $i -lt $SLICES ] && sleep $INTERVAL
 done
 ```
@@ -97,7 +111,7 @@ Sum (price * volume) for each fill, divide by total volume filled.
 
 ## Rate Limit Awareness
 
-The CLI does not pre-throttle requests. If a slice submission hits a rate limit, the error includes a `suggestion` field with tier-specific limits and a `docs_url` pointing to Kraken's documentation. On `rate_limit` error, pause the loop, read the suggestion, and adjust the interval before resuming. A 60-second interval between slices is well within budget for all tiers. For shorter intervals, consult the `kraken-rate-limits` skill for per-tier counter costs and decay rates.
+The CLI does not pre-throttle requests. On a `rate_limit` error, pause the loop. If `verify_first` is true, check whether that slice executed before resuming. Otherwise, follow `suggestion` to adjust the interval. A 60-second interval between slices is well within budget for all tiers. For shorter intervals, consult the `kraken-rate-limits` skill for per-tier counter costs and decay rates.
 
 ## Hard Rules
 

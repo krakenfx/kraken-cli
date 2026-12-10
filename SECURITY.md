@@ -41,8 +41,8 @@ well. For help with your Kraken account, visit
 Release binaries are signed with
 [minisign](https://jedisct1.github.io/minisign/). Verify a download against its
 signature before you run it, as described in
-[Verifying Binaries](README.md#verifying-binaries). Treat a binary that fails
-verification as untrusted, and report it.
+[Verifying binaries](guides/installation.md#verifying-binaries). Treat a binary
+that fails verification as untrusted, and report it.
 
 ## Credential Safety
 

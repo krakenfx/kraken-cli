@@ -13,9 +13,9 @@
 // the sibling `*_pipeline` tests).
 #![allow(clippy::unwrap_used)]
 
-use insta::assert_json_snapshot;
+use insta::assert_snapshot;
 use kraken_lab::{Criteria, Replay, Scorecard, replay, score};
-use kraken_paper::{OrderSide, account::Origin};
+use kraken_paper::{OrderSide, spot::account::Origin};
 use kraken_session::{
     manifest::{SessionOutcome, SessionSource},
     timeline::{
@@ -24,6 +24,12 @@ use kraken_session::{
     },
 };
 use rust_decimal_macros::dec;
+
+/// serde_json's own text: insta's JSON writer cannot print the exact numbers
+/// `arbitrary_precision` keeps.
+fn json_text(value: impl serde::Serialize) -> String {
+    serde_json::to_string_pretty(&value).unwrap()
+}
 
 /// A stopped one-fill session: buy 0.1 BTC at 50k mid (0.26% fee), mark to 52k.
 fn stopped_session() -> SessionTimeline {
@@ -53,6 +59,7 @@ fn stopped_session() -> SessionTimeline {
         ended_at: "2026-01-01T00:00:04Z".parse().unwrap(),
         final_value: dec!(10_187),
         pnl: dec!(187),
+        reconciled: None,
     });
     builder.session(None, manifest)
 }
@@ -94,6 +101,7 @@ fn round_trip_session() -> SessionTimeline {
         ended_at: "2026-01-01T00:00:05Z".parse().unwrap(),
         final_value: dec!(10_200),
         pnl: dec!(200),
+        reconciled: None,
     });
     builder.session(None, manifest)
 }
@@ -118,23 +126,23 @@ fn scorecard() -> Scorecard {
 
 #[test]
 fn scorecard_of_the_worked_example() {
-    assert_json_snapshot!(scorecard());
+    assert_snapshot!(json_text(scorecard()));
 }
 
 #[test]
 fn scorecard_of_a_closed_round_trip() {
-    assert_json_snapshot!(score(&round_trip_session()).unwrap());
+    assert_snapshot!(json_text(score(&round_trip_session()).unwrap()));
 }
 
 #[test]
 fn scorecard_of_a_replayed_session_carries_the_honesty_envelope() {
-    assert_json_snapshot!(score(&replay_provenance_session()).unwrap());
+    assert_snapshot!(json_text(score(&replay_provenance_session()).unwrap()));
 }
 
 #[test]
 fn replay_curve_and_ledger() {
     let folded: Replay = replay(&stopped_session()).unwrap();
-    assert_json_snapshot!(folded);
+    assert_snapshot!(json_text(folded));
 }
 
 #[test]
@@ -152,6 +160,6 @@ fn verdict_passes_and_fails_against_the_same_card() {
         min_fills: Some(5),
     }
     .evaluate(&card);
-    assert_json_snapshot!("verdict_pass", pass);
-    assert_json_snapshot!("verdict_fail", fail);
+    assert_snapshot!("verdict_pass", json_text(pass));
+    assert_snapshot!("verdict_fail", json_text(fail));
 }
