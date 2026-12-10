@@ -9,14 +9,15 @@ const MAX_CANCEL_AFTER_SECS: u64 = 86_400;
 /// Kraken bounds `batch_add` to 2–15 orders per request.
 const BATCH_ADD_ORDERS: std::ops::RangeInclusive<usize> = 2..=15;
 
-/// Kraken bounds `batch_cancel` to 2–50 identifiers per request.
-const BATCH_CANCEL_IDS: std::ops::RangeInclusive<usize> = 2..=50;
-
 use kraken_core::{
     AddOrderParams, AmendOrderParams, BatchAddParams, BatchCancelParams, BatchOrderParams,
     BookDepth, CancelAllOrdersAfterParams, CancelOrderParams, EventTrigger, FeePreference,
     Level3Depth, OhlcInterval, OrderSide, OrderType, PriceType, StpType, TimeInForce,
     TriggerReference, Triggers, Users, WsSubscription,
+};
+use kraken_types::{
+    Amount,
+    trade::{CancelOrderBatchRequest, CancelTarget, Price, PriceUnit, rules},
 };
 use rust_decimal::Decimal;
 
@@ -81,7 +82,8 @@ pub enum MethodCommand {
     /// Batch add orders via WebSocket (2-15 orders, single pair, auth
     /// required).
     BatchAdd(BatchAdd),
-    /// Batch cancel orders via WebSocket (2-50 orders, auth required).
+    /// Batch cancel orders via WebSocket (2 to 50 distinct ids, auth
+    /// required).
     BatchCancel(BatchCancel),
     /// Verify the connection with an application-level ping/pong.
     Ping(Ping),
@@ -212,22 +214,23 @@ pub struct AddOrder {
     /// Order type: limit, market, iceberg, stop-loss, stop-loss-limit,
     /// take-profit, take-profit-limit, trailing-stop, trailing-stop-limit,
     /// settle-position.
-    #[arg(long)]
+    #[arg(long, ignore_case = true)]
     pub order_type: OrderType,
     /// OrderSide: buy or sell.
-    #[arg(long)]
+    #[arg(long, ignore_case = true)]
     pub side: OrderSide,
     /// Order quantity in base asset (mutually exclusive with --cash-order-qty).
     #[arg(long)]
-    pub order_qty: Option<Decimal>,
+    pub order_qty: Option<Amount>,
     /// Trading pair symbol (e.g. BTC/USD).
     #[arg(long)]
     pub symbol: String,
-    /// Limit price.
-    #[arg(long)]
-    pub limit_price: Option<Decimal>,
-    /// Time-in-force: gtc (default), gtd, ioc.
-    #[arg(long)]
+    /// Limit price: absolute (50000), or relative to the last trade as
+    /// +10/-10 or +1.5%/-2%.
+    #[arg(long, allow_hyphen_values = true)]
+    pub limit_price: Option<Price>,
+    /// Time-in-force: gtc (default), gtd, ioc, fok.
+    #[arg(long, ignore_case = true)]
     pub time_in_force: Option<TimeInForce>,
     /// Fund on margin.
     #[arg(long)]
@@ -242,14 +245,11 @@ pub struct AddOrder {
     #[serde(default)]
     pub reduce_only: bool,
     /// Trigger reference price: last or index.
-    #[arg(long)]
+    #[arg(long, ignore_case = true)]
     pub trigger_reference: Option<TriggerReference>,
-    /// Trigger price.
-    #[arg(long)]
-    pub trigger_price: Option<Decimal>,
-    /// Trigger price type: static, pct, quote.
-    #[arg(long)]
-    pub trigger_price_type: Option<PriceType>,
+    /// Trigger price, in --limit-price's forms.
+    #[arg(long, allow_hyphen_values = true)]
+    pub trigger_price: Option<Price>,
     /// Effective time (RFC3339).
     #[arg(long)]
     pub effective_time: Option<String>,
@@ -262,20 +262,21 @@ pub struct AddOrder {
     /// Client order ID.
     #[arg(long)]
     pub cl_ord_id: Option<String>,
-    /// Numeric client order reference (signed 32-bit, per the API).
-    #[arg(long)]
-    pub order_userref: Option<i32>,
+    /// Numeric client order reference, 0 to 2147483647: Kraken's WebSocket
+    /// API refuses a negative or larger one.
+    #[arg(long, allow_hyphen_values = true)]
+    pub order_userref: Option<kraken_core::OrderUserref>,
     /// Order volume in quote currency (buy market orders without margin).
     #[arg(long)]
-    pub cash_order_qty: Option<Decimal>,
+    pub cash_order_qty: Option<Amount>,
     /// Display quantity for iceberg orders.
     #[arg(long)]
-    pub display_qty: Option<Decimal>,
+    pub display_qty: Option<Amount>,
     /// Fee preference: base or quote.
-    #[arg(long)]
+    #[arg(long, ignore_case = true)]
     pub fee_preference: Option<FeePreference>,
     /// Self-trade prevention: cancel_newest, cancel_oldest, cancel_both.
-    #[arg(long)]
+    #[arg(long, ignore_case = true)]
     pub stp_type: Option<StpType>,
     /// Sub-account/trader ID for granular STP (institutional accounts).
     #[arg(long)]
@@ -293,20 +294,20 @@ pub struct AmendOrder {
     pub order_id: Option<String>,
     /// New order quantity.
     #[arg(long)]
-    pub order_qty: Option<Decimal>,
-    /// New limit price.
-    #[arg(long)]
-    pub limit_price: Option<Decimal>,
-    /// New trigger price (triggered order types).
-    #[arg(long)]
-    pub trigger_price: Option<Decimal>,
+    pub order_qty: Option<Amount>,
+    /// New limit price: absolute, or relative as +10/-10 or +1.5%/-2%.
+    #[arg(long, allow_hyphen_values = true)]
+    pub limit_price: Option<Price>,
+    /// New trigger price (triggered order types), in --limit-price's forms.
+    #[arg(long, allow_hyphen_values = true)]
+    pub trigger_price: Option<Price>,
     /// Reject the amend if the new limit price cannot post passively.
     #[arg(long)]
     #[serde(default)]
     pub post_only: bool,
     /// New display quantity (iceberg).
     #[arg(long)]
-    pub display_qty: Option<Decimal>,
+    pub display_qty: Option<Amount>,
     /// Deadline (RFC3339).
     #[arg(long)]
     pub deadline: Option<String>,
@@ -359,10 +360,12 @@ pub struct BatchAdd {
 
 #[derive(Debug, Default, Args, serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
 pub struct BatchCancel {
-    /// Order IDs or user refs to cancel (required).
-    #[arg(long, num_args = 1.., required = true)]
+    /// Order IDs or user refs to cancel; a comma list counts as several
+    /// (required). Give a negative userref its own argument (`--orders OABC -7
+    /// -42`).
+    #[arg(long, num_args = 1.., required = true, allow_negative_numbers = true)]
     pub orders: Vec<String>,
-    /// Additional client order IDs to cancel.
+    /// Additional client order IDs to cancel, counted with the order IDs.
     #[arg(long, num_args = 1..)]
     #[serde(default)]
     pub cl_ord_id: Vec<String>,
@@ -515,7 +518,6 @@ impl TryFrom<AddOrder> for AddOrderParams {
             reduce_only,
             trigger_reference,
             trigger_price,
-            trigger_price_type,
             effective_time,
             expire_time,
             deadline,
@@ -529,14 +531,21 @@ impl TryFrom<AddOrder> for AddOrderParams {
             validate,
         } = args;
         order_qty_rule(order_qty, cash_order_qty, order_type, side)?;
+        order_type_rule(
+            order_type,
+            limit_price.as_ref(),
+            trigger_price.is_some(),
+            display_qty,
+        )?;
+        let (limit_price, limit_price_type) = ws_price(limit_price);
         Ok(AddOrderParams {
             order_type,
             side,
             symbol,
-            order_qty,
-            cash_order_qty,
+            order_qty: order_qty.map(Into::into),
+            cash_order_qty: cash_order_qty.map(Into::into),
             limit_price,
-            limit_price_type: None,
+            limit_price_type,
             time_in_force,
             // Wire defaults are false; send Some(true) only when the flag is
             // set so unset flags stay off the frame.
@@ -546,14 +555,14 @@ impl TryFrom<AddOrder> for AddOrderParams {
             // No CLI flags yet: conditional closes and no_mpp ride the --orders JSON
             // path (batch_add) or an SDK-constructed params value, not add-order args.
             no_mpp: None,
-            triggers: triggers(trigger_reference, trigger_price, trigger_price_type)?,
+            triggers: triggers(trigger_reference, trigger_price)?,
             conditional: None,
             effective_time,
             expire_time,
             deadline,
             cl_ord_id,
             order_userref,
-            display_qty,
+            display_qty: display_qty.map(Into::into),
             fee_preference,
             stp_type,
             sender_sub_id,
@@ -582,16 +591,18 @@ impl TryFrom<AmendOrder> for AmendOrderParams {
                 "Either --order-id or --cl-ord-id is required for amend-order",
             ));
         }
+        let (limit_price, limit_price_type) = ws_price(limit_price);
+        let (trigger_price, trigger_price_type) = ws_price(trigger_price);
         Ok(AmendOrderParams {
             order_id,
             cl_ord_id,
-            order_qty,
-            display_qty,
+            order_qty: order_qty.map(Into::into),
+            display_qty: display_qty.map(Into::into),
             limit_price,
-            limit_price_type: None,
+            limit_price_type,
             post_only: post_only.then_some(true),
             trigger_price,
-            trigger_price_type: None,
+            trigger_price_type,
             deadline,
             symbol,
         })
@@ -675,18 +686,15 @@ impl TryFrom<BatchAdd> for BatchAddParams {
 impl TryFrom<BatchCancel> for BatchCancelParams {
     type Error = InvalidRequest;
 
-    /// The order-id and client-order-id lists count against one shared bound.
+    /// Kraken's batch rule, the one `order cancel-batch` checks.
     fn try_from(args: BatchCancel) -> Result<Self, Self::Error> {
         let BatchCancel { orders, cl_ord_id } = args;
-        let total = orders.len() + cl_ord_id.len();
-        if !BATCH_CANCEL_IDS.contains(&total) {
-            return Err(InvalidRequest::new(format!(
-                "Batch cancel requires {}-{} identifiers, got {total}",
-                BATCH_CANCEL_IDS.start(),
-                BATCH_CANCEL_IDS.end(),
-            )));
-        }
-        Ok(BatchCancelParams { orders, cl_ord_id })
+        let targets = CancelTarget::listed(&orders).collect::<Result<Vec<_>, _>>()?;
+        let (targets, cl_ord_id) = CancelOrderBatchRequest::new(targets, cl_ord_id)?.into_parts();
+        Ok(BatchCancelParams {
+            orders: targets.iter().map(ToString::to_string).collect(),
+            cl_ord_id,
+        })
     }
 }
 
@@ -694,8 +702,8 @@ impl TryFrom<BatchCancel> for BatchCancelParams {
 /// / `--cash-order-qty`, and the cash form only on market buys (the only shape
 /// Kraken accepts it for).
 fn order_qty_rule(
-    order_qty: Option<Decimal>,
-    cash_order_qty: Option<Decimal>,
+    order_qty: Option<Amount>,
+    cash_order_qty: Option<Amount>,
     order_type: OrderType,
     side: OrderSide,
 ) -> Result<(), InvalidRequest> {
@@ -712,25 +720,58 @@ fn order_qty_rule(
         _ => Ok(()),
     }
 }
-/// Fold the three trigger flags into one wire object, or `None` when none was
-/// given so the frame carries no `triggers` key at all. `--trigger-price`
-/// anchors the group: the other two only qualify it, so they are rejected
-/// without it rather than shipping a priceless trigger the server will bounce.
+
+/// kraken-types' trade rules on what an order type can carry: no limit price on
+/// a market order, a trigger only on a triggered type, a display quantity only
+/// on an iceberg, which needs one.
+fn order_type_rule(
+    order_type: OrderType,
+    limit_price: Option<&Price>,
+    has_trigger: bool,
+    display_qty: Option<Amount>,
+) -> Result<(), InvalidRequest> {
+    rules::validate_market_price(order_type, limit_price)
+        .and_then(|()| rules::validate_trigger(order_type, has_trigger))
+        .and_then(|()| rules::validate_display_vol(order_type, display_qty.map(Into::into)))
+        .map_err(Into::into)
+}
+
+/// The WS value and `price_type` of a price, as the SDK's `to_ws()` pairs
+/// them. An absolute price leaves the type unset: `static` is Kraken's default,
+/// so the frame stays as it always was.
+fn ws_price(price: Option<Price>) -> (Option<Decimal>, Option<PriceType>) {
+    match price {
+        None => (None, None),
+        Some(Price::Absolute(value)) => (Some(value), None),
+        Some(Price::Offset {
+            unit: PriceUnit::Quote,
+            value,
+        }) => (Some(value), Some(PriceType::Quote)),
+        Some(Price::Offset {
+            unit: PriceUnit::Percent,
+            value,
+        }) => (Some(value), Some(PriceType::Pct)),
+    }
+}
+
+/// Fold the trigger flags into one wire object, or `None` when none was given
+/// so the frame carries no `triggers` key at all. `--trigger-price` anchors the
+/// group: a reference without it would ship a priceless trigger the server
+/// bounces.
 fn triggers(
     reference: Option<TriggerReference>,
-    price: Option<Decimal>,
-    price_type: Option<PriceType>,
+    price: Option<Price>,
 ) -> Result<Option<Triggers>, InvalidRequest> {
-    match price {
-        Some(price) => Ok(Some(Triggers {
+    match ws_price(price) {
+        (Some(price), price_type) => Ok(Some(Triggers {
             reference,
             price,
             price_type,
         })),
-        None if reference.is_some() || price_type.is_some() => Err(InvalidRequest::new(
-            "--trigger-reference/--trigger-price-type require --trigger-price",
+        (None, _) if reference.is_some() => Err(InvalidRequest::new(
+            "--trigger-reference requires --trigger-price",
         )),
-        None => Ok(None),
+        (None, _) => Ok(None),
     }
 }
 
@@ -796,7 +837,7 @@ mod tests {
 
     #[test]
     fn order_qty_rule_requires_exactly_one_quantity() {
-        let (qty, cash) = (Decimal::ONE, Decimal::from(100));
+        let (qty, cash) = (Amount::from(1), Amount::from(100));
         expect_refusal(
             order_qty_rule(Some(qty), Some(cash), OrderType::Limit, OrderSide::Buy),
             "mutually exclusive",
@@ -810,7 +851,7 @@ mod tests {
 
     #[test]
     fn cash_order_qty_is_market_buy_only() {
-        let cash = Decimal::from(100);
+        let cash = Amount::from(100);
         expect_refusal(
             order_qty_rule(None, Some(cash), OrderType::Limit, OrderSide::Buy),
             "market buy",
@@ -824,20 +865,258 @@ mod tests {
 
     #[test]
     fn triggers_fold_to_none_when_no_flag_is_given() {
-        assert_eq!(triggers(None, None, None).expect("no flags is valid"), None);
+        assert_eq!(triggers(None, None).expect("no flags is valid"), None);
         let price = Decimal::from(50_000);
-        let some = triggers(None, Some(price), None)
+        let some = triggers(None, Some(price.into()))
             .expect("a price alone is a valid trigger")
             .expect("a price alone builds triggers");
-        assert_eq!(some.price, price);
+        assert_eq!((some.price, some.price_type), (price, None));
     }
 
     #[test]
     fn trigger_qualifiers_without_a_price_are_rejected() {
         expect_refusal(
-            triggers(Some(TriggerReference::Last), None, None).map(|_| ()),
+            triggers(Some(TriggerReference::Last), None).map(|_| ()),
             "--trigger-price",
         );
+    }
+
+    /// `+10` is the SDK's quote offset: the frame says so in `price_type`.
+    #[test]
+    fn a_relative_price_rides_its_wire_price_type() {
+        let price = |raw: &str| raw.parse::<Price>().unwrap();
+        assert_eq!(
+            ws_price(Some(price("+10"))),
+            (Some(Decimal::TEN), Some(PriceType::Quote))
+        );
+        assert_eq!(
+            ws_price(Some(price("-2%"))),
+            (Some(Decimal::from(-2)), Some(PriceType::Pct))
+        );
+        assert_eq!(
+            ws_price(Some(price("50000"))),
+            (Some(Decimal::from(50_000)), None)
+        );
+    }
+
+    /// A root to parse `ws add-order` flags against.
+    #[derive(clap::Parser)]
+    struct AddOrderCli {
+        #[command(flatten)]
+        args: AddOrder,
+    }
+
+    /// Bob !171: `ValueEnum` matches exactly, so each of these flags needs
+    /// `ignore_case` to keep taking the upper case strum's `FromStr` took.
+    #[test]
+    fn add_order_enum_flags_parse_in_any_letter_case() {
+        use clap::Parser as _;
+        let argv = [
+            "add-order",
+            "--symbol",
+            "BTC/USD",
+            "--side",
+            "BUY",
+            "--order-type",
+            "LIMIT",
+            "--time-in-force",
+            "GTC",
+            "--trigger-reference",
+            "LAST",
+            "--fee-preference",
+            "QUOTE",
+            "--stp-type",
+            "CANCEL_NEWEST",
+        ];
+        let args = AddOrderCli::try_parse_from(argv)
+            .expect("upper case parses")
+            .args;
+
+        assert_eq!(args.side, OrderSide::Buy);
+        assert_eq!(args.order_type, OrderType::Limit);
+        assert_eq!(args.time_in_force, Some(TimeInForce::Gtc));
+        assert_eq!(args.trigger_reference, Some(TriggerReference::Last));
+        assert_eq!(args.fee_preference, Some(FeePreference::Quote));
+        assert_eq!(args.stp_type, Some(StpType::CancelNewest));
+    }
+
+    /// A buy on BTC/USD with these flags.
+    fn parsed_buy(flags: &[&str]) -> Result<AddOrder, clap::Error> {
+        use clap::Parser as _;
+        let argv = ["add-order", "--side", "buy", "--symbol", "BTC/USD"]
+            .into_iter()
+            .chain(flags.iter().copied());
+        AddOrderCli::try_parse_from(argv).map(|cli| cli.args)
+    }
+
+    /// A one-BTC buy on BTC/USD with these flags added.
+    fn add_order(flags: &[&str]) -> Result<AddOrderParams, InvalidRequest> {
+        let flags = [&["--order-qty", "1"][..], flags].concat();
+        AddOrderParams::try_from(parsed_buy(&flags).expect("fixture parses"))
+    }
+
+    /// Regression: `--order-qty 0_01` reached Kraken as `"order_qty":1`.
+    #[test]
+    fn a_digit_separator_in_an_order_qty_is_refused_at_the_parse() {
+        let market = |qty| parsed_buy(&["--order-type", "market", "--order-qty", qty]);
+        let err = market("0_01").unwrap_err();
+        assert_eq!(err.kind(), clap::error::ErrorKind::ValueValidation, "{err}");
+        market("0.01").expect("the plain form parses");
+    }
+
+    /// Regression: `--limit-price -2%` was read as an unknown flag.
+    #[test]
+    fn a_negative_relative_price_is_a_value_not_a_flag() {
+        let args = parsed_buy(&[
+            "--order-type",
+            "stop-loss-limit",
+            "--order-qty",
+            "1",
+            "--limit-price",
+            "-2%",
+            "--trigger-price",
+            "-10",
+        ])
+        .expect("negative relative prices parse");
+        assert_eq!(args.limit_price, Some("-2%".parse().unwrap()));
+        assert_eq!(args.trigger_price, Some("-10".parse().unwrap()));
+    }
+
+    /// Regression: Kraken refuses a negative `order_userref` on `add_order`
+    /// ("must be a number_unsigned"), so the parse does too.
+    #[test]
+    fn a_negative_order_userref_is_refused_at_the_parse() {
+        let limit = |userref: &str| {
+            parsed_buy(&[
+                "--order-type",
+                "limit",
+                "--order-qty",
+                "1",
+                "--limit-price",
+                "1",
+                &format!("--order-userref={userref}"),
+            ])
+        };
+        let err = limit("-9").unwrap_err();
+        assert_eq!(err.kind(), clap::error::ErrorKind::ValueValidation, "{err}");
+        limit("9").expect("an unsigned userref parses");
+    }
+
+    /// Regression: 2147483648 parsed as a `u32` and Kraken refused it
+    /// (`EGeneral:Invalid arguments:userref`); `-9` as its own argument read
+    /// as an unknown flag instead of naming the range.
+    #[test]
+    fn an_order_userref_is_held_to_kraken_s_range() {
+        let limit = |userref: &str| {
+            parsed_buy(&[
+                "--order-type",
+                "limit",
+                "--order-qty",
+                "1",
+                "--limit-price",
+                "1",
+                "--order-userref",
+                userref,
+            ])
+        };
+        for refused in ["2147483648", "-9"] {
+            let err = limit(refused).unwrap_err();
+            assert_eq!(
+                err.kind(),
+                clap::error::ErrorKind::ValueValidation,
+                "{refused}: {err}"
+            );
+            assert!(
+                err.to_string().contains("from 0 to 2147483647"),
+                "{refused}: {err}"
+            );
+        }
+        let args = limit("2147483647").expect("i32::MAX is Kraken's largest userref");
+        assert_eq!(args.order_userref.map(u32::from), Some(2_147_483_647));
+    }
+
+    /// A bare flag, as on REST `order --validate`.
+    #[test]
+    fn a_bare_validate_asks_kraken_to_check_only() {
+        let params = add_order(&["--order-type", "market", "--validate"]).unwrap();
+        assert_eq!(params.validate, Some(true));
+    }
+
+    /// The wire default is false, so a valued form would add nothing.
+    #[test]
+    fn a_valued_validate_is_refused_at_the_parse() {
+        assert!(parsed_buy(&["--order-type", "market", "--validate", "true"]).is_err());
+    }
+
+    /// Regression: the frame carried a `limit_price` Kraken ignores.
+    #[test]
+    fn a_market_order_takes_no_limit_price() {
+        expect_refusal(
+            add_order(&["--order-type", "market", "--limit-price", "50000"]),
+            "a market order takes no price",
+        );
+    }
+
+    /// Regression: a limit order sent a `triggers` object.
+    #[test]
+    fn a_trigger_price_needs_a_triggered_type() {
+        expect_refusal(
+            add_order(&[
+                "--order-type",
+                "limit",
+                "--limit-price",
+                "50000",
+                "--trigger-price",
+                "49000",
+            ]),
+            "a trigger is only valid on stop-loss",
+        );
+    }
+
+    /// Regression: a limit order sent a `display_qty`.
+    #[test]
+    fn a_display_qty_needs_an_iceberg() {
+        expect_refusal(
+            add_order(&[
+                "--order-type",
+                "limit",
+                "--limit-price",
+                "50000",
+                "--display-qty",
+                "0.1",
+            ]),
+            "a display volume is only valid on iceberg",
+        );
+    }
+
+    /// `+10` and `-2%` must not reach the frame as the static prices 10 and -2.
+    #[test]
+    fn an_add_order_frame_types_both_relative_prices() {
+        let params = add_order(&[
+            "--order-type",
+            "stop-loss-limit",
+            "--limit-price=+10",
+            "--trigger-price=-2%",
+        ])
+        .expect("a stop-loss-limit takes both prices");
+        assert_eq!(params.limit_price_type, Some(PriceType::Quote));
+        assert_eq!(
+            params.triggers.and_then(|triggers| triggers.price_type),
+            Some(PriceType::Pct)
+        );
+    }
+
+    #[test]
+    fn an_amend_frame_types_only_its_relative_price() {
+        let params = AmendOrderParams::try_from(AmendOrder {
+            order_id: Some("OAAA-1".into()),
+            limit_price: Some("+10".parse().unwrap()),
+            trigger_price: Some("50000".parse().unwrap()),
+            ..AmendOrder::default()
+        })
+        .expect("an amend with an id converts");
+        assert_eq!(params.limit_price_type, Some(PriceType::Quote));
+        assert_eq!(params.trigger_price_type, None);
     }
 
     #[test]
@@ -871,15 +1150,55 @@ mod tests {
         );
     }
 
+    fn parse_ws(argv: &[&str]) -> Result<WsCommand, clap::Error> {
+        use clap::Parser;
+        #[derive(Parser)]
+        struct Cli {
+            #[command(subcommand)]
+            command: WsCommand,
+        }
+        Cli::try_parse_from(std::iter::once("kraken").chain(argv.iter().copied()))
+            .map(|cli| cli.command)
+    }
+
+    fn batch_cancel_params(argv: &[&str]) -> Result<BatchCancelParams, InvalidRequest> {
+        match parse_ws(argv).expect("fixture parses") {
+            WsCommand::Method(MethodCommand::BatchCancel(args)) => args.try_into(),
+            _ => panic!("fixture is a batch-cancel"),
+        }
+    }
+
     #[test]
-    fn batch_cancel_requires_two_to_fifty_identifiers() {
+    fn batch_cancel_sends_each_listed_id_once() {
+        let params = batch_cancel_params(&[
+            "batch-cancel",
+            "--orders",
+            "OA,-42",
+            "OA",
+            "-7",
+            "--cl-ord-id",
+            " c1 ",
+        ])
+        .unwrap();
+        assert_eq!(params.orders, ["OA", "-42", "-7"]);
+        assert_eq!(params.cl_ord_id, ["c1"]);
+    }
+
+    #[test]
+    fn batch_cancel_counts_a_repeated_id_once() {
         expect_refusal(
-            BatchCancelParams::try_from(BatchCancel {
-                orders: vec!["OID-1".into()],
-                cl_ord_id: vec![],
-            }),
-            "2-50",
+            batch_cancel_params(&["batch-cancel", "--orders", "OA", "OA"]),
+            "2 to 50",
         );
+    }
+
+    /// clap reads a hyphen token as a flag unless all of it is a number.
+    #[test]
+    fn a_negative_userref_needs_its_own_argument() {
+        assert!(parse_ws(&["batch-cancel", "--orders", "-7,-42"]).is_err());
+        let params =
+            batch_cancel_params(&["batch-cancel", "--orders", "-7", "-42", "OABC"]).unwrap();
+        assert_eq!(params.orders, ["-7", "-42", "OABC"]);
     }
 
     #[test]

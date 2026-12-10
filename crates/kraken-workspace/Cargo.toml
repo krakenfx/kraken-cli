@@ -11,9 +11,11 @@ version.workspace      = true
 [dependencies]
 chrono           = { workspace = true }
 kraken-core      = { workspace = true }
+kraken-fees      = { workspace = true }
 kraken-paper     = { workspace = true }
 kraken-recording = { workspace = true }
 kraken-session   = { workspace = true }
+kraken-types     = { workspace = true }
 rust_decimal     = { workspace = true }
 serde            = { workspace = true }
 serde_json       = { workspace = true }

@@ -1,0 +1,19 @@
+{
+  "error": [],
+  "result": {
+    "XXBTZUSD": {
+      "altname": "XBTUSD",
+      "wsname": "XBT/USD",
+      "base": "XXBT",
+      "quote": "ZUSD",
+      "execution_venue": "international"
+    },
+    "XBTUSD:BTNL": {
+      "altname": "XBTUSD:BTNL",
+      "wsname": "XBT/USD:BTNL",
+      "base": "XXBT",
+      "quote": "ZUSD",
+      "execution_venue": "bitnomial_exchange"
+    }
+  }
+}

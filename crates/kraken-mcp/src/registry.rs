@@ -80,13 +80,16 @@ impl ToolEntry {
         &self.tool.input_schema
     }
 
-    /// Whether discovery annotates this tool as destructive.
+    pub(crate) fn structured_errors(&self) -> bool {
+        self.declared.publishes_structured_errors()
+    }
+
+    /// Whether a client reads this tool as destructive. MCP defaults an unset
+    /// `destructiveHint` to true and ignores it on a read-only tool.
     pub fn destructive_hint(&self) -> bool {
-        self.tool
-            .annotations
-            .as_ref()
-            .and_then(|a| a.destructive_hint)
-            .unwrap_or(false)
+        let hints = self.tool.annotations.as_ref();
+        let read_only = hints.and_then(|a| a.read_only_hint).unwrap_or(false);
+        !read_only && hints.and_then(|a| a.destructive_hint).unwrap_or(true)
     }
 
     /// What the call does to the world, as the contract classifies it.
@@ -196,13 +199,14 @@ fn register(declared: Arc<Entry>, allow_dangerous: bool, mode: GateMode) -> Tool
         }
     }
 
-    let tool = Tool::new(
+    let mut tool = Tool::new(
         declared.name.to_string(),
         describe(&declared, armed),
         Arc::new(schema),
     )
     .with_title(declared.command.clone())
     .with_annotations(annotations(declared.effect, armed));
+    tool.output_schema = declared.output_schema.clone().map(Arc::new);
 
     ToolEntry { declared, tool }
 }
@@ -213,17 +217,20 @@ fn register(declared: Arc<Entry>, allow_dangerous: bool, mode: GateMode) -> Tool
 /// `destructive` follows `armed`, not the raw effect: inside a paper workspace
 /// a mode-routed order fills against the simulator, so a client routing on
 /// annotations must not prompt a human for it — the same relaxation the danger
-/// prefix and the acknowledgment already get.
+/// prefix and the acknowledgment already get. A [`Effect::LocalOrLive`] tool is
+/// destructive too: one hint covers every shape of a call, and one shape is
+/// live.
+///
+/// Every writer sets the hint, because MCP reads an unset one as `true`.
 ///
 /// A free function, not `From`: both types are foreign to this crate, so an
 /// impl would break the orphan rule (E0117).
 fn annotations(effect: Effect, armed: bool) -> ToolAnnotations {
     match effect {
         Effect::ReadOnly => ToolAnnotations::new().read_only(true),
-        _ if !armed => ToolAnnotations::new().read_only(false),
         _ => ToolAnnotations::new()
             .read_only(false)
-            .destructive(true)
+            .destructive(armed || effect == Effect::LocalOrLive)
             .idempotent(false),
     }
 }
@@ -253,6 +260,12 @@ fn describe(declared: &Entry, armed: bool) -> String {
     text
 }
 
+/// What the model is told wherever it may send `acknowledged`: the argument
+/// stands in for the user's answer, so it must carry one.
+pub(crate) const ACKNOWLEDGE_AFTER_APPROVAL: &str =
+    "Without an approval prompt, show the user the exact call and its arguments, and send \
+     \"acknowledged\": true only after they approve it.";
+
 /// How firmly discovery asks for `acknowledged`.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Acknowledgment {
@@ -266,8 +279,8 @@ enum Acknowledgment {
 }
 
 impl Acknowledgment {
-    const fn description(self) -> &'static str {
-        match self {
+    fn description(self) -> String {
+        let shape = match self {
             Self::Required => {
                 "Set to true to state that you intend this operation. It is not the confirmation: \
                  where the client can reach the user, the user is asked and their answer decides."
@@ -276,7 +289,8 @@ impl Acknowledgment {
                 "Required (true) when a mode or target names the real account: that allocates or \
                  moves real money."
             }
-        }
+        };
+        format!("{shape} {ACKNOWLEDGE_AFTER_APPROVAL}")
     }
 }
 

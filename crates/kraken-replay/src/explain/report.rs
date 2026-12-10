@@ -5,7 +5,10 @@
 
 use chrono::{DateTime, Utc};
 use kraken_core::OrderSide;
-use kraken_paper::{PaperOrderType, account::Origin};
+use kraken_paper::{
+    FillId, OrderId,
+    spot::{PaperOrderType, account::Origin},
+};
 use rust_decimal::Decimal;
 use serde::Serialize;
 use serde_with::skip_serializing_none;
@@ -70,8 +73,8 @@ pub enum ComponentKind {
 #[skip_serializing_none]
 #[derive(Debug, Serialize)]
 pub struct TradeLine {
-    pub trade_id: String,
-    pub order_id: String,
+    pub trade_id: FillId,
+    pub order_id: OrderId,
     pub pair: String,
     pub side: OrderSide,
     pub order_type: PaperOrderType,
@@ -109,7 +112,7 @@ pub struct MissedFillSection {
 #[skip_serializing_none]
 #[derive(Debug, Serialize)]
 pub struct MissedFill {
-    pub order_id: String,
+    pub order_id: OrderId,
     pub pair: String,
     pub side: OrderSide,
     pub volume: Decimal,
@@ -175,9 +178,8 @@ pub struct WindowSummary {
 #[skip_serializing_none]
 #[derive(Debug, Serialize)]
 pub struct SymbolWindow {
-    /// Canonical `BASEQUOTE` built from the folded base/quote (XBT→BTC) —
-    /// alias pairs therefore differ from the decision log's alias-preserving
-    /// canon (`XBTUSD` stays `XBTUSD` there).
+    /// Canonical symbol without the slash, including any venue suffix
+    /// (e.g. `BTCUSD:BTNL`). The decision log preserves aliases such as XBT.
     pub symbol: String,
     pub first_mid: Option<Decimal>,
     pub last_mid: Option<Decimal>,
@@ -189,7 +191,7 @@ pub struct SymbolWindow {
 }
 
 /// Where a symbol's end-of-recording mark came from, best first: the mark
-/// mirrors `compute_portfolio_value`'s bid marking, so the residual stays
+/// mirrors `PaperState::valuation`'s bid marking, so the residual stays
 /// interpretable as purely "live vs recorded".
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]

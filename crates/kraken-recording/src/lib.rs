@@ -46,6 +46,7 @@ pub use lock::{FileLock, is_lock_held, lock_path};
 pub use sink::{JsonlSink, Sink};
 pub use source::{JsonlSource, Source};
 pub use tape::{
-    TapeBackend, TapeEntry, TapeRef, TapeState, describe_tape, frame_count, list_recordings,
+    TapeBackend, TapeEntry, TapeRef, TapeState, backends_at_rest, describe_tape, frame_count,
+    list_recordings,
 };
 pub use time::{format_instant, parse_instant};

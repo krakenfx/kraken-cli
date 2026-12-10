@@ -3,14 +3,16 @@
 //! Values use recorded mid marks, never live prices or the stop anchor. The
 //! final curve may therefore differ from bid-marked stop totals.
 
-use crate::{LabError, Result, mark};
+use crate::{LabError, Result};
 use chrono::{DateTime, Utc};
-use kraken_paper::{PaperState, PaperTrade};
+use kraken_paper::spot::{PaperState, PaperTrade};
 use kraken_recording::{CaptureState, RecordingManifest};
+use kraken_replay::MarkTable;
 use kraken_session::timeline::{
     SessionTimeline,
     event::{EventPayload, TimelineEvent, final_epoch_start},
 };
+use kraken_types::AssetCode;
 use rust_decimal::Decimal;
 use serde::Serialize;
 use std::collections::BTreeSet;
@@ -30,7 +32,7 @@ pub fn replay(session: &SessionTimeline) -> Result<Replay> {
         });
     };
 
-    let mut table = mark::Table::default();
+    let mut table = MarkTable::default();
     // Placeholder until the epoch-start record replaces it wholesale; no
     // point is emitted before then.
     let mut state = PaperState::default();
@@ -56,7 +58,7 @@ pub fn replay(session: &SessionTimeline) -> Result<Replay> {
             // epochs are skipped wholesale: the epoch-start record rebuilds
             // state from its own config.
             EventPayload::Account(record) if index >= start => {
-                state.apply(record.ts, &record.event);
+                state.apply(&record.event);
                 points.push(sample(&state, &table, event, &mut unmarked));
             }
             EventPayload::Account(_) | EventPayload::Decision(_) => {}
@@ -66,11 +68,11 @@ pub fn replay(session: &SessionTimeline) -> Result<Replay> {
     let caveats = caveats(epoch.skipped, &points, &unmarked, session.capture.as_ref());
     Ok(Replay {
         curve: Curve {
-            currency: state.starting_currency.clone(),
+            currency: state.starting_currency().to_owned(),
             points,
             unmarked,
         },
-        fills: state.filled_trades,
+        fills: state.into_filled_trades(),
         epochs_skipped: epoch.skipped,
         caveats,
     })
@@ -117,11 +119,12 @@ pub struct Point {
 
 fn sample(
     state: &PaperState,
-    table: &mark::Table,
+    table: &MarkTable,
     event: &TimelineEvent,
     ever_unmarked: &mut BTreeSet<String>,
 ) -> Point {
-    let valuation = state.valuation(&table.to_prices(&state.starting_currency));
+    let valuation =
+        state.valuation(&table.quotes_in(&AssetCode::from_wire(state.starting_currency())));
     let complete = valuation.is_complete();
     ever_unmarked.extend(valuation.unmarked);
     Point {
@@ -183,7 +186,7 @@ fn caveats(
 mod tests {
     use super::*;
     use kraken_core::OrderSide;
-    use kraken_paper::{AccountEvent, CommandEntry, PaperConfig, account::Origin};
+    use kraken_paper::spot::{AccountEvent, CommandEntry, PaperConfig, account::Origin};
     use kraken_recording::{RecordingDeclaration, RecordingIntegrity};
     use kraken_session::timeline::{
         fixtures::{self, SessionBuilder},
@@ -569,8 +572,8 @@ mod tests {
             AccountEvent::Reset(PaperConfig {
                 balance: dec!(5_000.0),
                 currency: "USD".to_string(),
-                fee_rate: dec!(0.0026),
-                slippage_rate: dec!(0.0),
+                fees: kraken_paper::spot::FeeRates::DEFAULT,
+                slippage_rate: kraken_paper::Rate::try_from(dec!(0.0)).unwrap(),
             }),
         );
         let epoch_two_fill = builder.market_fill(
@@ -628,8 +631,8 @@ mod tests {
             AccountEvent::Reset(PaperConfig {
                 balance: dec!(100_000.0),
                 currency: "USD".to_string(),
-                fee_rate: dec!(0.0),
-                slippage_rate: dec!(0.0),
+                fees: kraken_paper::spot::FeeRates::flat(kraken_paper::Rate::ZERO),
+                slippage_rate: kraken_paper::Rate::try_from(dec!(0.0)).unwrap(),
             }),
         );
         builder.market_fill(
@@ -686,8 +689,8 @@ mod tests {
             Origin::Cli,
             AccountEvent::OrderFilled {
                 trade: PaperTrade {
-                    id: "PAPER-00001".to_string(),
-                    order_id: "PAPER-00001".to_string(),
+                    id: kraken_paper::FillId::from("PAPER-00001"),
+                    order_id: kraken_paper::OrderId::from("PAPER-00001"),
                     pair: "BTCUSD".to_string(),
                     base: "BTC".to_string(),
                     quote: "USD".to_string(),
@@ -698,6 +701,7 @@ mod tests {
                     cost: dec!(100_000.0),
                     filled_at: "2026-01-01T00:01:00Z".parse().unwrap(),
                     reference_quote: None,
+                    order_type: None,
                 },
             },
         );
@@ -709,7 +713,7 @@ mod tests {
         );
         let replay = replay(&builder.session(None, fixtures::manifest(vec![]))).unwrap();
 
-        // Pins compute_portfolio_value's pre-existing rule: a negative
+        // Pins PaperState::valuation's pre-existing rule: a negative
         // balance is added at face value (units, not marked) and never
         // flagged — so the BTC mark arriving must not move the curve.
         assert_eq!(replay.curve.points.len(), 2);
@@ -731,8 +735,8 @@ mod tests {
             Origin::Cli,
             AccountEvent::OrderFilled {
                 trade: PaperTrade {
-                    id: "PAPER-00001".to_string(),
-                    order_id: "PAPER-00001".to_string(),
+                    id: kraken_paper::FillId::from("PAPER-00001"),
+                    order_id: kraken_paper::OrderId::from("PAPER-00001"),
                     pair: "BTCUSD".to_string(),
                     base: "BTC".to_string(),
                     quote: "USD".to_string(),
@@ -743,6 +747,7 @@ mod tests {
                     cost: dec!(0.000000005),
                     filled_at: "2026-01-01T00:01:00Z".parse().unwrap(),
                     reference_quote: None,
+                    order_type: None,
                 },
             },
         );
@@ -901,10 +906,13 @@ mod tests {
                             .state
                             .decide_market_order(
                                 OrderSide::Buy,
-                                "BTCUSD",
+                                &"BTCUSD".parse().unwrap(),
                                 *volume,
-                                dec!(50_000.0),
-                                dec!(49_900.0),
+                                kraken_paper::Quote {
+                                    ask: dec!(50_000.0),
+                                    bid: dec!(49_900.0),
+                                },
+                                chrono::Utc::now(),
                             )
                             .is_ok()
                         {

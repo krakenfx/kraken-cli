@@ -3,8 +3,10 @@
 //! Journals, sessions, and experiments are workspace-local; recorded market
 //! data remains global.
 
+pub mod allocation;
 mod app;
 pub mod backing;
+pub mod ledger;
 mod manifest;
 mod naming;
 pub mod policy;
@@ -15,9 +17,10 @@ pub mod session;
 mod store;
 
 pub use app::{
-    AssetBalance, CreateSpec, ListedWorkspace, ResetOverrides, Target, WorkspaceBalances,
-    WorkspaceOverview, Workspaces, journal_balances,
+    AssetBalance, CreateSpec, FeeRateOverrides, ListedWorkspace, ResetOverrides, Target,
+    WorkspaceBalances, WorkspaceOverview, Workspaces, journal_balances,
 };
+pub use ledger::Ledger;
 pub use manifest::{
     DECISIONS_FILE, JOURNAL_FILE, WORKSPACE_FILE, WORKSPACE_VERSION, WorkspaceManifest,
     WorkspaceMode, is_compatible,
@@ -34,7 +37,7 @@ pub enum WorkspaceError {
     /// silently create a parallel empty tree. → envelope `validation`.
     #[error(
         "Workspace '{0}' not found. Create it with 'kraken workspace create {0} --capital \
-         <amount> --mode paper'."
+         <amount> --mode paper --fee-rate <rate>'."
     )]
     NotFound(String),
     /// A create under a name that already holds an account. → envelope
@@ -44,6 +47,11 @@ pub enum WorkspaceError {
     /// Bad name or spec input. → envelope `validation`.
     #[error("{0}")]
     Spec(String),
+    #[error(
+        "a new paper account requires --fee-rate, both --maker-fee-rate and --taker-fee-rate, or \
+         --fee-rates-from <PAIR>"
+    )]
+    MissingPaperFees,
     /// A balance-setting operation on an account whose capital is not locally
     /// managed (the real account, or a non-paper mode). → envelope
     /// `validation`.
@@ -56,17 +64,28 @@ pub enum WorkspaceError {
         workspace: String,
         allowed: String,
     },
+    /// A relative price, which the venue resolves against a last trade the
+    /// ledger cannot see, so no funds check can cost it. → envelope
+    /// `validation`.
+    #[error(
+        "Price '{price}' is relative to the last trade, so a {mode} workspace cannot check its \
+         cost; give an absolute price"
+    )]
+    RelativePrice { price: String, mode: WorkspaceMode },
     /// A money surface with no paper equivalent, refused inside a paper
     /// workspace rather than silently degraded. → envelope `validation`.
     #[error(
-        "{what} has no paper equivalent; workspace '{workspace}' is mode {mode}. Promote the \
+        "{what} has no paper equivalent; workspace '{workspace}' is mode paper. Promote the \
          workspace (kraken workspace promote) or unset KRAKEN_WORKSPACE to use the real account."
     )]
-    Unsupported {
-        what: String,
-        workspace: String,
-        mode: WorkspaceMode,
-    },
+    NoPaperEquivalent { what: String, workspace: String },
+    /// A command a live workspace cannot attribute to its allocation. Promotion
+    /// is paper's way out, so it is not offered. → envelope `validation`.
+    #[error(
+        "{what} is not available in a live workspace (workspace '{workspace}'). Unset \
+         KRAKEN_WORKSPACE to use it on the real account."
+    )]
+    NotInLiveWorkspace { what: String, workspace: String },
     /// Futures paper state is still global (one snapshot for every scope) —
     /// mutating it from inside a workspace would corrupt shared state.
     /// → envelope `validation`.
@@ -95,8 +114,33 @@ pub enum WorkspaceError {
          workspace, then promote."
     )]
     NotReproducibleOnLiveLedger { what: String, workspace: String },
-    /// A second `run start` (or a `workspace reset`) while a session is still
-    /// recording. → envelope `validation`.
+    /// A replay started on the real account, whose journal mirrors real venue
+    /// orders. → envelope `validation`.
+    #[error(
+        "session start --from settles fills from recorded prices, which cannot be folded into the \
+         real account's journal — run the replay inside a paper workspace (--workspace or \
+         KRAKEN_WORKSPACE)"
+    )]
+    ReplayOnAccount,
+    /// Closing a replay session on a ledger of real executions: an aborted
+    /// paper replay that survived promotion, or a start from before the real
+    /// account refused one. → envelope `validation`.
+    #[error(
+        "this replay session sits on a ledger of real executions (the real account or a live \
+         workspace); settling it would fabricate fills in that journal, so its window cannot be \
+         closed"
+    )]
+    ReplayNotClosable,
+    /// Reading a replay session's open window folds its fills first, which a
+    /// ledger of real executions cannot take. → envelope `validation`.
+    #[error(
+        "this replay session sits on a ledger of real executions (the real account or a live \
+         workspace); reading its open window would fold simulated fills into that journal — see \
+         'kraken session list' for its manifest instead"
+    )]
+    ReplayNotReadable,
+    /// A second `session start` (or a `workspace reset`) while a session is
+    /// still recording. → envelope `validation`.
     #[error(
         "session {session} is still recording in this scope; stop it first: kraken session stop"
     )]
@@ -121,8 +165,31 @@ pub enum WorkspaceError {
         workspace: String,
         checklist: Box<promote::PromotionChecklist>,
     },
-    /// Run artifact failure (session.json, windowed read); the envelope mapping
-    /// delegates to the session bridge.
+    /// A live allocation the account cannot cover, refused at create or
+    /// promote. → envelope `validation`.
+    #[error(
+        "cannot allocate {allocation} {currency} to a live workspace: {summary}",
+        allocation = .backing.allocation,
+        summary = .backing.summary()
+    )]
+    AllocationUncovered {
+        currency: String,
+        backing: Box<backing::Backing>,
+    },
+    /// A live allocation whose account balance cannot be read yet.
+    /// → envelope `validation`.
+    #[error(
+        "cannot allocate {allocation} {currency} to a live workspace before the claim can be \
+         checked: {summary}",
+        allocation = .backing.allocation,
+        summary = .backing.summary()
+    )]
+    AllocationUnchecked {
+        currency: String,
+        backing: Box<backing::Backing>,
+    },
+    /// Run artifact failure (session.json, windowed read), under the session
+    /// crate's category.
     #[error(transparent)]
     Session(#[from] kraken_session::SessionError),
     /// A contract written by a newer MAJOR layout. → envelope `config`.
@@ -134,74 +201,62 @@ pub enum WorkspaceError {
     /// different workspace than its directory. → envelope `parse`.
     #[error("damaged workspace '{name}': {what}")]
     Damaged { name: String, what: String },
-    /// The account journal refused an operation; the envelope mapping
-    /// delegates to the paper bridge.
+    /// The account journal refused an operation, under the paper engine's
+    /// category.
     #[error(transparent)]
-    Paper(#[from] kraken_paper::PaperError),
-    /// Durable storage under the workspace failed; delegates to the
-    /// recording bridge.
+    Paper(#[from] kraken_paper::spot::SpotError),
+    /// A pair the engine's grammar cannot read. → envelope `validation`.
+    #[error(transparent)]
+    Pair(#[from] kraken_types::SymbolError),
+    /// Durable storage under the workspace failed, under the recording
+    /// crate's category.
     #[error(transparent)]
     Recording(#[from] kraken_recording::Error),
     #[error(transparent)]
     Store(#[from] std::io::Error),
 }
 
+/// The shared money guard's refusal is a spec error like any other bad input.
+impl From<kraken_paper::MoneyError> for WorkspaceError {
+    fn from(err: kraken_paper::MoneyError) -> Self {
+        Self::Spec(err.to_string())
+    }
+}
+
 impl WorkspaceError {
-    /// Stable category mirrored by the CLI bridge and pinned by cross-layer
-    /// tests.
-    pub fn category(&self) -> &'static str {
+    pub fn category(&self) -> kraken_core::ErrorCategory {
+        use kraken_core::ErrorCategory;
         match self {
             Self::NotFound(_)
             | Self::Exists(_)
             | Self::Spec(_)
+            | Self::MissingPaperFees
             | Self::CapitalManaged(_)
             | Self::PairNotAllowed { .. }
-            | Self::Unsupported { .. }
+            | Self::RelativePrice { .. }
+            | Self::NoPaperEquivalent { .. }
+            | Self::NotInLiveWorkspace { .. }
             | Self::FuturesUnscoped { .. }
             | Self::SimulationOnLiveLedger { .. }
             | Self::NotReproducibleOnLiveLedger { .. }
+            | Self::ReplayOnAccount
+            | Self::ReplayNotClosable
+            | Self::ReplayNotReadable
             | Self::SessionActive { .. }
             | Self::NoActiveSession
             | Self::SessionNotFound { .. }
             | Self::LabelTaken { .. }
-            | Self::NotPromotable { .. } => "validation",
-            Self::Incompatible { .. } => "config",
-            Self::Damaged { .. } => "parse",
-            Self::Paper(err) => paper_category(err),
-            Self::Recording(err) => recording_category(err),
-            Self::Session(err) => session_category(err),
-            Self::Store(_) => "io",
+            | Self::NotPromotable { .. }
+            | Self::AllocationUncovered { .. }
+            | Self::AllocationUnchecked { .. }
+            | Self::Pair(_) => ErrorCategory::Validation,
+            Self::Incompatible { .. } => ErrorCategory::Config,
+            Self::Damaged { .. } => ErrorCategory::Parse,
+            Self::Paper(err) => err.category(),
+            Self::Recording(err) => err.category(),
+            Self::Session(err) => err.category(),
+            Self::Store(_) => ErrorCategory::Io,
         }
-    }
-}
-
-/// Mirrors the CLI bridge so crate-level errors retain stable categories.
-fn session_category(err: &kraken_session::SessionError) -> &'static str {
-    match err {
-        kraken_session::SessionError::Rejected(_) => "validation",
-        kraken_session::SessionError::IncompatibleManifest { .. } => "config",
-        kraken_session::SessionError::Damaged(_) => "parse",
-        kraken_session::SessionError::Recording(inner) => recording_category(inner),
-        kraken_session::SessionError::Io(_) => "io",
-    }
-}
-
-/// Mirror of the binary's `From<PaperError>` bridge, for self-labeling.
-fn paper_category(err: &kraken_paper::PaperError) -> &'static str {
-    match err {
-        kraken_paper::PaperError::Rejected(_) => "validation",
-        kraken_paper::PaperError::Incompatible(_) => "config",
-        kraken_paper::PaperError::Journal(inner) => recording_category(inner),
-    }
-}
-
-/// Mirror of the binary's `From<kraken_recording::Error>` bridge.
-fn recording_category(err: &kraken_recording::Error) -> &'static str {
-    match err {
-        kraken_recording::Error::Rejected(_) => "validation",
-        kraken_recording::Error::Damaged(_) => "parse",
-        // Io and (with the duckdb feature) Engine are both local-I/O failures.
-        _ => "io",
     }
 }
 
@@ -252,13 +307,19 @@ mod tests {
     fn error_categories_self_label_for_every_variant() {
         assert_eq!(
             WorkspaceError::NotFound("x".into()).category(),
-            "validation"
+            kraken_core::ErrorCategory::Validation
         );
-        assert_eq!(WorkspaceError::Exists("x".into()).category(), "validation");
-        assert_eq!(WorkspaceError::Spec("x".into()).category(), "validation");
+        assert_eq!(
+            WorkspaceError::Exists("x".into()).category(),
+            kraken_core::ErrorCategory::Validation
+        );
+        assert_eq!(
+            WorkspaceError::Spec("x".into()).category(),
+            kraken_core::ErrorCategory::Validation
+        );
         assert_eq!(
             WorkspaceError::CapitalManaged("x".into()).category(),
-            "validation"
+            kraken_core::ErrorCategory::Validation
         );
         assert_eq!(
             WorkspaceError::Incompatible {
@@ -266,7 +327,7 @@ mod tests {
                 expected: "1.0".into()
             }
             .category(),
-            "config"
+            kraken_core::ErrorCategory::Config
         );
         assert_eq!(
             WorkspaceError::Damaged {
@@ -274,7 +335,64 @@ mod tests {
                 what: "y".into()
             }
             .category(),
-            "parse"
+            kraken_core::ErrorCategory::Parse
+        );
+    }
+
+    /// The not-found hint is the agent skill's retry cue.
+    #[test]
+    fn a_missing_workspace_names_how_to_create_it() {
+        assert_eq!(
+            WorkspaceError::NotFound("btc-momentum".into()).to_string(),
+            "Workspace 'btc-momentum' not found. Create it with 'kraken workspace create \
+             btc-momentum --capital <amount> --mode paper --fee-rate <rate>'."
+        );
+    }
+
+    /// The replay refusals are published envelope messages.
+    #[test]
+    fn the_replay_refusals_keep_their_wording() {
+        assert_eq!(
+            WorkspaceError::ReplayOnAccount.to_string(),
+            "session start --from settles fills from recorded prices, which cannot be folded into \
+             the real account's journal — run the replay inside a paper workspace (--workspace or \
+             KRAKEN_WORKSPACE)"
+        );
+        assert_eq!(
+            WorkspaceError::ReplayNotClosable.to_string(),
+            "this replay session sits on a ledger of real executions (the real account or a live \
+             workspace); settling it would fabricate fills in that journal, so its window cannot \
+             be closed"
+        );
+        assert_eq!(
+            WorkspaceError::ReplayNotReadable.to_string(),
+            "this replay session sits on a ledger of real executions (the real account or a live \
+             workspace); reading its open window would fold simulated fills into that journal — \
+             see 'kraken session list' for its manifest instead"
+        );
+    }
+
+    #[test]
+    fn an_unsupported_paper_verb_names_the_promotion_path() {
+        let err = WorkspaceError::NoPaperEquivalent {
+            what: "withdraw".into(),
+            workspace: "w1".into(),
+        };
+        assert!(err.to_string().contains("workspace promote"), "{err}");
+    }
+
+    /// Regression: a live workspace's refusal told the user to promote it,
+    /// which only a paper workspace can be.
+    #[test]
+    fn an_unsupported_live_verb_points_to_the_real_account_not_promotion() {
+        let err = WorkspaceError::NotInLiveWorkspace {
+            what: "wallet-transfer".into(),
+            workspace: "w1".into(),
+        };
+        assert_eq!(
+            err.to_string(),
+            "wallet-transfer is not available in a live workspace (workspace 'w1'). Unset \
+             KRAKEN_WORKSPACE to use it on the real account."
         );
     }
 }

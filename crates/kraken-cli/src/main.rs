@@ -13,6 +13,9 @@ use std::{process::ExitCode, time::Duration};
 const RUNTIME_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
 
 fn main() -> ExitCode {
+    if kraken_app::update::run_worker_if_requested() {
+        return ExitCode::SUCCESS;
+    }
     // The MCP server serves tool calls on spawned worker tasks, and
     // `execute_command` builds a large future (the `Command` enum spans 150+
     // variants). Tokio's default 2 MiB worker stack overflows on that future,

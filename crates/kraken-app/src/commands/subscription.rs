@@ -1,5 +1,5 @@
 //! The shared subscribe surface of the multiplexed streaming commands
-//! (`streamd`, `record`, `run start`): one flat flag set
+//! (`streamd`, `record`, `session start`): one flat flag set
 //! ([`SubscriptionOptions`]) planned by [`plan_subscriptions`] into the typed
 //! [`WsSubscription`]s the [`stream::run`](crate::stream::run) driver consumes.
 //!

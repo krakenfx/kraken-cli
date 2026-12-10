@@ -1,0 +1,35 @@
+---
+source: crates/kraken-app/src/commands/rest_contract.rs
+expression: "json_text(json!({\"headers\": iso.headers, \"rows\": iso.rows}))"
+---
+{
+  "headers": [
+    "TXID",
+    "Pair",
+    "Side",
+    "Price",
+    "Volume",
+    "Cost",
+    "Time (UTC)"
+  ],
+  "rows": [
+    [
+      "THVRQM-33VKH-UCI7BS",
+      "XXBTZUSD",
+      "buy",
+      "30010.00000",
+      "0.02000000",
+      "600.20000",
+      "2023-07-06T18:23:16.8802Z"
+    ],
+    [
+      "TCWJEG-FL4SZ-3FKGH6",
+      "XXBTZUSD",
+      "buy",
+      "30010.00000",
+      "0.01000000",
+      "300.10000",
+      "2023-07-06T18:22:49.6396Z"
+    ]
+  ]
+}

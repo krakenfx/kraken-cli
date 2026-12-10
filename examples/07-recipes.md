@@ -49,13 +49,15 @@ one-command demo's twin. An on-disk recipe of the same name shadows it.
 create read and starts an ordinary session:
 
 ```bash
-kraken recipe run btc-levels --for 15m
+kraken paper init btc-levels --fee-rate "$PAPER_FEE_RATE" &&
+  kraken recipe run btc-levels --for 15m
 ```
 
-The run provisions (or reuses — never re-funds) a paper workspace named after
-the recipe, seeded from the artifact's capital, then hands off on stderr: the
-driver skill to load, the params, and the watch/trade/review commands. Because
-the run is a normal session, everything you already know works on it:
+Initialize a paper workspace named after the recipe with its intended capital,
+currency and fee rates. On later runs, call
+`kraken recipe run btc-levels --for 15m` directly. It reuses the workspace and
+writes the driver skill, parameters and watch/trade/review commands to stderr.
+Because the run is a normal session, everything you already know works on it:
 
 ```bash
 KRAKEN_WORKSPACE=btc-levels kraken session show -o json    # includes strategy + params

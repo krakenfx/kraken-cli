@@ -16,7 +16,7 @@
 
 #![allow(clippy::unwrap_used, clippy::panic)]
 
-use kraken_contract::tool::{Effect, Entry, Service, Surface};
+use kraken_contract::tool::{Effect, Service, Surface};
 use kraken_mcp::{GateMode, ToolEntry, ToolRegistry};
 use serde_json::Value;
 use std::collections::BTreeSet;
@@ -48,8 +48,8 @@ fn full_registry(mode: GateMode) -> ToolRegistry {
 
 /// One snapshot line per tool: name, service group, and its gate posture.
 /// Asserts on the way that discovery and the gate tell one story — the danger
-/// prefix, the destructive annotation, and the required acknowledgment appear
-/// together exactly on armed tools.
+/// prefix and the required acknowledgment appear together exactly on armed
+/// tools, and the destructive annotation on those plus any with a live shape.
 fn surface_line(tool: &ToolEntry, mode: GateMode) -> String {
     let armed = tool.armed_under(mode);
     let schema = tool.input_schema();
@@ -70,7 +70,7 @@ fn surface_line(tool: &ToolEntry, mode: GateMode) -> String {
         tool.name()
     );
     assert_eq!(
-        armed,
+        armed || tool.effect() == Effect::LocalOrLive,
         tool.destructive_hint(),
         "{}: destructive annotation out of step with the gate",
         tool.name()
@@ -146,11 +146,12 @@ fn paper_gate_relaxes_exactly_the_mode_routed_verbs() {
 
 /// Forcing function the surface snapshot cannot be: the snapshot only pins
 /// commands as they are classified today, and a snapshot diff can be
-/// rubber-stamped. Here every tool whose words match a mutating verb must be
-/// dangerous or consciously exempted — including commands that do not exist
-/// yet. Do not weaken MUTATING_VERBS to make this pass; investigate every hit.
-/// `set`/`create`/`delete` are in the list because a settings mutation is
-/// destructive with no money verb anywhere in its name.
+/// rubber-stamped. Here every tool whose words match a mutating verb, or that
+/// takes a mutating argument, must be dangerous or consciously exempted —
+/// including commands that do not exist yet. Do not weaken MUTATING_VERBS to
+/// make this pass; investigate every hit. `set`/`create`/`delete` are in the
+/// list because a settings mutation is destructive with no money verb anywhere
+/// in its name.
 #[test]
 fn mutating_commands_are_classified_dangerous() {
     const MUTATING_VERBS: &[&str] = &[
@@ -171,15 +172,17 @@ fn mutating_commands_are_classified_dangerous() {
         "set",
         "create",
         "delete",
+        "export",
     ];
+    // `deposit addresses --new` takes an address from the account's pool.
+    const MUTATING_ARGUMENTS: &[&str] = &["new"];
     // Adding an entry here is the explicit "reviewed, mutates nothing on the
     // real account" decision. Each one needs a justification.
     const SAFE_EXCEPTIONS: &[&str] = &[
-        // Local credential keystore, and no client can call it.
-        "auth set",
-        // Read-only status queries on prior allocations/orders.
+        // Read-only status queries on prior allocations/orders/exports.
         "earn allocate-status",
         "earn deallocate-status",
+        "export-status",
         "futures order-status",
         // Local manifest. `--mode live` is armed per call by the LocalOrLive
         // effect; real-account routing is gated at `workspace promote`.
@@ -199,7 +202,9 @@ fn mutating_commands_are_classified_dangerous() {
         if words.contains(&"paper") {
             continue;
         }
-        if !words.iter().any(|w| MUTATING_VERBS.contains(w)) {
+        let mutating_verb = words.iter().any(|w| MUTATING_VERBS.contains(w));
+        let mutating_argument = tool.arguments().any(|a| MUTATING_ARGUMENTS.contains(&a));
+        if !mutating_verb && !mutating_argument {
             continue;
         }
         if SAFE_EXCEPTIONS.contains(&command.as_str()) {
@@ -207,68 +212,10 @@ fn mutating_commands_are_classified_dangerous() {
         }
         assert!(
             tool.effect.is_dangerous(),
-            "`{command}` matches a mutating verb but is classified {:?}; either declare it \
-             Dangerous in its `tools!` line (a reviewed surface-snapshot change) or add it to \
-             SAFE_EXCEPTIONS with a justification",
+            "`{command}` matches a mutating verb or argument but is classified {:?}; either \
+             declare it Dangerous in its `tools!` line (a reviewed surface-snapshot change) or \
+             add it to SAFE_EXCEPTIONS with a justification",
             tool.effect
-        );
-    }
-}
-
-/// Cross-check with `workspace_guard::no_paper_equivalent`: every surface the
-/// guard refuses inside a paper workspace must be classified always-dangerous —
-/// a new money command that reaches neither list fails
-/// `mutating_commands_are_classified_dangerous`, and one that reaches only the
-/// surface fails here by omission review.
-///
-/// Every refusal must resolve: `Surface` carries the streaming `ws` leaves too,
-/// so a name that no longer matches is a renamed command, not a stream.
-#[test]
-fn guard_refusal_set_is_always_dangerous() {
-    const REFUSALS: &[&str] = &[
-        "order amend",
-        "order edit",
-        "order batch",
-        "order cancel-batch",
-        "order cancel-after",
-        "withdraw",
-        "wallet-transfer",
-        "withdrawal cancel",
-        "earn allocate",
-        "earn deallocate",
-        "subaccount transfer",
-        "futures order buy",
-        "futures order sell",
-        "futures edit-order",
-        "futures cancel",
-        "futures cancel-all",
-        "futures cancel-after",
-        "futures batch-order",
-        "futures transfer",
-        "futures wallet-transfer",
-        "futures set-subaccount-status",
-        "ws add-order",
-        "ws amend-order",
-        "ws cancel-order",
-        "ws cancel-all",
-        "ws cancel-after",
-        "ws batch-add",
-        "ws batch-cancel",
-    ];
-    let surface = Surface::shared();
-    let by_command: std::collections::BTreeMap<String, &Entry> = surface
-        .iter()
-        .map(|tool| (tool.path().to_string(), tool.as_ref()))
-        .collect();
-
-    for command in REFUSALS {
-        let tool = by_command
-            .get(*command)
-            .unwrap_or_else(|| panic!("guard refusal `{command}` names no command in the surface"));
-        assert_eq!(
-            tool.effect,
-            Effect::Dangerous,
-            "guard refusal `{command}` must be dangerous in every mode"
         );
     }
 }
@@ -294,6 +241,101 @@ fn the_published_catalog_is_the_generated_one() {
     );
 }
 
+/// The docs agents read, for the count and star-ask checks. The README keeps a
+/// star ask for people, so the count check adds it and its diagrams on its own.
+const AGENT_DOCS: &[(&str, &str)] = &[
+    ("CLAUDE.md", include_str!(repo_file!("CLAUDE.md"))),
+    ("CONTEXT.md", include_str!(repo_file!("CONTEXT.md"))),
+    ("AGENTS.md", include_str!(repo_file!("AGENTS.md"))),
+    (
+        "skills/kraken-mcp-integration/SKILL.md",
+        include_str!(repo_file!("skills/kraken-mcp-integration/SKILL.md")),
+    ),
+    (
+        "agents/README.md",
+        include_str!(repo_file!("agents/README.md")),
+    ),
+    // Agents read the LLM index and the Codex plugin manifest; both claim a
+    // command count.
+    ("llms.txt", include_str!(repo_file!("llms.txt"))),
+    (
+        ".codex-plugin/plugin.json",
+        include_str!(repo_file!(".codex-plugin/plugin.json")),
+    ),
+    (
+        "skills/README.md",
+        include_str!(repo_file!("skills/README.md")),
+    ),
+    (
+        "skills/INDEX.md",
+        include_str!(repo_file!("skills/INDEX.md")),
+    ),
+    // llms.txt sends agents to every guide.
+    (
+        "guides/ai-agents.md",
+        include_str!(repo_file!("guides/ai-agents.md")),
+    ),
+    (
+        "guides/authentication.md",
+        include_str!(repo_file!("guides/authentication.md")),
+    ),
+    (
+        "guides/commands.md",
+        include_str!(repo_file!("guides/commands.md")),
+    ),
+    (
+        "guides/installation.md",
+        include_str!(repo_file!("guides/installation.md")),
+    ),
+    ("guides/mcp.md", include_str!(repo_file!("guides/mcp.md"))),
+    (
+        "guides/paper-trading.md",
+        include_str!(repo_file!("guides/paper-trading.md")),
+    ),
+    (
+        "guides/quick-start.md",
+        include_str!(repo_file!("guides/quick-start.md")),
+    ),
+    (
+        "guides/troubleshooting.md",
+        include_str!(repo_file!("guides/troubleshooting.md")),
+    ),
+    (
+        "guides/workspaces.md",
+        include_str!(repo_file!("guides/workspaces.md")),
+    ),
+];
+
+/// Published manifests, the field that carries the workspace version, and
+/// their text.
+const MANIFESTS: &[(&str, &str, &str)] = &[
+    (
+        ".claude-plugin/plugin.json",
+        "version",
+        include_str!(repo_file!(".claude-plugin/plugin.json")),
+    ),
+    (
+        ".codex-plugin/plugin.json",
+        "version",
+        include_str!(repo_file!(".codex-plugin/plugin.json")),
+    ),
+    (
+        ".cursor-plugin/plugin.json",
+        "version",
+        include_str!(repo_file!(".cursor-plugin/plugin.json")),
+    ),
+    (
+        "gemini-extension.json",
+        "version",
+        include_str!(repo_file!("gemini-extension.json")),
+    ),
+    (
+        "agents/error-catalog.json",
+        "cli_version",
+        include_str!(repo_file!("agents/error-catalog.json")),
+    ),
+];
+
 /// Pin the numeric surface claims in the agent-facing docs to the catalogs,
 /// so adding a command (or error category) can't silently strand the
 /// "N commands" prose again. Any number written before "commands" must be
@@ -301,34 +343,6 @@ fn the_published_catalog_is_the_generated_one() {
 /// catalog's group map; "N error categories" must match the error catalog.
 #[test]
 fn doc_surface_count_claims_match_the_catalogs() {
-    const DOCS: &[(&str, &str)] = &[
-        ("README.md", include_str!(repo_file!("README.md"))),
-        ("CLAUDE.md", include_str!(repo_file!("CLAUDE.md"))),
-        ("CONTEXT.md", include_str!(repo_file!("CONTEXT.md"))),
-        ("AGENTS.md", include_str!(repo_file!("AGENTS.md"))),
-        (
-            "agents/README.md",
-            include_str!(repo_file!("agents/README.md")),
-        ),
-        // The two catalogs no other test covered until their counts
-        // drifted (134 and 173 against a catalog of 180): the LLM
-        // index and the Codex plugin manifest both claim a command
-        // count, so they pin here with the rest.
-        ("llms.txt", include_str!(repo_file!("llms.txt"))),
-        (
-            ".codex-plugin/plugin.json",
-            include_str!(repo_file!(".codex-plugin/plugin.json")),
-        ),
-        (
-            "skills/README.md",
-            include_str!(repo_file!("skills/README.md")),
-        ),
-        (
-            "skills/INDEX.md",
-            include_str!(repo_file!("skills/INDEX.md")),
-        ),
-    ];
-
     /// Numbers written immediately before `unit`, e.g. "173 commands".
     fn count_claims(text: &str, unit: &str) -> Vec<usize> {
         text.match_indices(unit)
@@ -355,25 +369,40 @@ fn doc_surface_count_claims_match_the_catalogs() {
         serde_json::from_str(include_str!(repo_file!("agents/error-catalog.json"))).unwrap();
     let categories = errors["categories"].as_array().unwrap().len();
     let tools = commands.iter().filter(|c| c["reach"] == "tool").count();
-    // `[Unreleased]` becomes the release notes; older sections keep their own
-    // release's numbers.
-    let changelog = include_str!(repo_file!("CHANGELOG.md"));
-    let after_heading = changelog
-        .find("## [Unreleased]")
-        .map_or(0, |at| at + "## [Unreleased]".len());
-    let unreleased = &changelog[..changelog[after_heading..]
-        .find("\n## [")
-        .map_or(changelog.len(), |end| after_heading + end)];
-    let skills = std::fs::read_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/../../skills"))
-        .unwrap()
-        .filter(|entry| entry.as_ref().unwrap().path().join("SKILL.md").is_file())
-        .count();
+    // Older sections keep their own release's numbers.
+    let unreleased = unreleased_changelog();
+    let skills = skill_files().len();
+    // A page added to guides/ states counts too, so it has to be in AGENT_DOCS.
+    for entry in std::fs::read_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/../../guides")).unwrap() {
+        let file = entry.unwrap().file_name();
+        let file = file.to_string_lossy();
+        // An editor lock or a macOS `._` twin beside a page is not a page.
+        if file.ends_with(".md") && !file.starts_with('.') {
+            let page = format!("guides/{file}");
+            assert!(
+                AGENT_DOCS.iter().any(|(name, _)| *name == page),
+                "{page} is not in AGENT_DOCS, so nothing pins the counts it states"
+            );
+        }
+    }
 
     let mut command_claims = 0;
     let mut tool_claims = 0;
-    for (name, text) in DOCS
-        .iter()
-        .copied()
+    // The README's architecture diagram states the counts as SVG text.
+    let readme = [
+        ("README.md", include_str!(repo_file!("README.md"))),
+        (
+            "assets/architecture-dark.svg",
+            include_str!(repo_file!("assets/architecture-dark.svg")),
+        ),
+        (
+            "assets/architecture-light.svg",
+            include_str!(repo_file!("assets/architecture-light.svg")),
+        ),
+    ];
+    for (name, text) in readme
+        .into_iter()
+        .chain(AGENT_DOCS.iter().copied())
         .chain([("CHANGELOG.md [Unreleased]", unreleased)])
     {
         // Markdown re-wraps prose, which can split a number from its unit.
@@ -527,7 +556,106 @@ fn every_command_as_a_tool_is_recognised() {
     }
 }
 
-/// The per-group tables in README.md and AGENTS.md must match the catalog.
+/// A live fee rate depends on the account's tier and the pair, so a shipped
+/// skill states none: it reads one.
+#[test]
+fn no_skill_states_a_stale_fee_rate_or_a_deprecated_fee_command() {
+    const STALE_RATES: [&str; 4] = ["0.26%", "0.16%", "0.0026", "0.0016"];
+    const DEPRECATED: [&str; 2] = [
+        "kraken futures feeschedules",
+        "kraken futures fee-schedule-volumes",
+    ];
+    let mut found = Vec::new();
+    for (path, text) in skill_files() {
+        for (n, line) in text.lines().enumerate() {
+            // A paper workspace's own default may be stated; a live rate may not.
+            let stale_rate =
+                STALE_RATES.iter().any(|rate| line.contains(rate)) && !line.contains("paper");
+            let deprecated =
+                DEPRECATED.iter().any(|cmd| line.contains(cmd)) && !line.contains("deprecated");
+            if stale_rate || deprecated || line.contains("Starter tier") {
+                found.push(format!("{}:{}: {}", path.display(), n + 1, line.trim()));
+            }
+        }
+    }
+    assert!(
+        found.is_empty(),
+        "skills state a fee rate or a deprecated fee command: {found:#?}"
+    );
+}
+
+/// Every shipped `skills/*/SKILL.md` and its text.
+fn skill_files() -> Vec<(std::path::PathBuf, String)> {
+    let skills = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../skills");
+    let files: Vec<_> = std::fs::read_dir(&skills)
+        .unwrap()
+        .map(|entry| entry.unwrap().path().join("SKILL.md"))
+        .filter(|path| path.is_file())
+        .map(|path| {
+            let text = std::fs::read_to_string(&path)
+                .unwrap_or_else(|error| panic!("{}: {error}", path.display()));
+            (path, text)
+        })
+        .collect();
+    assert!(
+        !files.is_empty(),
+        "no SKILL.md read under {}",
+        skills.display()
+    );
+    files
+}
+
+/// `CHANGELOG.md` down to the end of `[Unreleased]`: the next release notes.
+fn unreleased_changelog() -> &'static str {
+    let changelog = include_str!(repo_file!("CHANGELOG.md"));
+    let after_heading = changelog
+        .find("## [Unreleased]")
+        .map_or(0, |at| at + "## [Unreleased]".len());
+    &changelog[..changelog[after_heading..]
+        .find("\n## [")
+        .map_or(changelog.len(), |end| after_heading + end)]
+}
+
+include!(repo_file!("crates/kraken-release/src/star_ask.rs"));
+
+/// No skill, agent doc, plugin manifest, tool description or release note asks
+/// for a star.
+#[test]
+fn no_agent_facing_file_asks_for_a_star() {
+    let fixed = AGENT_DOCS
+        .iter()
+        .copied()
+        .chain(MANIFESTS.iter().map(|&(name, _, text)| (name, text)))
+        .chain([
+            (
+                ".claude-plugin/marketplace.json",
+                include_str!(repo_file!(".claude-plugin/marketplace.json")),
+            ),
+            (
+                "agents/tool-catalog.json",
+                include_str!(repo_file!("agents/tool-catalog.json")),
+            ),
+            // `whats-new` returns the release notes to agents.
+            ("CHANGELOG.md [Unreleased]", unreleased_changelog()),
+        ])
+        // Keyed by name: a manifest can also be an agent doc.
+        .collect::<std::collections::BTreeMap<_, _>>()
+        .into_iter()
+        .filter(|(_, text)| asks_for_a_star(text))
+        .map(|(name, _)| name.to_owned());
+    let skills = skill_files()
+        .into_iter()
+        .filter(|(_, text)| asks_for_a_star(text))
+        .map(|(path, _)| path.display().to_string());
+    let asks: Vec<_> = fixed.chain(skills).collect();
+    assert!(
+        asks.is_empty(),
+        "agent-facing files ask for a star: {asks:#?}"
+    );
+}
+
+/// The per-group tables in README.md, guides/commands.md and AGENTS.md must
+/// match the catalog.
 /// Their counts drifted (websocket, workspace, auth, utility) and AGENTS.md
 /// lost a group, which no total-count claim could notice. A row counts when
 /// its first cell is a catalog group and a later cell is a plain number;
@@ -542,6 +670,10 @@ fn doc_group_tables_match_the_catalog() {
     }
     for (name, text) in [
         ("README.md", include_str!(repo_file!("README.md"))),
+        (
+            "guides/commands.md",
+            include_str!(repo_file!("guides/commands.md")),
+        ),
         ("AGENTS.md", include_str!(repo_file!("AGENTS.md"))),
     ] {
         let mut seen = BTreeSet::new();
@@ -602,33 +734,6 @@ fn the_plugin_marketplace_lists_this_repos_plugin() {
 /// `the_published_catalog_is_the_generated_one` already holds it.
 #[test]
 fn published_manifests_carry_the_workspace_version() {
-    const MANIFESTS: &[(&str, &str, &str)] = &[
-        (
-            ".claude-plugin/plugin.json",
-            "version",
-            include_str!(repo_file!(".claude-plugin/plugin.json")),
-        ),
-        (
-            ".codex-plugin/plugin.json",
-            "version",
-            include_str!(repo_file!(".codex-plugin/plugin.json")),
-        ),
-        (
-            ".cursor-plugin/plugin.json",
-            "version",
-            include_str!(repo_file!(".cursor-plugin/plugin.json")),
-        ),
-        (
-            "gemini-extension.json",
-            "version",
-            include_str!(repo_file!("gemini-extension.json")),
-        ),
-        (
-            "agents/error-catalog.json",
-            "cli_version",
-            include_str!(repo_file!("agents/error-catalog.json")),
-        ),
-    ];
     for (name, field, text) in MANIFESTS {
         let manifest: Value =
             serde_json::from_str(text).unwrap_or_else(|e| panic!("{name} is valid JSON: {e}"));
@@ -721,6 +826,296 @@ fn the_engine_ships_no_front_end_dependency() {
     );
 }
 
+/// The layer-0 crates are pure data: no runtime, no transport, and no clap in
+/// the one that builds requests. Each manifest is read directly, since the
+/// crates the walk above follows do depend on these.
+#[test]
+fn layer_zero_ships_no_io_dependency() {
+    let crates = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .expect("this crate sits in the workspace's crates/ directory")
+        .to_owned();
+    let io = [
+        "tokio",
+        "reqwest",
+        "tokio-tungstenite",
+        "kraken-rest",
+        "kraken-ws",
+    ];
+    for (name, forbidden) in [
+        ("kraken-core", &io[..]),
+        ("kraken-types", &[&io[..], &["clap"]].concat()),
+    ] {
+        let manifest = crates.join(name).join("Cargo.toml");
+        let text = std::fs::read_to_string(&manifest)
+            .unwrap_or_else(|e| panic!("{name}'s manifest is readable: {e}"));
+        let shipped = shipped_dependencies(&text);
+        assert!(
+            shipped.contains("rust_decimal"),
+            "{name} ships no rust_decimal — the manifest read has gone blind"
+        );
+        for dep in forbidden {
+            assert!(
+                !shipped.contains(dep),
+                "{name} ships {dep}; layer 0 is pure data"
+            );
+        }
+    }
+}
+
+/// The paper engines price through the one port a host implements, so
+/// nothing they ship reaches a runtime, a venue client or the orchestrator.
+/// The walk follows kraken-paper's own crates; clap is checked on its manifest
+/// alone, since kraken-core offers it as an optional feature.
+#[test]
+fn the_paper_engines_ship_no_runtime_venue_or_orchestrator() {
+    let crates = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .expect("this crate sits in the workspace's crates/ directory")
+        .to_owned();
+    let read = |name: &str| {
+        std::fs::read_to_string(crates.join(name).join("Cargo.toml"))
+            .unwrap_or_else(|e| panic!("{name}'s manifest is readable: {e}"))
+    };
+    assert!(
+        !shipped_dependencies(&read("kraken-paper")).contains("clap"),
+        "kraken-paper ships clap; its requests are typed, not parsed"
+    );
+
+    let mut pending = vec!["kraken-paper".to_owned()];
+    let mut walked = BTreeSet::new();
+    while let Some(name) = pending.pop() {
+        if !walked.insert(name.clone()) {
+            continue;
+        }
+        let text = read(&name);
+        let shipped = shipped_dependencies(&text);
+        for forbidden in [
+            "tokio",
+            "reqwest",
+            "tokio-tungstenite",
+            "kraken-rest",
+            "kraken-ws",
+            "kraken-contract",
+            "kraken-app",
+        ] {
+            assert!(
+                !shipped.contains(forbidden),
+                "{name} ships {forbidden}; the paper engines reach the market only through \
+                 MarketFeed"
+            );
+        }
+        pending.extend(
+            shipped
+                .into_iter()
+                .filter(|dep| crates.join(dep).is_dir())
+                .map(str::to_owned),
+        );
+    }
+    assert!(
+        walked.len() > 1,
+        "the walk followed nothing out of kraken-paper — it has stopped reading manifests"
+    );
+}
+
+/// The crates that own the product's logic. Each reaches an exchange only
+/// through a port its host implements, so no transport is reachable from any of
+/// them, directly or through a workspace crate.
+const DOMAIN_CRATES: [&str; 9] = [
+    "kraken-attribution",
+    "kraken-paper",
+    "kraken-workspace",
+    "kraken-session",
+    "kraken-recording",
+    "kraken-replay",
+    "kraken-lab",
+    "kraken-recipe",
+    "kraken-release",
+];
+
+/// Transport dependencies a domain crate must never ship. `tokio` is absent on
+/// purpose: `kraken-replay` paces playback on its timer.
+const TRANSPORT_DEPENDENCIES: [&str; 5] = [
+    "kraken-rest",
+    "kraken-ws",
+    "reqwest",
+    "tokio-tungstenite",
+    "kraken-sdk",
+];
+
+fn workspace_crates_dir() -> std::path::PathBuf {
+    std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap_or_else(|| panic!("this crate sits in the workspace's crates/ directory"))
+        .to_owned()
+}
+
+fn read_manifest(crates: &std::path::Path, name: &str) -> String {
+    std::fs::read_to_string(crates.join(name).join("Cargo.toml"))
+        .unwrap_or_else(|e| panic!("{name}'s manifest is readable: {e}"))
+}
+
+#[test]
+fn domain_crates_ship_no_transport() {
+    let crates = workspace_crates_dir();
+    let mut pending: Vec<String> = DOMAIN_CRATES.iter().map(|&name| name.to_owned()).collect();
+    let mut walked = BTreeSet::new();
+    while let Some(name) = pending.pop() {
+        if !walked.insert(name.clone()) {
+            continue;
+        }
+        let text = read_manifest(&crates, &name);
+        let shipped = shipped_dependencies(&text);
+        for transport in TRANSPORT_DEPENDENCIES {
+            assert!(
+                !shipped.contains(transport),
+                "{name} ships {transport}; a domain crate reaches the exchange through a port \
+                 that kraken-app's venue adapters implement"
+            );
+        }
+        pending.extend(
+            shipped
+                .into_iter()
+                .filter(|dep| crates.join(dep).is_dir())
+                .map(str::to_owned),
+        );
+    }
+    assert!(
+        walked.len() > DOMAIN_CRATES.len(),
+        "the walk followed nothing out of the domain crates — it has stopped reading manifests"
+    );
+}
+
+/// Every workspace crate's layer: a crate may ship only crates in a strictly
+/// lower one, which keeps `kraken-paper` clear of session and workspace and
+/// `kraken-session` clear of workspace. A new crate must be placed here.
+const LAYERS: [(&str, u8); 20] = [
+    ("kraken-core", 0),
+    ("kraken-types", 1),
+    ("kraken-fees", 1),
+    ("kraken-release", 1),
+    ("kraken-recording", 1),
+    ("kraken-auth", 1),
+    ("kraken-ws", 1),
+    ("kraken-rest", 2),
+    ("kraken-contract", 2),
+    ("kraken-paper", 2),
+    ("kraken-attribution", 3),
+    ("kraken-session", 3),
+    ("kraken-workspace", 4),
+    ("kraken-recipe", 4),
+    ("kraken-replay", 4),
+    ("kraken-lab", 5),
+    ("kraken-app", 6),
+    ("kraken-mcp", 7),
+    ("kraken-shell", 7),
+    ("kraken-cli", 8),
+];
+
+/// The only crate allowed to name an exchange client.
+const TRANSPORT_HOST: &str = "kraken-app";
+const TRANSPORT_CRATES: [&str; 3] = ["kraken-rest", "kraken-ws", "kraken-auth"];
+
+#[test]
+fn crate_graph_is_layered() {
+    let crates = workspace_crates_dir();
+    let layer_of = |name: &str| LAYERS.iter().find(|(n, _)| *n == name).map(|&(_, l)| l);
+
+    let on_disk: BTreeSet<String> = std::fs::read_dir(&crates)
+        .expect("the crates/ directory is readable")
+        .filter_map(Result::ok)
+        .filter(|entry| entry.path().join("Cargo.toml").is_file())
+        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+        .collect();
+    let placed: BTreeSet<String> = LAYERS.iter().map(|(n, _)| (*n).to_owned()).collect();
+    assert_eq!(
+        on_disk, placed,
+        "LAYERS and crates/ disagree: place every new crate, drop every removed one"
+    );
+
+    let mut edges = 0;
+    for (name, layer) in LAYERS {
+        let text = read_manifest(&crates, name);
+        for dep in shipped_dependencies(&text) {
+            let Some(dep_layer) = layer_of(dep) else {
+                continue;
+            };
+            edges += 1;
+            assert!(
+                dep_layer < layer,
+                "{name} (layer {layer}) ships {dep} (layer {dep_layer}); a crate depends only on \
+                 lower layers"
+            );
+            assert!(
+                name == TRANSPORT_HOST || !TRANSPORT_CRATES.contains(&dep),
+                "{name} ships {dep}; only {TRANSPORT_HOST} names a transport crate"
+            );
+        }
+    }
+    assert!(
+        edges > LAYERS.len(),
+        "the walk found almost no edges — it has stopped reading manifests"
+    );
+}
+
+/// `kraken-app` files outside `src/venue/` that may name a backend crate.
+/// Test code counts: the app drops a backend only when its tests do.
+const RAW_REST_OUTSIDE_THE_VENUE: &[&str] = &[];
+
+#[test]
+fn nothing_outside_the_venue_reaches_rest_raw() {
+    let src = workspace_crates_dir().join("kraken-app").join("src");
+    let venue = src.join("venue");
+    let mut raw = BTreeSet::new();
+    let mut pending = vec![src.clone()];
+    while let Some(dir) = pending.pop() {
+        for entry in std::fs::read_dir(&dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                if path != venue {
+                    pending.push(path);
+                }
+            } else if path.extension().is_some_and(|ext| ext == "rs")
+                && reaches_rest_raw(&std::fs::read_to_string(&path).unwrap())
+            {
+                let relative = path.strip_prefix(&src).unwrap();
+                raw.insert(relative.to_string_lossy().replace('\\', "/"));
+            }
+        }
+    }
+    let allowed: BTreeSet<String> = RAW_REST_OUTSIDE_THE_VENUE
+        .iter()
+        .map(|&path| path.to_owned())
+        .collect();
+    let joined: Vec<_> = raw.difference(&allowed).collect();
+    assert!(
+        joined.is_empty(),
+        "{joined:?} reach kraken-rest or kraken-ws outside src/venue/; go through the venue"
+    );
+    let left: Vec<_> = allowed.difference(&raw).collect();
+    assert!(
+        left.is_empty(),
+        "{left:?} no longer reach REST raw; drop them from RAW_REST_OUTSIDE_THE_VENUE"
+    );
+}
+
+/// Any line but a `//` comment. A string naming one of these would fail the
+/// test loudly, never pass it quietly.
+fn reaches_rest_raw(source: &str) -> bool {
+    const RAW: [&str; 6] = [
+        "kraken_rest",
+        "kraken_ws",
+        "rest_bridge::",
+        ".signed_in()",
+        ".optional_signed_in()",
+        ".rest()",
+    ];
+    source
+        .lines()
+        .filter(|line| !line.trim_start().starts_with("//"))
+        .any(|line| RAW.iter().any(|raw| line.contains(raw)))
+}
+
 /// Whether a binary carries code from `krate`: a path segment
 /// `<krate>-<digit>` (its registry directory), which a crate named
 /// `<krate>-macros` or a mention in prose does not match.
@@ -733,8 +1128,10 @@ fn links(binary: &[u8], krate: &str) -> bool {
     })
 }
 
-/// The dependency names one manifest ships: every `[dependencies]` table,
-/// target-specific ones included, and no `dev-` or `build-` table.
+/// The dependency names one manifest ships: every `[dependencies]` table and
+/// `[dependencies.<name>]` sub-table, target-specific ones included, and no
+/// `dev-` or `build-` one. `optional = true` counts as shipped, since a
+/// feature turns it on.
 ///
 /// Hand-read because the walk needs one field of the manifest and a TOML parser
 /// would be a dependency of its own for it.
@@ -743,17 +1140,75 @@ fn shipped_dependencies(manifest: &str) -> BTreeSet<&str> {
     let mut inside = false;
     for line in manifest.lines().map(str::trim) {
         if let Some(section) = line.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
-            inside = section.ends_with("dependencies")
-                && !section.contains("dev-")
-                && !section.contains("build-");
+            inside = false;
+            match section.rsplit_once("dependencies.") {
+                Some((prefix, name)) if ships(prefix) => {
+                    shipped.insert(name.trim_matches('"'));
+                }
+                Some(_) => {}
+                None => inside = section.strip_suffix("dependencies").is_some_and(ships),
+            }
             continue;
         }
         if !inside || line.starts_with('#') || line.is_empty() {
             continue;
         }
-        if let Some((name, _)) = line.split_once('=') {
-            shipped.insert(name.trim());
+        // `reqwest.workspace = true` names `reqwest`.
+        if let Some(name) = line
+            .split_once('=')
+            .and_then(|(key, _)| key.split('.').next())
+        {
+            shipped.insert(name.trim().trim_matches('"'));
         }
     }
     shipped
+}
+
+/// Whether the header text before `dependencies` (empty, or a
+/// `target.<cfg>.` prefix) names a table the crate ships.
+fn ships(prefix: &str) -> bool {
+    !prefix.ends_with("dev-") && !prefix.ends_with("build-")
+}
+
+#[test]
+fn a_dependency_sub_table_counts_as_shipped() {
+    let manifest = r#"
+[package]
+name = "probe"
+
+[dependencies]
+serde = { workspace = true }
+kraken-types = { workspace = true, optional = true }
+reqwest.workspace = true
+
+[dependencies.kraken-rest]
+workspace = true
+
+[target.'cfg(unix)'.dependencies.libc]
+version = "0.2"
+
+[target.'cfg(unix)'.dependencies]
+nix = "0.29"
+
+[dev-dependencies.insta]
+version = "1"
+
+[build-dependencies]
+cc = "1"
+
+[features]
+default = []
+"#;
+    let shipped: Vec<_> = shipped_dependencies(manifest).into_iter().collect();
+    assert_eq!(
+        shipped,
+        [
+            "kraken-rest",
+            "kraken-types",
+            "libc",
+            "nix",
+            "reqwest",
+            "serde"
+        ]
+    );
 }

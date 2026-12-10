@@ -20,6 +20,24 @@ pub enum AssetClass {
     Unrecognized(String),
 }
 
+/// The class a pair endpoint is scoped to. Currency pairs are each endpoint's
+/// default, and Kraken refuses `currency` by name there, so it has no variant.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PairClass {
+    TokenizedAsset,
+    Forex,
+}
+
+/// Which names a market-data reply keys its pairs and assets by
+/// (`assetVersion`). Absent, Kraken answers with its legacy codes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub enum AssetVersion {
+    /// `assetVersion=1`: display names (`DOGE/USD`, not `XDG/USD`).
+    #[serde(rename = "1")]
+    DisplayNames,
+}
+
 /// How a tokenized asset's balance is stated across a rebase.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -30,26 +48,7 @@ pub enum RebaseMultiplier {
     Base,
 }
 
-/// An order's execution model, as Kraken reports it. Wider than what the CLI
-/// can place: the exchange also reports types it creates itself.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "kebab-case")]
-pub enum OrderType {
-    Market,
-    Limit,
-    Iceberg,
-    StopLoss,
-    TakeProfit,
-    StopLossLimit,
-    TakeProfitLimit,
-    TrailingStop,
-    TrailingStopLimit,
-    SettlePosition,
-    StopLossProfit,
-    StopLossProfitLimit,
-    StopLossAndLimit,
-    LiquidatePosition,
-}
+pub use kraken_types::trade::ReportedOrderType as OrderType;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -108,6 +107,20 @@ pub enum OrderFlag {
     Viqc,
     Iceberg,
     TriggeredByAutomation,
+}
+
+/// The flags an order can be placed with; the last two only come back.
+impl From<kraken_types::trade::OFlag> for OrderFlag {
+    fn from(flag: kraken_types::trade::OFlag) -> Self {
+        use kraken_types::trade::OFlag;
+        match flag {
+            OFlag::Post => Self::Post,
+            OFlag::Fcib => Self::Fcib,
+            OFlag::Fciq => Self::Fciq,
+            OFlag::Nompp => Self::Nompp,
+            OFlag::Viqc => Self::Viqc,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]

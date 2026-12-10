@@ -124,8 +124,7 @@ impl ChannelData {
     /// fall back per [`OhlcData::event_ts`]). The choice of entry is this
     /// crate's convention, not a wire guarantee — defined once so every
     /// consumer that needs a single instant per frame agrees on it. Only the
-    /// four market channels stamp per-entry times; every other payload is
-    /// `None`.
+    /// four market channels are read; every other payload is `None`.
     pub fn event_ts(&self) -> Option<&str> {
         match self {
             Self::Ticker(entries) => entries.last().map(|t| t.timestamp.as_str()),
@@ -137,6 +136,22 @@ impl ChannelData {
             | Self::Balances(_)
             | Self::Level3(_)
             | Self::Status(_) => None,
+        }
+    }
+
+    /// Rewrite, on every entry, the stamp [`event_ts`](Self::event_ts) reads; a
+    /// payload it reads none from is left as it is.
+    pub fn rewrite_event_ts(&mut self, mut rewrite: impl FnMut(&mut String)) {
+        match self {
+            Self::Ticker(entries) => entries.iter_mut().for_each(|t| rewrite(&mut t.timestamp)),
+            Self::Trade(entries) => entries.iter_mut().for_each(|t| rewrite(&mut t.timestamp)),
+            Self::Book(entries) => entries.iter_mut().for_each(|b| rewrite(&mut b.timestamp)),
+            Self::Ohlc(entries) => entries.iter_mut().for_each(|c| rewrite(c.event_ts_mut())),
+            Self::Instrument(_)
+            | Self::Executions(_)
+            | Self::Balances(_)
+            | Self::Level3(_)
+            | Self::Status(_) => {}
         }
     }
 }
@@ -152,18 +167,38 @@ mod tests {
         *,
     };
     use crate::PriceType;
+    use rust_decimal::Decimal;
     use serde_json::Value;
 
     /// Decode `raw` and pin the round trip: the typed frame must re-serialize
-    /// to the captured wire value.
+    /// to the captured wire value. An `Unknown` token re-serializes as
+    /// `"unknown"`, so a pass also proves every token is known.
     fn round_trips(raw: &str) -> ChannelMessage {
         let msg = ChannelMessage::parse(raw).expect("frame decodes");
         assert_eq!(
             serde_json::to_value(&msg).unwrap(),
-            serde_json::from_str::<Value>(raw).unwrap(),
+            plain_digits(serde_json::from_str::<Value>(raw).unwrap()),
             "typed frame must re-serialize to the captured wire value"
         );
         msg
+    }
+
+    /// Kraken writes some numbers in exponent form (`1e-08`), which a typed
+    /// frame republishes as plain digits (`0.00000001`).
+    fn plain_digits(value: Value) -> Value {
+        match value {
+            Value::Number(number) if number.as_str().contains(['e', 'E']) => {
+                serde_json::to_value(number.as_str().parse::<Decimal>().unwrap()).unwrap()
+            }
+            Value::Array(items) => Value::Array(items.into_iter().map(plain_digits).collect()),
+            Value::Object(fields) => Value::Object(
+                fields
+                    .into_iter()
+                    .map(|(key, field)| (key, plain_digits(field)))
+                    .collect(),
+            ),
+            other => other,
+        }
     }
 
     #[test]
@@ -230,6 +265,48 @@ mod tests {
             panic!("expected Ohlc");
         };
         assert_eq!(data[0].timestamp, None);
+    }
+
+    fn candle(timestamp: Option<&str>) -> ChannelData {
+        let timestamp = timestamp.map_or(String::new(), |ts| format!(r#","timestamp":"{ts}""#));
+        let raw = format!(
+            r#"{{"channel":"ohlc","type":"update","data":[{{"symbol":"BTC/USD","open":1.0,
+            "high":1.0,"low":1.0,"close":1.0,"vwap":1.0,"trades":1,"volume":1.0,
+            "interval_begin":"BEGIN","interval":5{timestamp}}}]}}"#
+        );
+        ChannelMessage::parse(&raw).expect("candle decodes").body
+    }
+
+    #[test]
+    fn rewriting_a_candle_without_timestamp_moves_its_interval_begin() {
+        let mut body = candle(None);
+        body.rewrite_event_ts(|stamp| *stamp = "REWRITTEN".into());
+        assert_eq!(body.event_ts(), Some("REWRITTEN"));
+        let ChannelData::Ohlc(data) = body else {
+            panic!("expected Ohlc");
+        };
+        assert_eq!(data[0].timestamp, None, "no timestamp is invented");
+    }
+
+    #[test]
+    fn rewriting_a_candle_with_timestamp_keeps_its_interval_begin() {
+        let mut body = candle(Some("STAMP"));
+        body.rewrite_event_ts(|stamp| *stamp = "REWRITTEN".into());
+        assert_eq!(body.event_ts(), Some("REWRITTEN"));
+        let ChannelData::Ohlc(data) = body else {
+            panic!("expected Ohlc");
+        };
+        assert_eq!(data[0].interval_begin, "BEGIN");
+    }
+
+    #[test]
+    fn payloads_without_an_event_time_are_not_rewritten() {
+        let raw = r#"{"channel":"executions","type":"update","data":[
+            {"order_id":"O1","exec_type":"trade","timestamp":"T1"}],"sequence":1}"#;
+        let mut body = ChannelMessage::parse(raw).expect("frame decodes").body;
+        let before = body.clone();
+        body.rewrite_event_ts(|stamp| *stamp = "REWRITTEN".into());
+        assert_eq!(body, before);
     }
 
     #[test]
@@ -327,6 +404,82 @@ mod tests {
             panic!("expected Status");
         };
         assert_eq!(data[0].system, SystemStatus::Online);
+    }
+
+    /// A periodic status update captured from the public feed on 2026-11-19:
+    /// no `connection_id`, and a maintenance window in progress.
+    const LIVE_STATUS_UPDATE: &str = r#"{"channel":"status","type":"update","data":[{"version":"2.0.10","system":"online","api_version":"v2","upcoming_maintenance":[{"affected_services":["futures_ws"],"cancel_before_utc":"2026-11-19T10:55:00.000000Z","event_id":70,"expected_end_utc":"2027-03-01T23:59:00.000000Z","expected_start_utc":"2026-11-19T11:00:00.000000Z","order_submission":"blocked","phase":"final_warning_30s","recommended_action":"stop_new_orders","source_url":"https://stspg.io/38zlyxz4s1g6","time_to_start_s":0,"title":"Unified WebSocket API now available for Derivatives"}],"emergency":[]}]}"#;
+
+    #[test]
+    fn a_live_status_update_without_connection_id_round_trips() {
+        let ChannelData::Status(data) = round_trips(LIVE_STATUS_UPDATE).body else {
+            panic!("expected Status");
+        };
+        assert_eq!(data[0].connection_id, None);
+    }
+
+    /// "Update with maintenance status", as Kraken's status docs publish it.
+    #[test]
+    fn the_docs_maintenance_example_round_trips() {
+        let raw = r#"{"channel":"status","data":[{"api_version":"v2","connection_id":13834774380200032777,"system":"online","version":"2.0.0","upcoming_maintenance":[{"event_id":21,"title":"Scheduled Maintenance","expected_start_utc":"2025-08-12T02:00:00Z","expected_end_utc":"2025-08-12T03:00:00Z","time_to_start_s":1800,"phase":"approaching_30m","affected_services":["futures_ws","futures_trading"],"order_submission":"discouraged","recommended_action":"reduce_activity","cancel_before_utc":"2025-08-12T01:55:00Z","source_url":"https://stspg.io/mt18zxvtzz00"}],"emergency":[{"event_id":4821,"title":"Spot Connectivity Incident","incident_status":"identified","impact":"major","affected_services":["futures_ws"],"started_at_utc":"2025-08-12T00:14:30Z","next_steps":[{"applies_to":["futures_ws"],"type":"expected_restart","expected_at_utc":"2025-08-12T00:45:00Z"}],"source_url":"https://status.kraken.com/incidents/4821"}]}],"type":"update"}"#;
+        assert!(matches!(round_trips(raw).body, ChannelData::Status(_)));
+    }
+
+    /// The docs mark both timestamps nullable: null stays null on the way out.
+    #[test]
+    fn a_window_without_an_end_or_a_cancel_deadline_round_trips() {
+        let raw = LIVE_STATUS_UPDATE
+            .replace(r#""2026-11-19T10:55:00.000000Z""#, "null")
+            .replace(r#""2027-03-01T23:59:00.000000Z""#, "null");
+        assert!(matches!(round_trips(&raw).body, ChannelData::Status(_)));
+    }
+
+    #[test]
+    fn a_maintenance_field_outside_the_schema_rides_along() {
+        let raw =
+            LIVE_STATUS_UPDATE.replace(r#""event_id":70,"#, r#""event_id":70,"region":"eu","#);
+        assert!(matches!(round_trips(&raw).body, ChannelData::Status(_)));
+    }
+
+    /// Nested keys are required, the nullable ones too: drift fails loud.
+    #[test]
+    fn a_maintenance_entry_without_a_documented_field_fails_the_frame() {
+        for field in [
+            r#""phase":"final_warning_30s","#,
+            r#""expected_end_utc":"2027-03-01T23:59:00.000000Z","#,
+        ] {
+            let raw = LIVE_STATUS_UPDATE.replace(field, "");
+            assert!(ChannelMessage::parse(&raw).is_none(), "{field}");
+        }
+    }
+
+    #[test]
+    fn a_new_maintenance_phase_is_flagged_not_dropped() {
+        let raw = LIVE_STATUS_UPDATE.replace("final_warning_30s", "final_warning_10s");
+        let msg = ChannelMessage::parse(&raw).expect("an unknown token keeps the frame");
+        assert!(msg.body.has_unknown_vocabulary());
+    }
+
+    /// Each token on the emergency path, swapped for one Kraken may add later.
+    #[test]
+    fn a_new_emergency_token_is_flagged_not_dropped() {
+        let raw = LIVE_STATUS_UPDATE.replace(
+            r#""emergency":[]"#,
+            r#""emergency":[{"event_id":1,"title":"t","incident_status":"monitoring","impact":"major","affected_services":["spot_ws"],"started_at_utc":"2026-11-19T10:00:00Z","next_steps":[{"applies_to":["spot_rest"],"type":"expected_online","expected_at_utc":"2026-11-19T11:00:00Z"}],"source_url":""}]"#,
+        );
+        let known = ChannelMessage::parse(&raw).expect("a documented emergency decodes");
+        assert!(!known.body.has_unknown_vocabulary());
+        for (token, new) in [
+            (r#""monitoring""#, r#""resolved""#),
+            (r#""major""#, r#""severe""#),
+            (r#""spot_ws""#, r#""options_ws""#),
+            (r#""expected_online""#, r#""expected_degraded""#),
+            (r#""spot_rest""#, r#""spot_grpc""#),
+        ] {
+            let msg = ChannelMessage::parse(&raw.replace(token, new))
+                .expect("an unknown token keeps the frame");
+            assert!(msg.body.has_unknown_vocabulary(), "{new}");
+        }
     }
 
     #[test]

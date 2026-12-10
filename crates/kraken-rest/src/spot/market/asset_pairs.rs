@@ -1,7 +1,11 @@
 use crate::{
     Asset, Delivery, KeyedRows,
-    decimal::Wire,
-    spot::{Endpoint, Public, sealed::Sealed, vocabulary::AssetClass},
+    decimal::Number,
+    spot::{
+        Endpoint, Public,
+        sealed::Sealed,
+        vocabulary::{AssetClass, AssetVersion, PairClass},
+    },
 };
 use rust_decimal::Decimal;
 use serde::{Deserialize, Deserializer, Serialize, Serializer, ser::SerializeMap as _};
@@ -14,7 +18,10 @@ pub struct AssetPairsQuery {
     /// Comma-separated pairs; every pair of the class when absent.
     pub pair: Option<String>,
     pub info: Option<PairInfo>,
-    pub aclass: Option<AssetClass>,
+    pub aclass: Option<PairClass>,
+    pub execution_venue: Option<super::PairVenue>,
+    #[serde(rename = "assetVersion")]
+    pub asset_version: Option<AssetVersion>,
 }
 
 /// Which slice of each pair's details to return.
@@ -27,8 +34,8 @@ pub enum PairInfo {
     Margin,
 }
 
-/// Pair details under Kraken's wire keys (`XXBTZUSD`), published under
-/// modern `BASE/QUOTE` keys (`BTC/USD`).
+/// Pair details published under modern `BASE/QUOTE` keys (`BTC/USD`) or
+/// the venue-qualified wire key (`XBTUSD:BTNL`).
 #[derive(Debug, Clone, PartialEq, Default, Deserialize)]
 #[serde(transparent)]
 pub struct AssetPairs(KeyedRows<String, AssetPair>);
@@ -37,6 +44,13 @@ impl AssetPairs {
     /// Entries under their wire keys.
     pub fn iter(&self) -> impl Iterator<Item = (&str, &AssetPair)> {
         self.0.iter().map(|(key, pair)| (key.as_str(), pair))
+    }
+
+    /// Entries under the keys they publish under.
+    pub fn published(&self) -> impl Iterator<Item = (String, &AssetPair)> {
+        self.0
+            .iter()
+            .map(|(key, pair)| (pair.published_key(key), pair))
     }
 
     #[must_use]
@@ -53,16 +67,16 @@ impl AssetPairs {
 impl Serialize for AssetPairs {
     fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
         let mut map = s.serialize_map(Some(self.0.len()))?;
-        for (key, pair) in &self.0 {
-            map.serialize_entry(&pair.published_key(key), pair)?;
+        for (key, pair) in self.published() {
+            map.serialize_entry(&key, pair)?;
         }
         map.end()
     }
 }
 
 /// One pair. The legacy aliases (`altname`, `wsname`, `base`, `quote`, `lot`)
-/// are read but never published: the modern key states the pair's identity and
-/// the aliases would contradict it. Every field is optional because `info`
+/// are read but never published: the published key states the pair's identity
+/// and the aliases would contradict it. Every field is optional because `info`
 /// selects a subset.
 #[skip_serializing_none]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -105,12 +119,13 @@ pub struct AssetPair {
 }
 
 impl AssetPair {
-    /// An already-slashed key stays; a slashless one is rebuilt from the
-    /// pair's legacy codes when both are present.
-    fn published_key(&self, wire_key: &str) -> String {
+    /// Preserve slashed and venue-qualified keys. Rebuilding a qualified key
+    /// from its asset codes would collapse two markets with the same legs.
+    #[must_use]
+    pub fn published_key(&self, wire_key: &str) -> String {
         match (self.base.as_deref(), self.quote.as_deref()) {
             (Some(base), Some(quote))
-                if !wire_key.contains('/') && !base.is_empty() && !quote.is_empty() =>
+                if !wire_key.contains(['/', ':']) && !base.is_empty() && !quote.is_empty() =>
             {
                 format!("{}/{}", Asset::normalise(base), Asset::normalise(quote))
             }
@@ -130,7 +145,7 @@ pub struct FeeTier {
 /// On the wire a tier is the pair `[volume, fee_pct]`.
 impl<'de> Deserialize<'de> for FeeTier {
     fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-        let (Wire(volume), Wire(fee_pct)) = Deserialize::deserialize(d)?;
+        let (Number(volume), Number(fee_pct)) = Deserialize::deserialize(d)?;
         Ok(Self { volume, fee_pct })
     }
 }
@@ -181,6 +196,17 @@ mod tests {
         assert_eq!(
             pairs.iter().map(|(k, _)| k).collect::<Vec<_>>(),
             ["XETHZUSD", "XXBTZUSD"]
+        );
+    }
+
+    #[test]
+    fn markets_with_the_same_assets_keep_distinct_published_keys() {
+        let pairs: AssetPairs = decode_fixture("AssetPairs.execution-venues.json").unwrap();
+        let published = serde_json::to_value(&pairs).unwrap();
+        assert_eq!(published["BTC/USD"]["execution_venue"], "international");
+        assert_eq!(
+            published["XBTUSD:BTNL"]["execution_venue"],
+            "bitnomial_exchange"
         );
     }
 

@@ -24,8 +24,9 @@ pub(super) fn lock(path: &Path) -> Result<fs::File> {
 
 /// Writes a new temporary file, then renames it over `path`. The name is
 /// random and the file must not exist, so a leftover file or a symlink is
-/// never reused. On unix it is 0600 from creation.
-pub(super) fn write(path: &Path, data: &[u8]) -> Result<()> {
+/// never reused, and concurrent writers never publish each other's half-written
+/// data. On unix it is 0600 from creation.
+pub fn write(path: &Path, data: &[u8]) -> Result<()> {
     let suffix = getrandom::u64().map_err(Error::Random)?;
     let tmp_path = sibling(path, &format!(".{suffix:016x}.tmp"));
     let mut options = fs::OpenOptions::new();

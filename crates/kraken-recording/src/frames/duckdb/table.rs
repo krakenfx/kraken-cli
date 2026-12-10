@@ -292,18 +292,23 @@ pub(crate) fn read_decimal(
     column: &str,
 ) -> std::result::Result<Decimal, RowError> {
     let raw: String = row.get(column)?;
-    // DuckDB renders the column's full 18-digit scale ("13588.200000000000000000").
-    // Plain `from_str`, not `from_str_exact`: a wide integral part can push those
-    // trailing zeros past Decimal's 96-bit coefficient — the value fits, its
-    // rendering rounds. `normalize` then strips the scale padding: serde-float
-    // double-rounds an oversized scale-18 mantissa (13588.2 would re-serialize as
-    // 13588.199999999999), and wire Decimals arrive through f64, which carries no
-    // trailing zeros to preserve — so the normalized value is the written one.
-    raw.parse::<Decimal>().map(|d| d.normalize()).map_err(|_| {
+    // DuckDB pads to the column's 18 places; plain `from_str`, since that padding
+    // can overflow Decimal's coefficient.
+    raw.parse::<Decimal>().map(float_form).map_err(|_| {
         RowError::Damage(Error::Damaged(format!(
             "unreadable decimal '{raw}' in column {column}"
         )))
     })
+}
+
+/// The form Kraken writes a WS v2 number in, a float's: `61700.000` reads as
+/// `61700.0`, `0.10` as `0.1`.
+fn float_form(value: Decimal) -> Decimal {
+    let mut value = value.normalize();
+    if value.scale() == 0 {
+        value.rescale(1);
+    }
+    value
 }
 
 /// Run the spec's read query, decoding each row through `entry`.

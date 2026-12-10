@@ -1,7 +1,7 @@
 use crate::RestError;
 use reqwest::{
-    RequestBuilder, StatusCode,
-    header::{HeaderMap, HeaderName, HeaderValue},
+    RequestBuilder, Response, StatusCode,
+    header::{Entry, HeaderMap, HeaderName, HeaderValue},
 };
 use serde::Deserialize;
 use std::time::Duration;
@@ -47,8 +47,8 @@ impl Delivery {
         self == Self::Retryable
     }
 
-    /// A write whose failure leaves its outcome unknown is unconfirmed, not
-    /// failed: a 5xx proves nothing whatever its body names.
+    /// A write needs a state check whenever its failure leaves the outcome
+    /// unknown.
     fn settle<T>(
         self,
         sent: Result<Reply, RestError>,
@@ -64,7 +64,7 @@ impl Delivery {
             }
             Err(failure) => (failure, false),
         };
-        if self == Self::AtMostOnce && (server_error || failure.may_have_reached_venue()) {
+        if self == Self::AtMostOnce && failure.leaves_write_unconfirmed(server_error) {
             Err(RestError::Unconfirmed(Box::new(failure)))
         } else {
             Err(failure)
@@ -145,16 +145,30 @@ impl Reply {
     }
 }
 
-/// The timeouts, identity and TLS policy of every client.
-fn client_builder(options: &ClientOptions) -> Result<reqwest::ClientBuilder, RestError> {
+fn header_map<K: AsRef<str>, V: AsRef<str>>(
+    pairs: impl IntoIterator<Item = (K, V)>,
+) -> Result<HeaderMap, RestError> {
     let mut headers = HeaderMap::new();
-    for (name, value) in &options.identity.headers {
+    for (name, value) in pairs {
+        let (name, value) = (name.as_ref(), value.as_ref());
         let name = HeaderName::from_bytes(name.as_bytes())
             .map_err(|e| RestError::Encode(format!("Invalid {name} header: {e}")))?;
         let value = HeaderValue::from_str(value)
             .map_err(|e| RestError::Encode(format!("Invalid {name} header: {e}")))?;
         headers.insert(name, value);
     }
+    Ok(headers)
+}
+
+/// The timeouts, identity and TLS policy of every client.
+fn client_builder(options: &ClientOptions) -> Result<reqwest::ClientBuilder, RestError> {
+    let headers = header_map(
+        options
+            .identity
+            .headers
+            .iter()
+            .map(|pair| (&pair.0, &pair.1)),
+    )?;
     let builder = reqwest::Client::builder()
         .use_rustls_tls()
         .timeout(REQUEST_TIMEOUT)
@@ -174,6 +188,8 @@ fn client_builder(options: &ClientOptions) -> Result<reqwest::ClientBuilder, Res
 pub struct Transport {
     http: reqwest::Client,
     backoff: Duration,
+    /// Per handle, not per client: handles that share the pool send their own.
+    headers: HeaderMap,
 }
 
 impl Transport {
@@ -181,6 +197,21 @@ impl Transport {
         Ok(Self {
             http: client_builder(options)?.build()?,
             backoff: INITIAL_BACKOFF,
+            headers: HeaderMap::new(),
+        })
+    }
+
+    /// A handle on the same pool that sends `headers` with every request, in
+    /// place of this handle's own. An endpoint's own header of the same name
+    /// wins, so none can replace a signature or a content type; the client's
+    /// identity headers do not.
+    pub fn with_headers<K: AsRef<str>, V: AsRef<str>>(
+        &self,
+        headers: impl IntoIterator<Item = (K, V)>,
+    ) -> Result<Self, RestError> {
+        Ok(Self {
+            headers: header_map(headers)?,
+            ..self.clone()
         })
     }
 
@@ -191,6 +222,15 @@ impl Transport {
         Ok(client_builder(options)?
             .redirect(reqwest::redirect::Policy::none())
             .build()?)
+    }
+
+    /// For an endpoint this crate does not model, such as an upload: the same
+    /// TLS policy and identity under the caller's own `timeout`.
+    pub fn http_with_timeout(
+        options: &ClientOptions,
+        timeout: Duration,
+    ) -> Result<reqwest::Client, RestError> {
+        Ok(client_builder(options)?.timeout(timeout).build()?)
     }
 
     /// Gives up on a silent venue fast and retries at once. Real time, not a
@@ -205,6 +245,7 @@ impl Transport {
         Self {
             http,
             backoff: Duration::from_millis(1),
+            headers: HeaderMap::new(),
         }
     }
 
@@ -233,7 +274,7 @@ impl Transport {
     ) -> Result<Reply, RestError> {
         let mut attempt = 0;
         loop {
-            match next()?.send().await {
+            match self.transmit(next()?).await {
                 Ok(response)
                     if response.status().is_server_error()
                         && delivery.retries_server_errors()
@@ -268,6 +309,19 @@ impl Transport {
                 Err(err) => return Err(err.into()),
             }
         }
+    }
+
+    /// Sends one attempt, filling only the header slots the endpoint left
+    /// empty, the way the client's own default headers fill them.
+    async fn transmit(&self, request: RequestBuilder) -> Result<Response, reqwest::Error> {
+        let (client, request) = request.build_split();
+        let mut request = request?;
+        for (name, value) in &self.headers {
+            if let Entry::Vacant(slot) = request.headers_mut().entry(name) {
+                slot.insert(value.clone());
+            }
+        }
+        client.execute(request).await
     }
 }
 

@@ -18,7 +18,7 @@ use std::collections::BTreeMap;
 
 /// The catalog's own version. Bumped when an entry's shape changes, which is a
 /// breaking change for anything reading it.
-const SCHEMA_VERSION: &str = "2.0.0";
+const SCHEMA_VERSION: &str = "2.1.0";
 
 #[derive(Serialize)]
 pub struct Catalog {
@@ -62,6 +62,8 @@ struct Published<'a> {
     /// record` or `session start` as a subprocess validates its arguments
     /// against this the same way a tool call does.
     input_schema: &'a schemars::Schema,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    output_schema: Option<&'a serde_json::Map<String, serde_json::Value>>,
     /// One invocation an operator could paste.
     #[serde(skip_serializing_if = "Option::is_none")]
     example: Option<&'static str>,
@@ -94,6 +96,7 @@ impl Catalog {
                 paper_safe: entry.effect.is_paper_safe(),
                 effect: entry.effect,
                 input_schema: &entry.input_schema,
+                output_schema: entry.output_schema.as_ref(),
                 example: entry.example,
                 constraints: &entry.constraints,
                 why: entry.reach.why_not(),

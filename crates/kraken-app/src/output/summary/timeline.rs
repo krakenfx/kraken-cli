@@ -2,7 +2,7 @@
 
 use super::{Summarize, SummaryLine};
 use crate::session::{decision::Decision, timeline::event::EventPayload};
-use kraken_paper::{AccountEvent, PaperConfig, account::AccountRecord};
+use kraken_paper::spot::{AccountEvent, PaperConfig, account::AccountRecord};
 
 impl Summarize for EventPayload {
     fn summary(&self) -> String {
@@ -44,6 +44,10 @@ fn account_summary(record: &AccountRecord) -> String {
             .field("volume", order.volume)
             .field("price", order.price)
             .build(),
+        AccountEvent::OrderReservationReleased { order_id } => SummaryLine::default()
+            .field("event", "order_reservation_released")
+            .field("order", order_id)
+            .build(),
         AccountEvent::Command(entry) => SummaryLine::default()
             .field("event", "command")
             .field("name", &entry.name)
@@ -83,7 +87,7 @@ mod tests {
     use super::*;
     use crate::session::decision::DecisionKind;
     use kraken_core::ChannelMessage;
-    use kraken_paper::account::{Origin, RECORD_VERSION};
+    use kraken_paper::spot::account::Origin;
     use rust_decimal_macros::dec;
 
     #[test]
@@ -102,31 +106,29 @@ mod tests {
     fn account_payload_summary_names_the_event_and_its_identifiers() {
         // The riskiest human line: a fill must surface its ids, pair, and fee
         // without the reader opening the JSON render.
-        let mut state = kraken_paper::PaperState::default();
-        state.apply(
-            "2026-01-01T00:00:00Z".parse().unwrap(),
-            &AccountEvent::Initialized(PaperConfig {
-                balance: dec!(10_000.0),
-                currency: "USD".to_string(),
-                fee_rate: dec!(0.0026),
-                slippage_rate: dec!(0.0),
-            }),
-        );
+        let state = kraken_paper::spot::PaperState::from(PaperConfig {
+            balance: dec!(10_000.0),
+            currency: "USD".to_string(),
+            fees: kraken_paper::spot::FeeRates::DEFAULT,
+            slippage_rate: kraken_paper::spot::DEFAULT_SLIPPAGE_RATE,
+        });
         let trade = state
             .decide_market_order(
                 kraken_core::OrderSide::Buy,
-                "BTCUSD",
+                &"BTCUSD".parse().unwrap(),
                 dec!(0.1),
-                dec!(50_000.0),
-                dec!(49_900.0),
+                kraken_paper::Quote {
+                    ask: dec!(50_000.0),
+                    bid: dec!(49_900.0),
+                },
+                chrono::Utc::now(),
             )
             .unwrap();
-        let record = AccountRecord {
-            v: RECORD_VERSION,
-            ts: "2026-01-01T00:00:01Z".parse().unwrap(),
-            origin: Origin::Cli,
-            event: AccountEvent::OrderFilled { trade },
-        };
+        let record = AccountRecord::new(
+            "2026-01-01T00:00:01Z".parse().unwrap(),
+            Origin::Cli,
+            AccountEvent::OrderFilled { trade },
+        );
         let summary = EventPayload::Account(Box::new(record)).summary();
         for needle in [
             "event:order_filled",

@@ -58,6 +58,15 @@ pub(crate) trait ConnWriter: Send {
     async fn close(&mut self) -> Result<()>;
 }
 
+/// Close `writer` on teardown. A failed close is traced and the writer
+/// dropped — an abrupt TCP close — never propagated: the session is ending
+/// either way.
+pub(crate) async fn close_quietly(writer: &mut impl ConnWriter, peer: impl std::fmt::Display) {
+    if let Err(error) = writer.close().await {
+        tracing::debug!(%peer, %error, "close failed during teardown");
+    }
+}
+
 /// The read half of a live connection.
 pub(crate) trait ConnReader: Send {
     /// Await the next meaningful event, skipping ping/pong/binary frames.
@@ -80,7 +89,7 @@ pub(crate) struct TungsteniteTransport {
     skip_verify: bool,
     /// Extra handshake headers (client identity/telemetry), injected by the
     /// application — this crate carries no telemetry knowledge of its own.
-    headers: Vec<(String, String)>,
+    pub(crate) headers: Vec<(String, String)>,
 }
 
 impl TungsteniteTransport {
@@ -184,10 +193,9 @@ fn handshake_request(url: &str, extra: &[(String, String)]) -> Result<Request<()
 }
 
 /// A TLS connector that accepts any server certificate — the one implementation
-/// of the `--accept-invalid-certs` escape hatch, shared by the spot and futures
-/// WS stacks so the dangerous block exists exactly once. Warns once per
-/// process: a reconnect loop would otherwise flood stderr.
-pub fn dangerous_tls_connector() -> TlsConnector {
+/// of the `--accept-invalid-certs` escape hatch. Warns once per process: a
+/// reconnect loop would otherwise flood stderr.
+fn dangerous_tls_connector() -> TlsConnector {
     static TLS_WARN: std::sync::Once = std::sync::Once::new();
     TLS_WARN.call_once(|| {
         tracing::warn!("TLS certificate verification is disabled for WebSocket connections");

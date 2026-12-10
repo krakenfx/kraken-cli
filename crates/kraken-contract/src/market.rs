@@ -1,7 +1,8 @@
 //! `kraken market`.
 
-use crate::value_types::{AssetClass, GroupedDepth, Grouping};
+use crate::value_types::{AssetClass, BookLevels, GroupedDepth, Grouping, PairInfo, TimeOptions};
 use clap::Subcommand;
+use kraken_core::{OhlcInterval, PairVenue};
 
 /// Below one second, `--watch` degenerates into hammering the venue; clap
 /// rejects it at parse time.
@@ -56,12 +57,16 @@ pub struct Pairs {
     /// Comma-separated pairs to query.
     #[arg(long)]
     pub pair: Option<String>,
-    /// Info level: info, leverage, fees, margin.
+    /// Info level.
     #[arg(long)]
-    pub info: Option<String>,
+    pub info: Option<PairInfo>,
     /// Asset class filter.
     #[arg(long, alias = "aclass")]
     pub asset_class: Option<AssetClass>,
+    /// Execution venue to list. Use `bitnomial_exchange` for US retail margin
+    /// pairs. Kraken defaults to `international` when omitted.
+    #[arg(long)]
+    pub execution_venue: Option<PairVenue>,
 }
 
 #[derive(Debug, clap::Args, serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
@@ -71,7 +76,10 @@ pub struct Ticker {
     #[serde(default)]
     pub pairs: Vec<String>,
     /// Every tradable pair (currency + tokenized_asset; forex pairs are not
-    /// enumerable upstream and need explicit pairs).
+    /// enumerable upstream and need explicit pairs). A key ending in `:BTNL`
+    /// is a Bitnomial market with its own order book, priced apart from the
+    /// pair without the suffix; `pairs --execution-venue bitnomial_exchange`
+    /// lists them under display names (`BTC/USD:BTNL`).
     #[arg(long, conflicts_with = "pairs")]
     #[serde(default)]
     pub all: bool,
@@ -98,10 +106,10 @@ pub struct Ohlc {
     /// Candle interval in minutes (1, 5, 15, 30, 60, 240, 1440, 10080, 21600).
     #[arg(long, default_value = "60")]
     #[serde(default = "hourly_candles")]
-    pub interval: u32,
+    pub interval: OhlcInterval,
     /// Unix timestamp to fetch data since.
     #[arg(long)]
-    pub since: Option<String>,
+    pub since: Option<u64>,
     /// Asset class filter.
     #[arg(long)]
     pub asset_class: Option<AssetClass>,
@@ -111,10 +119,10 @@ pub struct Ohlc {
 pub struct Orderbook {
     /// Trading pair.
     pub pair: String,
-    /// Number of price levels (max 500).
+    /// Number of price levels (1 to 500).
     #[arg(long, default_value = "25")]
     #[serde(default = "book_levels")]
-    pub count: u32,
+    pub count: BookLevels,
     /// Asset class filter.
     #[arg(long)]
     pub asset_class: Option<AssetClass>,
@@ -136,6 +144,9 @@ pub struct OrderbookGrouped {
 
 #[derive(Debug, clap::Args, serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
 pub struct Trades {
+    #[command(flatten)]
+    #[serde(flatten)]
+    pub timestamps: TimeOptions,
     /// Trading pair.
     pub pair: String,
     /// Fetch trades since this timestamp.
@@ -152,6 +163,9 @@ pub struct Trades {
 
 #[derive(Debug, clap::Args, serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
 pub struct Spreads {
+    #[command(flatten)]
+    #[serde(flatten)]
+    pub timestamps: TimeOptions,
     /// Trading pair.
     pub pair: String,
     /// Fetch spreads since this timestamp.
@@ -163,13 +177,13 @@ pub struct Spreads {
 }
 
 /// The candle interval, in minutes, when the caller names none.
-fn hourly_candles() -> u32 {
-    60
+fn hourly_candles() -> OhlcInterval {
+    OhlcInterval::HOURLY
 }
 
 /// Book levels per side when the caller names none.
-fn book_levels() -> u32 {
-    25
+fn book_levels() -> BookLevels {
+    BookLevels::DEFAULT
 }
 
 /// Trades per page when the caller names none.

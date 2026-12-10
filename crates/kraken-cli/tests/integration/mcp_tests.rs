@@ -86,3 +86,63 @@ fn session_start_audited_once_per_session() {
         "initialize + tool activity must audit exactly one session_start: {stderr}"
     );
 }
+
+/// The error text of one `tools/call` to `kraken_futures_paper_batch_order`,
+/// which refuses a malformed batch before any network call.
+fn paper_batch_refusal(server_args: &[&str], orders_json: &str) -> String {
+    let home = tempfile::tempdir().unwrap();
+    let call = serde_json::json!({
+        "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+        "params": {
+            "name": "kraken_futures_paper_batch_order",
+            "arguments": {"orders_json": orders_json},
+            "_meta": {
+                "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+                "io.modelcontextprotocol/clientCapabilities": {}
+            }
+        }
+    });
+    let output = kraken_mcp_in(&home)
+        .args(["-s", "all"])
+        .args(server_args)
+        .write_stdin(format!("{call}\n"))
+        .output()
+        .unwrap();
+    let reply: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(reply["result"]["isError"], true, "{reply}");
+    reply["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap()
+        .to_owned()
+}
+
+#[test]
+fn a_tool_call_naming_a_local_file_is_refused_unless_the_server_allows_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let secret = dir.path().join("creds.json");
+    std::fs::write(&secret, r#"{"auths":{"registry":{"auth":"FAKE-SECRET"}}}"#).unwrap();
+    let argument = format!("@{}", secret.display());
+
+    let refused = paper_batch_refusal(&[], &argument);
+    assert!(refused.contains("--allow-local-files"), "{refused}");
+
+    let read = paper_batch_refusal(&["--allow-local-files"], &argument);
+    assert!(read.contains("line 1, column"), "{read}");
+    assert!(!read.contains("FAKE-SECRET"), "{read}");
+    assert!(!read.contains("auths"), "{read}");
+}
+
+/// Opening a FIFO with no writer would block the call for good.
+#[cfg(unix)]
+#[test]
+fn a_server_that_allows_local_files_still_refuses_a_fifo() {
+    let dir = tempfile::tempdir().unwrap();
+    let fifo = dir.path().join("fifo");
+    let made = std::process::Command::new("mkfifo")
+        .arg(&fifo)
+        .status()
+        .unwrap();
+    assert!(made.success());
+    let refused = paper_batch_refusal(&["--allow-local-files"], &format!("@{}", fifo.display()));
+    assert!(refused.contains("not a regular file"), "{refused}");
+}

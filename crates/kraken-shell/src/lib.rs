@@ -2,15 +2,20 @@
 //! the one-shot CLI uses, and dispatch it through the same engine — so a
 //! command cannot mean one thing typed and another at a prompt.
 
-use clap::{CommandFactory, FromArgMatches, parser::ValueSource};
+use history::{add_history, history_entry, history_file, load_history, save_history};
 use kraken_app::{
-    AppContext, dispatch,
+    AppContext, config, dispatch,
     errors::{KrakenError, Result},
+    output::{OutputFormat, render_error},
 };
+use prompt::scope_prompt;
 use rustyline::{DefaultEditor, error::ReadlineError};
-use std::path::PathBuf;
+use words::{ShellSyntaxError, shell_words};
 
 mod cli;
+mod history;
+mod prompt;
+mod words;
 pub use cli::main;
 
 /// Run the interactive shell session.
@@ -19,7 +24,7 @@ pub async fn run(ctx: &AppContext) -> Result<()> {
     let mut rl = DefaultEditor::new()
         .map_err(|e| KrakenError::Config(format!("Failed to initialize shell: {e}")))?;
 
-    let _ = rl.load_history(&history_path);
+    load_history(&mut rl, &history_path);
 
     println!("Kraken CLI interactive shell. Type 'help' or 'exit'.");
     println!();
@@ -48,42 +53,46 @@ pub async fn run(ctx: &AppContext) -> Result<()> {
                 if line.is_empty() {
                     continue;
                 }
-
-                let _ = rl.add_history_entry(line);
+                let words = match shell_words(line) {
+                    Ok(words) => words,
+                    // Kept out of the history too: an unparsed line cannot be redacted.
+                    Err(error) => {
+                        report_syntax_error(ctx.format, line, &error);
+                        continue;
+                    }
+                };
 
                 match line {
-                    "exit" | "quit" => break,
+                    "exit" | "quit" => {
+                        add_history(&mut rl, line);
+                        break;
+                    }
                     "help" => {
+                        add_history(&mut rl, line);
                         print_shell_help();
                         continue;
                     }
                     _ => {}
                 }
 
-                let args: Vec<String> = std::iter::once("kraken".to_string())
-                    .chain(shell_words(line))
-                    .collect();
+                let args = std::iter::once("kraken").chain(words.iter().map(String::as_str));
 
-                // Only an explicit per-line flag may override the shell's resolved scope.
-                let matches = match kraken_app::Cli::command().try_get_matches_from(&args) {
-                    Ok(m) => m,
-                    Err(e) => {
-                        eprintln!("{e}");
+                // Only a global the line typed overrides the shell's resolved
+                // value; an env var already shaped the shell at startup.
+                let (cli, line_flags) = match kraken_app::Cli::parse_line(args.clone()) {
+                    Ok(parsed) => parsed,
+                    // A refusal stays out of the history: which word clap would
+                    // have taken as a credential's value is unknown. `--help`
+                    // and `--version` are answers, not refusals.
+                    Err(error) => {
+                        if !error.use_stderr() {
+                            add_history(&mut rl, &history_entry(line, &words));
+                        }
+                        report_usage_error(ctx.format, args, &error);
                         continue;
                     }
                 };
-                // Which globals this line actually typed. clap merges flag and
-                // env into one value, so only `ValueSource` can tell them apart.
-                let line_flags = kraken_app::LineFlags {
-                    workspace: matches.value_source("workspace") == Some(ValueSource::CommandLine),
-                };
-                let cli = match kraken_app::Cli::from_arg_matches(&matches) {
-                    Ok(c) => c,
-                    Err(e) => {
-                        eprintln!("{e}");
-                        continue;
-                    }
-                };
+                add_history(&mut rl, &history_entry(line, &words));
 
                 if !logging_flag_notice_shown
                     && (cli.globals.connection.verbose
@@ -96,17 +105,19 @@ pub async fn run(ctx: &AppContext) -> Result<()> {
                     );
                     logging_flag_notice_shown = true;
                 }
-                // Inherit startup values while preserving one-shot validation and precedence.
-                let shell_ctx = match AppContext::from_cli_with_fallback(&cli, ctx, line_flags) {
-                    Ok(c) => c,
-                    Err(e) => {
-                        kraken_app::output::render_error(
-                            cli.globals.interactive.output.unwrap_or(ctx.format),
-                            &e,
-                        );
-                        continue;
-                    }
-                };
+                // Read per line: `auth login` or `auth switch` may have changed them.
+                let stored = config::stored_keys();
+                let shell_ctx =
+                    match AppContext::from_cli_with_fallback(&cli, ctx, line_flags, &stored) {
+                        Ok(c) => c,
+                        Err(e) => {
+                            kraken_app::output::render_error(
+                                cli.globals.interactive.output.unwrap_or(ctx.format),
+                                &e,
+                            );
+                            continue;
+                        }
+                    };
                 if let Some(command) = cli.command {
                     // Type-erased deliberately: the REPL dispatches lines, so
                     // this future and `dispatch`'s contain each other. Naming
@@ -130,20 +141,10 @@ pub async fn run(ctx: &AppContext) -> Result<()> {
         }
     }
 
-    if rl.save_history(&history_path).is_ok() {
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(&history_path, std::fs::Permissions::from_mode(0o600));
-        }
+    if let Err(e) = save_history(&mut rl, &history_path) {
+        eprintln!("note: the shell history was not saved: {e}");
     }
     Ok(())
-}
-
-fn history_file() -> Result<PathBuf> {
-    let dir = kraken_app::config::config_dir()?;
-    std::fs::create_dir_all(&dir)?;
-    Ok(dir.join("history"))
 }
 
 fn print_shell_help() {
@@ -161,91 +162,42 @@ fn print_shell_help() {
     );
 }
 
-/// Split a shell line into words, handling simple quoting.
-fn shell_words(line: &str) -> Vec<String> {
-    let mut words = Vec::new();
-    let mut current = String::new();
-    let mut in_single_quote = false;
-    let mut in_double_quote = false;
-    let mut escape_next = false;
-
-    for ch in line.chars() {
-        if escape_next {
-            current.push(ch);
-            escape_next = false;
-            continue;
+/// Under `-o json` a refused line still answers with one envelope on stdout,
+/// as a one-shot run does.
+fn report_syntax_error(session: OutputFormat, line: &str, error: &ShellSyntaxError) {
+    // The tokenizer refused the line, so a whitespace split is the best scan of it.
+    let args = std::iter::once("kraken").chain(line.split_whitespace());
+    match refusal_format(session, args) {
+        OutputFormat::Json => {
+            render_error(
+                OutputFormat::Json,
+                &KrakenError::Validation(error.to_string()),
+            );
         }
-
-        match ch {
-            '\\' if !in_single_quote => {
-                escape_next = true;
-            }
-            '\'' if !in_double_quote => {
-                in_single_quote = !in_single_quote;
-            }
-            '"' if !in_single_quote => {
-                in_double_quote = !in_double_quote;
-            }
-            ' ' | '\t' if !in_single_quote && !in_double_quote => {
-                if !current.is_empty() {
-                    words.push(std::mem::take(&mut current));
-                }
-            }
-            _ => {
-                current.push(ch);
-            }
-        }
-    }
-    if !current.is_empty() {
-        words.push(current);
-    }
-    words
-}
-
-/// The prompt says which account this shell trades: the scoped
-/// workspace and its mode, or the real account. A workspace whose contract
-/// cannot be read still shows its name — the first command will surface the
-/// real error.
-fn scope_prompt(ctx: &AppContext) -> String {
-    match ctx.workspace.as_deref() {
-        None => "kraken [live]> ".to_string(),
-        Some(name) => match kraken_app::active_manifest(ctx) {
-            Ok(Some(manifest)) => format!("kraken [{name}:{}]> ", manifest.mode),
-            _ => format!("kraken [{name}]> "),
-        },
+        OutputFormat::Table => eprintln!("error: {error}"),
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use clap::Parser as _;
+/// The line's own `-o` wins over the session's, as it does for an accepted
+/// line.
+fn refusal_format(
+    session: OutputFormat,
+    args: impl IntoIterator<Item = impl Into<std::ffi::OsString>>,
+) -> OutputFormat {
+    kraken_app::usage::requested_format(args.into_iter().map(Into::into)).unwrap_or(session)
+}
 
-    /// The prompt is the shell's always-on mode visibility — pinned.
-    #[test]
-    fn prompt_names_the_scope_and_mode() {
-        let cli = kraken_app::Cli::try_parse_from(["kraken"]).expect("bare invocation parses");
-        let ctx = AppContext::from_cli(&cli).expect("context resolves");
-        assert_eq!(scope_prompt(&ctx), "kraken [live]> ");
-
-        let scoped = ctx.rescope(Some("ghost".to_string()));
-        assert_eq!(
-            scope_prompt(&scoped),
-            "kraken [ghost]> ",
-            "an unreadable contract still names the scope"
-        );
-    }
-
-    #[test]
-    fn shell_words_quoted() {
-        assert_eq!(
-            shell_words("ticker \"XBT USD\" --verbose"),
-            vec!["ticker", "XBT USD", "--verbose"]
-        );
-    }
-
-    #[test]
-    fn shell_words_single_quoted() {
-        assert_eq!(shell_words("ticker 'XBT USD'"), vec!["ticker", "XBT USD"]);
+/// `--help` and `--version` print as text; a usage error is an envelope when
+/// the line asked for JSON, or the session did and the line names no format.
+fn report_usage_error(
+    format: OutputFormat,
+    args: impl IntoIterator<Item = impl Into<std::ffi::OsString>>,
+    error: &clap::Error,
+) {
+    if error.use_stderr() && refusal_format(format, args) == OutputFormat::Json {
+        let message = kraken_app::usage::message(error);
+        render_error(OutputFormat::Json, &KrakenError::Validation(message));
+    } else {
+        eprintln!("{error}");
     }
 }

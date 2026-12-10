@@ -3,6 +3,7 @@ name: kraken-playground
 version: 2.0.0
 description: "Paper-trading sandbox over workspace sessions: record live market data and agent decisions inside a session window, replay and score it later."
 metadata:
+  kraken_cli_version: "0.6.0"
   openclaw:
     category: "finance"
   requires:
@@ -10,6 +11,8 @@ metadata:
 ---
 
 # kraken-playground
+
+Once per session for each distinct `metadata.kraken_cli_version`, pass this skill's stamp to `kraken whats-new --skill-cli-version <version>` or to `kraken_whats_new` as `skill_cli_version`. If the option is unavailable, compare the stamp with `kraken --version` or MCP `serverInfo.version`.
 
 A session ties a market recorder and the workspace's paper account to one window. Live prices stream in and get recorded as the session's tape, paper orders fill against those prices on the shared account journal, and every decision is logged, so the window can be replayed and analyzed later. No real order is ever placed inside a paper workspace.
 
@@ -21,7 +24,13 @@ Use this skill for:
 
 ## The One-Command Demo
 
-`kraken playground` is the fastest way in: it creates (or reuses, never re-funding) a paper workspace named `playground` with 10,000 USD, prints how to watch it, and starts a recorded, self-stopping demo session:
+Initialize the `playground` workspace once with your chosen fee fraction. Subsequent runs reuse its balance and history. The demo starts a recorded, self-stopping session.
+
+```bash
+kraken paper init playground --capital 10000 --fee-rate "$PAPER_FEE_RATE"
+```
+
+Once setup succeeds, run the demo. Repeat this block for later sessions.
 
 ```bash
 kraken playground --symbols BTC/USD --for 1h 2>/dev/null &
@@ -38,7 +47,7 @@ The CLI has no scheduler and runs no strategy. It records, fills paper orders, a
 
 ## Start a Session
 
-Work inside a paper workspace (create one once with `kraken workspace create <name> --capital 10000 --mode paper`), then:
+Work inside a paper workspace (create one once with `kraken workspace create <name> --capital 10000 --mode paper --fee-rate "$PAPER_FEE_RATE"`), then:
 
 ```bash
 export KRAKEN_WORKSPACE=<name>

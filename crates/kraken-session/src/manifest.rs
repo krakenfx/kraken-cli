@@ -3,7 +3,8 @@
 //! Additive fields and serde defaults preserve minor-version compatibility.
 
 use super::{MANIFEST_VERSION, Result, SessionError, is_compatible};
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, SecondsFormat, Utc};
+use kraken_core::ChannelMessage;
 use kraken_recording::write_json_atomic;
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
@@ -100,7 +101,9 @@ pub enum RecordingBackend {
 pub struct PaperRef {
     /// Opening balance in [`currency`](PaperRef::currency).
     pub starting_balance: Decimal,
-    /// Quote currency of the opening balance (e.g. `"USD"`).
+    /// Quote currency of the opening balance (e.g. `"USD"`); a window anchors
+    /// its valuation at it.
+    #[serde(deserialize_with = "kraken_types::current_code")]
     pub currency: String,
 }
 
@@ -160,6 +163,24 @@ impl SessionSource {
             .unwrap_or(DateTime::<Utc>::MAX_UTC)
     }
 
+    /// Move a tape frame's event stamps onto the session clock in place, so a
+    /// re-recorded frame merges at its session instant. Returns how many
+    /// stamps did not parse and kept tape time.
+    pub fn restamp(&self, frame: &mut ChannelMessage) -> usize {
+        let mut kept = 0;
+        frame
+            .body
+            .rewrite_event_ts(|stamp| match stamp.parse::<DateTime<Utc>>() {
+                Ok(tape) => {
+                    *stamp = self
+                        .session_time(tape)
+                        .to_rfc3339_opts(SecondsFormat::Micros, true);
+                }
+                Err(_) => kept += 1,
+            });
+        kept
+    }
+
     /// Map a session wall instant onto the tape: `t₀ + (w − w₀)·speed`.
     pub fn tape_time(&self, session: DateTime<Utc>) -> DateTime<Utc> {
         let elapsed = (session - self.started_at)
@@ -184,6 +205,10 @@ pub struct SessionOutcome {
     pub final_value: Decimal,
     /// Profit/loss against the starting balance.
     pub pnl: Decimal,
+    /// Whether the venue confirmed the real-money ledger the window closed
+    /// on; `None` for a simulated ledger, which has nothing to confirm.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reconciled: Option<bool>,
 }
 
 fn default_manifest_version() -> String {
@@ -311,6 +336,7 @@ mod tests {
                 ended_at: "2026-07-02T10:30:00Z".parse().unwrap(),
                 final_value: dec!(10_250.5),
                 pnl: dec!(250.5),
+                reconciled: None,
             }),
             created_at: "2026-07-02T10:00:00Z".parse().unwrap(),
             label: Some("dca-robust-1-s1".to_string()),
@@ -440,6 +466,67 @@ mod tests {
             "2026-07-02T10:00:06Z".parse::<DateTime<Utc>>().unwrap()
         );
         assert_eq!(source.tape_time(session), tape);
+    }
+
+    fn ten_x_source() -> SessionSource {
+        SessionSource {
+            tape: "tape:jun-crash".to_string(),
+            speed: 10.0,
+            anchor: "2026-06-01T00:00:00Z".parse().unwrap(),
+            started_at: "2026-07-02T10:00:00Z".parse().unwrap(),
+            content_hash: None,
+        }
+    }
+
+    /// A candle one tape minute past the anchor, with an optional deprecated
+    /// `timestamp`.
+    fn candle(timestamp: Option<&str>) -> ChannelMessage {
+        let timestamp = timestamp.map_or(String::new(), |ts| format!(r#","timestamp":"{ts}""#));
+        ChannelMessage::parse(&format!(
+            r#"{{"channel":"ohlc","type":"update","data":[{{"symbol":"BTC/USD","open":1.0,
+            "high":1.0,"low":1.0,"close":1.0,"vwap":1.0,"trades":1,"volume":1.0,
+            "interval_begin":"2026-06-01T00:01:00.000000Z","interval":1{timestamp}}}]}}"#
+        ))
+        .expect("candle decodes")
+    }
+
+    /// Bug: a candle without the deprecated `timestamp` merges on
+    /// `interval_begin`, which restamp never rewrote, so a re-recorded candle
+    /// kept tape time and landed before the session window.
+    #[test]
+    fn restamp_moves_a_candle_without_timestamp_onto_the_session_clock() {
+        let mut frame = candle(None);
+        assert_eq!(ten_x_source().restamp(&mut frame), 0);
+        assert_eq!(frame.event_ts(), Some("2026-07-02T10:00:06.000000Z"));
+    }
+
+    #[test]
+    fn restamp_moves_a_candles_timestamp_and_keeps_its_interval_begin() {
+        let mut frame = candle(Some("2026-06-01T00:02:00.000000Z"));
+        assert_eq!(ten_x_source().restamp(&mut frame), 0);
+        assert_eq!(frame.event_ts(), Some("2026-07-02T10:00:12.000000Z"));
+        let kraken_core::ChannelData::Ohlc(data) = frame.body else {
+            panic!("expected Ohlc");
+        };
+        assert_eq!(data[0].interval_begin, "2026-06-01T00:01:00.000000Z");
+    }
+
+    #[test]
+    fn a_stamp_that_does_not_parse_keeps_tape_time_and_is_counted() {
+        let mut frame = ChannelMessage::parse(
+            r#"{"channel":"trade","type":"update","data":[
+                {"symbol":"BTC/USD","side":"buy","price":1.0,"qty":1.0,"ord_type":"market",
+                 "trade_id":1,"timestamp":"not-a-time"},
+                {"symbol":"BTC/USD","side":"buy","price":1.0,"qty":1.0,"ord_type":"market",
+                 "trade_id":2,"timestamp":"2026-06-01T00:01:00Z"}]}"#,
+        )
+        .expect("trade decodes");
+        assert_eq!(ten_x_source().restamp(&mut frame), 1);
+        let kraken_core::ChannelData::Trade(data) = frame.body else {
+            panic!("expected Trade");
+        };
+        assert_eq!(data[0].timestamp, "not-a-time");
+        assert_eq!(data[1].timestamp, "2026-07-02T10:00:06.000000Z");
     }
 
     #[test]

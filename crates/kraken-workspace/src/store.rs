@@ -19,12 +19,16 @@ pub fn journal_path(base: &Path, name: &WorkspaceName) -> PathBuf {
     workspace_dir(base, name).join(crate::manifest::JOURNAL_FILE)
 }
 
+pub(crate) fn ensure_available(base: &Path, name: &WorkspaceName) -> Result<()> {
+    if workspace_dir(base, name).exists() {
+        return Err(WorkspaceError::Exists(name.to_string()));
+    }
+    Ok(())
+}
+
 /// Writes a contract once, stamping storage-owned time and version.
 pub(crate) fn create(base: &Path, spec: &CreateSpec) -> Result<WorkspaceManifest> {
-    let dir = workspace_dir(base, &spec.name);
-    if dir.exists() {
-        return Err(WorkspaceError::Exists(spec.name.to_string()));
-    }
+    ensure_available(base, &spec.name)?;
     let manifest = WorkspaceManifest {
         workspace_version: WORKSPACE_VERSION.to_string(),
         // Workspace-unified versions make this the CLI version.
@@ -33,7 +37,7 @@ pub(crate) fn create(base: &Path, spec: &CreateSpec) -> Result<WorkspaceManifest
         capital: spec.capital,
         currency: spec.currency.clone(),
         mode: spec.mode,
-        fee_rate: spec.fee_rate,
+        fees: spec.fees,
         slippage_rate: spec.slippage_rate,
         allowed_pairs: spec.allowed_pairs.clone(),
         created_at: Utc::now(),
@@ -132,7 +136,7 @@ mod tests {
             capital: dec!(10000),
             currency: "USD".to_string(),
             mode: WorkspaceMode::Paper,
-            fee_rate: dec!(0.0026),
+            fees: kraken_paper::spot::FeeRates::DEFAULT,
             slippage_rate: dec!(0),
             allowed_pairs: None,
         }
@@ -143,7 +147,7 @@ mod tests {
         let base = tempfile::tempdir().expect("tempdir");
         let name: WorkspaceName = "ghost".parse().expect("valid name");
         let err = ensure_exists(base.path(), &name).expect_err("must refuse");
-        assert_eq!(err.category(), "validation");
+        assert_eq!(err.category(), kraken_core::ErrorCategory::Validation);
         assert!(
             err.to_string()
                 .contains("kraken workspace create ghost --capital"),
@@ -166,7 +170,7 @@ mod tests {
         std::fs::create_dir_all(workspace_dir(base.path(), &name)).expect("mkdir");
         std::fs::write(manifest_path(base.path(), &name), "not json").expect("write");
         let err = ensure_exists(base.path(), &name).expect_err("must refuse");
-        assert_eq!(err.category(), "parse");
+        assert_eq!(err.category(), kraken_core::ErrorCategory::Parse);
     }
 
     #[test]
@@ -179,7 +183,7 @@ mod tests {
         kraken_recording::write_json_atomic(&manifest_path(base.path(), &name), &raw)
             .expect("rewrite");
         let err = load(base.path(), &name).expect_err("must refuse");
-        assert_eq!(err.category(), "config");
+        assert_eq!(err.category(), kraken_core::ErrorCategory::Config);
     }
 
     #[test]
@@ -195,7 +199,7 @@ mod tests {
         )
         .expect("copy");
         let err = load(base.path(), &copied).expect_err("must refuse");
-        assert_eq!(err.category(), "parse");
+        assert_eq!(err.category(), kraken_core::ErrorCategory::Parse);
     }
 
     #[test]

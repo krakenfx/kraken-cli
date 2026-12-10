@@ -10,8 +10,8 @@ lab metric derives from — the marked equity curve and the fill ledger
 (`replay()` → `Replay`) — score a stopped session against them (`score()` →
 `Scorecard`), and judge that scorecard against a hypothesis frozen _before_ the
 run (`Criteria::evaluate` → `Verdict`). Valuation is against the session's own
-recorded market track via `mark::Table`, never live prices and never the stop
-anchor, so the same session folds to the same numbers forever.
+recorded market track via `kraken_replay::MarkTable`, never live prices and
+never the stop anchor, so the same session folds to the same numbers forever.
 
 ## Architecture
 
@@ -26,9 +26,9 @@ only through `Lab`.
 
 **Functional core — pure, deterministic, no I/O, no clock:**
 
-- `mark` — the rolling mark `Table` (`observe`, `to_prices`): a left fold with
-  per-symbol median robustness, so a timeline prefix always yields a curve
-  prefix.
+- the rolling mark table, `kraken_replay::MarkTable` (`observe`, `quotes_in`): a
+  left fold with per-symbol median robustness, so a timeline prefix always
+  yields a curve prefix.
 - `replay` — the curve fold: `replay()`, `Replay`, `Curve`, `Point`.
 - `score` — the honest scorecard: carries the explain-pnl anchor and waterfall
   **verbatim** (the can't-disagree contract) plus mechanical metrics (return,
@@ -67,28 +67,26 @@ domain types cross upward too:
 `SessionResult`/`OutcomeResult`/`Judged`,
 `SessionRef`/`SessionObservation`/`SessionStatus`/`NextState`, and `LabError`.
 The read models stay public for reuse (`replay()`/`Replay`/`Curve`/`Point`,
-`mark::Table`, `score()`) alongside `parse_window`, `sha256_file`, and
-`experiments_root`; the store and planner functions are `pub(crate)` behind the
-facade. The serde response structs are the command contract — clap-free by
-construction.
+`score()`) alongside `parse_window`, `sha256_file`, and `experiments_root`; the
+store and planner functions are `pub(crate)` behind the facade. The serde
+response structs are the command contract — clap-free by construction.
 
 ## Errors
 
 `LabError` — `NoEpoch`/`ExperimentNotFound`/`ExperimentExists`/`Spec` (→
 envelope `validation`), `Damaged` (a tampered or undecodable frozen spec; →
 `parse`), `Store` (→ `io`), and the transparent `Recording`/`Session`/`Replay`
-bridges over the lower crates' errors. `LabError::category()` mirrors the wire
-codes so a failed `compare` column can label itself; the binary's `errors`
-module owns the authoritative envelope mapping.
+bridges over the lower crates' errors. `LabError::category()` is the envelope
+category the binary publishes, taken from the lower crate for each bridge, so a
+failed `compare` column labels itself with the same code.
 
 ## Testing
 
 Fold determinism (byte-identical on a re-fold) and prefix/no-lookahead
-proptests; the mark table's median, latch, and canonicalization pins; the golden
-spec-hash pin (a serde drift breaks every seal on disk, and fails here first);
-the seal/`verify` round-trip and tamper/rename refusals; session discovery by
-experiment stamp; and `tests/*.rs` driving fixture sessions through the public
-API only.
+proptests; the golden spec-hash pin (a serde drift breaks every seal on disk,
+and fails here first); the seal/`verify` round-trip and tamper/rename refusals;
+session discovery by experiment stamp; and `tests/*.rs` driving fixture sessions
+through the public API only.
 
 ```text
 cargo test -p kraken-lab

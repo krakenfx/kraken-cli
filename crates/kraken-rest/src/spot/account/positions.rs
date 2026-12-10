@@ -66,7 +66,7 @@ pub struct Position {
     pub margin: Decimal,
     pub terms: String,
     /// The next rollover, as sent.
-    pub rollovertm: String,
+    pub rollovertm: UnixTime,
     pub misc: String,
     pub oflags: String,
     #[serde(default, with = "crate::decimal::number::option")]

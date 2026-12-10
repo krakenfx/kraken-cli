@@ -18,12 +18,13 @@ pub use cancel::{
     CancelAll, CancelAllOrdersAfter, CancelOrder, CancelOrderBatch, Cancelled, DeadManSwitch,
 };
 pub use edit_order::{EditOrder, OrderEdited};
-use serde::{Deserialize, Deserializer, Serialize, Serializer};
-use std::{fmt, str::FromStr};
+use serde::{Deserialize, Serialize, Serializer};
+use std::fmt;
 
 /// A price as Kraken accepts it on an order: absolute (`50000.5`), relative to
-/// the last trade (`+10`, `-5`, `#5` for either direction), or as a percentage
-/// of it (`2%`, `+1.5%`). Validated once, sent verbatim.
+/// the last trade (`+10`, `-5`), or as a percentage of it (`+1.5%`). Built only
+/// from a typed [`kraken_types::trade::Price`], so it is always one of those
+/// forms.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OrderPrice(String);
 
@@ -34,24 +35,9 @@ impl OrderPrice {
     }
 }
 
-/// Why a price string is not an order price.
-#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
-#[error("{0:?} is not a price: expected a decimal, optionally prefixed +, - or # and suffixed %")]
-pub struct InvalidPrice(String);
-
-impl FromStr for OrderPrice {
-    type Err = InvalidPrice;
-
-    fn from_str(raw: &str) -> Result<Self, Self::Err> {
-        let body = raw.strip_prefix(['+', '-', '#']).unwrap_or(raw);
-        let body = body.strip_suffix('%').unwrap_or(body);
-        let (whole, fraction) = body.split_once('.').unwrap_or((body, "0"));
-        let is_digits = |part: &str| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit());
-        if is_digits(whole) && is_digits(fraction) {
-            Ok(Self(raw.to_owned()))
-        } else {
-            Err(InvalidPrice(raw.to_owned()))
-        }
+impl From<kraken_types::trade::Price> for OrderPrice {
+    fn from(price: kraken_types::trade::Price) -> Self {
+        Self(price.to_rest_form())
     }
 }
 
@@ -64,14 +50,6 @@ impl fmt::Display for OrderPrice {
 impl Serialize for OrderPrice {
     fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
         s.serialize_str(&self.0)
-    }
-}
-
-impl<'de> Deserialize<'de> for OrderPrice {
-    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-        String::deserialize(d)?
-            .parse()
-            .map_err(serde::de::Error::custom)
     }
 }
 
@@ -103,6 +81,18 @@ pub enum PlacementTimeInForce {
     Fok,
 }
 
+impl From<kraken_types::trade::TimeInForce> for PlacementTimeInForce {
+    fn from(tif: kraken_types::trade::TimeInForce) -> Self {
+        use kraken_types::trade::TimeInForce;
+        match tif {
+            TimeInForce::Gtc => Self::Gtc,
+            TimeInForce::Ioc => Self::Ioc,
+            TimeInForce::Gtd => Self::Gtd,
+            TimeInForce::Fok => Self::Fok,
+        }
+    }
+}
+
 /// Self-trade prevention: which side of a crossing pair of own orders goes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -112,40 +102,46 @@ pub enum SelfTradePrevention {
     CancelBoth,
 }
 
+impl From<kraken_types::trade::StpType> for SelfTradePrevention {
+    fn from(stp: kraken_types::trade::StpType) -> Self {
+        use kraken_types::trade::StpType;
+        match stp {
+            StpType::CancelNewest => Self::CancelNewest,
+            StpType::CancelOldest => Self::CancelOldest,
+            StpType::CancelBoth => Self::CancelBoth,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use proptest::prelude::*;
+    use kraken_types::trade::{Price, PriceUnit};
+    use rust_decimal_macros::dec;
 
     #[test]
-    fn relative_and_percentage_prices_are_prices() {
-        for price in ["50000", "50000.5", "+10", "-5.5", "#5", "2%", "+1.5%"] {
-            assert!(price.parse::<OrderPrice>().is_ok(), "{price}");
-        }
-    }
-
-    #[test]
-    fn malformed_prices_are_refused() {
-        for price in ["", "+", "1e5", "1,5", "5%%", "abc", "1.", ".5", "++5"] {
-            assert!(price.parse::<OrderPrice>().is_err(), "{price}");
-        }
-    }
-
-    proptest! {
-        #[test]
-        fn a_valid_price_is_sent_verbatim(
-            sign in prop::sample::select(vec!["", "+", "-", "#"]),
-            whole in 0u64..10_000_000,
-            fraction in prop::option::of(0u32..100_000_000),
-            pct in any::<bool>(),
-        ) {
-            let raw = format!(
-                "{sign}{whole}{}{}",
-                fraction.map(|f| format!(".{f}")).unwrap_or_default(),
-                if pct { "%" } else { "" },
+    fn a_price_is_sent_in_its_rest_form() {
+        for (price, wire) in [
+            (Price::Absolute(dec!(50000.5)), "50000.5"),
+            (
+                Price::Offset {
+                    unit: PriceUnit::Quote,
+                    value: dec!(10),
+                },
+                "+10",
+            ),
+            (
+                Price::Offset {
+                    unit: PriceUnit::Percent,
+                    value: dec!(-1.5),
+                },
+                "-1.5%",
+            ),
+        ] {
+            assert_eq!(
+                serde_json::to_string(&OrderPrice::from(price)).unwrap(),
+                format!("{wire:?}")
             );
-            let price: OrderPrice = raw.parse().unwrap();
-            prop_assert_eq!(serde_json::to_string(&price).unwrap(), format!("{raw:?}"));
         }
     }
 }

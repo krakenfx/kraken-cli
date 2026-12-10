@@ -9,45 +9,11 @@ use std::{fmt, marker::PhantomData};
 pub struct Asset(String);
 
 impl Asset {
-    /// Maps Kraken's legacy X/Z-prefixed codes to their modern form. A table,
-    /// not a prefix strip: XRP, XLM and ZEC are modern codes that start with X
-    /// or Z.
+    /// Maps Kraken's legacy X/Z-prefixed codes to their modern form, with the
+    /// one table the CLI keeps in kraken-types.
     #[must_use]
     pub fn normalise(raw: &str) -> &str {
-        match raw {
-            "XXBT" | "XBT" => "BTC",
-            "XETC" => "ETC",
-            "XETH" => "ETH",
-            "XLTC" => "LTC",
-            "XMLN" => "MLN",
-            "XREP" => "REP",
-            "XXDG" => "XDG",
-            "XXLM" => "XLM",
-            "XXMR" => "XMR",
-            "XXRP" => "XRP",
-            "XZEC" => "ZEC",
-            "ZARS" => "ARS",
-            "ZAUD" => "AUD",
-            "ZCAD" => "CAD",
-            "ZCLP" => "CLP",
-            "ZCOP" => "COP",
-            "ZDKK" => "DKK",
-            "ZEUR" => "EUR",
-            "ZGBP" => "GBP",
-            "ZGEL" => "GEL",
-            "ZGHS" => "GHS",
-            "ZJPY" => "JPY",
-            "ZLKR" => "LKR",
-            "ZMXN" => "MXN",
-            "ZPLN" => "PLN",
-            "ZSEK" => "SEK",
-            "ZUGX" => "UGX",
-            "ZUSD" => "USD",
-            "ZVND" => "VND",
-            "ZXOF" => "XOF",
-            "KFEE" => "FEE",
-            other => other,
-        }
+        kraken_types::normalise_asset(raw)
     }
 
     #[must_use]
@@ -69,88 +35,6 @@ impl<'de> Deserialize<'de> for Asset {
 }
 
 impl fmt::Display for Asset {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(&self.0)
-    }
-}
-
-/// A trading pair as the caller spells it (`BTC/USD`, `XBTUSD`, `AAPLx/USD`).
-/// Kept verbatim: case carries meaning for tokenized assets.
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(transparent)]
-pub struct Pair(String);
-
-impl Pair {
-    #[must_use]
-    pub fn as_str(&self) -> &str {
-        &self.0
-    }
-}
-
-impl From<String> for Pair {
-    fn from(pair: String) -> Self {
-        Self(pair)
-    }
-}
-
-impl From<&str> for Pair {
-    fn from(pair: &str) -> Self {
-        Self(pair.to_owned())
-    }
-}
-
-impl From<Pair> for String {
-    fn from(pair: Pair) -> Self {
-        pair.0
-    }
-}
-
-impl fmt::Display for Pair {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(&self.0)
-    }
-}
-
-/// A Unix timestamp published as its wire token, `"1688667796.8802"`. Kraken
-/// sends seconds as a number with a fractional part; the published string is
-/// never an f64 re-encoding of a decimal the caller cannot see.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-#[serde(transparent)]
-pub struct UnixTime(String);
-
-impl UnixTime {
-    #[must_use]
-    pub fn as_str(&self) -> &str {
-        &self.0
-    }
-
-    /// Whole seconds and nanoseconds since the epoch, exact to the sent digits;
-    /// `None` for a token that is not a time.
-    #[must_use]
-    pub fn parts(&self) -> Option<(i64, u32)> {
-        use rust_decimal::prelude::ToPrimitive as _;
-        let seconds: rust_decimal::Decimal = self.0.parse().ok()?;
-        let nanos = (seconds.fract() * rust_decimal::Decimal::from(1_000_000_000)).to_u32()?;
-        Some((seconds.trunc().to_i64()?, nanos))
-    }
-}
-
-impl<'de> Deserialize<'de> for UnixTime {
-    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-        #[derive(Deserialize)]
-        #[serde(untagged)]
-        enum Wire {
-            Number(serde_json::Number),
-            Text(String),
-        }
-        Ok(Self(match Wire::deserialize(d)? {
-            Wire::Number(n) => n.to_string(),
-            Wire::Text(s) => s,
-        }))
-    }
-}
-
-impl fmt::Display for UnixTime {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(&self.0)
     }
@@ -472,12 +356,6 @@ mod tests {
     #[test]
     fn an_unknown_list_token_fails_the_decode() {
         assert!(serde_json::from_str::<CommaList<Flag>>(r#""post,nope""#).is_err());
-    }
-
-    #[test]
-    fn a_fractional_timestamp_keeps_its_wire_digits() {
-        let time: UnixTime = serde_json::from_str("1792499896.0352738").unwrap();
-        assert_eq!(time.as_str(), "1792499896.0352738");
     }
 
     proptest! {

@@ -5,12 +5,13 @@ use crate::{
     errors::Result,
     record::{RecordFormat, resolve_targets},
     sink::fanout::Fanout,
+    stream::StreamPlan,
 };
 use chrono::Utc;
 use itertools::Itertools;
 use kraken_contract::record::RecordCommand;
 use kraken_core::WsSubscription;
-use kraken_recording::{RecordingDeclaration, schema};
+use kraken_recording::{RecordingDeclaration, TapeBackend, TapeRef, schema};
 use std::path::{Path, PathBuf};
 
 /// Plan what record captures: market-data channels only. Any channel the
@@ -27,10 +28,10 @@ fn plan(cmd: &RecordCommand) -> Result<Vec<WsSubscription>> {
 /// the durable [`Sink`](kraken_recording::Sink) backend. The same `plan → build
 /// sink → stream` flow `streamd` takes — record only swaps the stdout sink for
 /// a persisting one, routing lifecycle diagnostics to stderr so stdout stays
-/// clean. Socket drops are retried by the engine indefinitely (paced backoff) —
-/// the session ends on shutdown, a fatal sink error, or every subscription
-/// being rejected; the result folds that with the sink's finalize
-/// (stamp/checkpoint) outcome.
+/// clean. Socket drops are retried by the engine on a paced backoff — the
+/// session ends on shutdown, a fatal sink error, every subscription being
+/// rejected, or a spent reconnect budget; the result folds that with the sink's
+/// finalize (stamp/checkpoint) outcome.
 pub(crate) async fn execute(cmd: &RecordCommand, ctx: &AppContext) -> Result<()> {
     // Derive the tape metadata from the planned subscriptions, then stream them.
     let ws_subscriptions = plan(cmd)?;
@@ -62,6 +63,17 @@ pub(crate) async fn execute(cmd: &RecordCommand, ctx: &AppContext) -> Result<()>
     // `stream::run` driver into the fan-out, which persists to each durable
     // backend and best-effort echoes to stdout.
     let plan = resolve_targets(&cmd.to);
+    // Probed before the sinks open, since opening creates the requested files.
+    let requested: Vec<TapeBackend> = plan
+        .durables
+        .iter()
+        .copied()
+        .map(TapeBackend::from)
+        .collect();
+    let skipped = left_behind(
+        &kraken_recording::backends_at_rest(&base, &tape_id),
+        &requested,
+    );
     let tapes: Vec<PathBuf> = plan
         .durables
         .iter()
@@ -71,6 +83,10 @@ pub(crate) async fn execute(cmd: &RecordCommand, ctx: &AppContext) -> Result<()>
         kraken_recording::resolve(&base, &tape_id, backend.extension())
     })?;
 
+    if !skipped.is_empty() {
+        eprintln!("{}", left_behind_line(&tape_id, &skipped));
+    }
+
     // Every sink is open now (locks acquired, schemas ensured), so announce capture
     // start on stderr — one line per durable backend — before the socket opens.
     // It never prints for a run that failed to open; stdout stays reserved for
@@ -79,7 +95,11 @@ pub(crate) async fn execute(cmd: &RecordCommand, ctx: &AppContext) -> Result<()>
         eprintln!("{}", started_line(path, &meta, *backend));
     }
 
-    let result = crate::stream::run(ws_subscriptions, None, None, fanout, None, ctx).await;
+    let plan = StreamPlan {
+        subscriptions: ws_subscriptions,
+        ..StreamPlan::default()
+    };
+    let result = crate::stream::run(plan, fanout, ctx).await;
 
     // Only a session that actually finalized gets the summary: a failed session's
     // stderr must read started → error, not started → summary, or a wrapper
@@ -96,6 +116,32 @@ pub(crate) async fn execute(cmd: &RecordCommand, ctx: &AppContext) -> Result<()>
     }
 
     result
+}
+
+/// The backends at rest that an append leaves at their last window. Only a run
+/// that extends a backend the tape already has is an append.
+fn left_behind(at_rest: &[TapeBackend], requested: &[TapeBackend]) -> Vec<TapeBackend> {
+    if !at_rest.iter().any(|backend| requested.contains(backend)) {
+        return Vec::new();
+    }
+    at_rest
+        .iter()
+        .copied()
+        .filter(|backend| !requested.contains(backend))
+        .collect()
+}
+
+/// A `record` notice for stderr naming the backends this append leaves behind.
+fn left_behind_line(tape_id: &str, backends: &[TapeBackend]) -> String {
+    serde_json::json!({
+        "event": "record",
+        "type": "backends_left_behind",
+        "ts": Utc::now(),
+        "ref": TapeRef::Recording { name: tape_id.to_owned() }.to_string(),
+        "backends": backends,
+        "hint": "add them to --to to keep the tape's backends in step",
+    })
+    .to_string()
 }
 
 /// A one-line `record` notice for stderr announcing capture has begun — emitted
@@ -177,6 +223,66 @@ mod tests {
             &[SubscribableChannel::Trade, SubscribableChannel::Trade],
         ));
         assert_eq!(subs.len(), 1);
+    }
+
+    const BOTH: [TapeBackend; 2] = [TapeBackend::Jsonl, TapeBackend::Duckdb];
+
+    #[test]
+    fn an_append_to_one_backend_leaves_the_other_behind() {
+        assert_eq!(
+            left_behind(&BOTH, &[TapeBackend::Jsonl]),
+            [TapeBackend::Duckdb]
+        );
+    }
+
+    #[test]
+    fn an_append_to_every_backend_leaves_none_behind() {
+        assert!(left_behind(&BOTH, &BOTH).is_empty());
+    }
+
+    /// A fresh tape, a stdout-only run, and re-recording a DuckDB-only tape to
+    /// JSONL as replay asks all start backends rather than append to one.
+    #[test]
+    fn a_run_that_extends_no_existing_backend_is_not_an_append() {
+        assert!(left_behind(&[], &[TapeBackend::Jsonl]).is_empty());
+        assert!(left_behind(&BOTH, &[]).is_empty());
+        assert!(left_behind(&[TapeBackend::Duckdb], &[TapeBackend::Jsonl]).is_empty());
+    }
+
+    /// The probe and the decision together, on a tape recorded to both
+    /// backends.
+    #[cfg(feature = "record-duckdb")]
+    #[test]
+    fn appending_jsonl_to_a_two_backend_tape_leaves_duckdb_behind() {
+        let base = tempfile::tempdir().unwrap();
+        let jsonl = kraken_recording::resolve(base.path(), "ds", "jsonl");
+        std::fs::create_dir_all(jsonl.parent().unwrap()).unwrap();
+        std::fs::write(&jsonl, "frame\n").unwrap();
+        let meta = RecordingDeclaration {
+            source: schema::SOURCE.to_string(),
+            symbols: vec!["BTC/USD".into()],
+            channels: vec!["ticker".into()],
+            window_start: "2026-01-01T00:00:00Z".parse().unwrap(),
+            cli_version: "test".into(),
+        };
+        let duckdb = kraken_recording::resolve(base.path(), "ds", "duckdb");
+        drop(kraken_recording::DuckdbSink::open(&duckdb, &meta).unwrap());
+
+        let at_rest = kraken_recording::backends_at_rest(base.path(), "ds");
+        assert_eq!(
+            left_behind(&at_rest, &[TapeBackend::Jsonl]),
+            [TapeBackend::Duckdb]
+        );
+    }
+
+    #[test]
+    fn left_behind_line_names_the_tape_and_the_backends() {
+        let line = left_behind_line("ds", &[TapeBackend::Duckdb]);
+        let v: serde_json::Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(v["event"], "record");
+        assert_eq!(v["type"], "backends_left_behind");
+        assert_eq!(v["ref"], "tape:ds");
+        assert_eq!(v["backends"], serde_json::json!(["duckdb"]));
     }
 
     #[test]

@@ -1,6 +1,6 @@
 {
-  "schema_version": "1.1.0",
-  "cli_version": "0.5.1",
+  "schema_version": "1.2.0",
+  "cli_version": "0.6.0",
   "description": "Error categories emitted by kraken-cli. Agents should route on the error field, not message strings.",
   "usage_errors": {
     "exit_code": 2,
@@ -10,11 +10,13 @@
   "envelope_format": {
     "fields": {
       "error": "Error category string (matches a category below)",
-      "message": "Human-readable error detail (not stable, do not parse)"
+      "message": "Human-readable error detail (not stable, do not parse)",
+      "verify_first": "Present and true when a write may have executed. It can occur on any category and wins over retryable: check the state before any retry.",
+      "code": "Present when the failure has a stable code. For non_ecp, stop and show the message to the user. For margin_pool_unavailable, wait and retry the same order. For other recognized codes, follow the matching instructions in the kraken-error-recovery skill and use the returned facts to correct the request or account condition."
     },
     "extended_fields": {
-      "applies_to": "rate_limit",
-      "suggestion": "Actionable guidance: tier limits, per-endpoint costs, recommended alternatives",
+      "applies_to": "rate_limit and transient api read errors",
+      "suggestion": "Guidance on rate limits or how to back off before repeating a read",
       "retryable": "Boolean indicating the agent may retry after adjusting behavior",
       "docs_url": "Link to the relevant Kraken rate limit documentation page"
     },
@@ -34,9 +36,9 @@
       "refusal": "Which gate refused: allocation_budget, over_allocated, or unverified",
       "workspace": "The live workspace that refused",
       "funding": "allocation_budget only: the asset the order spends (a pair leg)",
-      "available": "allocation_budget only: ledger balance free of reservations, decimal string",
+      "available": "allocation_budget only: ledger balance free of reservations, decimal string; for an exit, it includes what open orders have filled or can still acquire",
       "required": "allocation_budget only: what the order needs, decimal string",
-      "reconciled": "allocation_budget only: false means available may be stale",
+      "reconciled": "allocation_budget only: false means available may be stale, unless the order is an exit",
       "backing": "over_allocated/unverified only: the allocation set against the real balance"
     },
     "example_refusal": {
@@ -48,6 +50,27 @@
       "required": "4",
       "reconciled": true,
       "message": "Validation error: Insufficient USD in live workspace 'prod': available 3.4844, required 4. The workspace spends only its own allocation ledger; reduce the order or cancel resting orders to free reserves."
+    },
+    "code_fields": {
+      "applies_to": "envelopes of failures that an agent can act on",
+      "code": "The stable code: order_below_minimum (api: the volume is under the pair's ordermin, or the cost is under its costmin), spend_below_minimum (validation when the fee-inclusive budget buys less than the minimum volume or cost), trailing_offset_sign (validation: a trailing stop's offset starts with - or is an absolute price; send the distance from the market price with +, for example +5%), margin_pool_unavailable (api: Kraken's margin pool has no funds now; the account is not the cause), insufficient_margin (api: the account's margin does not cover the order), non_ecp (api: account eligibility restricts this market to reducing positions. Stop and show the message to the user. Do not retry the order or change its pair. Eligible US retail clients can unlock margin in Kraken Pro and choose a listed :BTNL pair once approved.)",
+      "pair": "The requested pair for order_below_minimum and spend_below_minimum",
+      "ordermin": "Minimum base volume for order_below_minimum and spend_below_minimum, decimal string",
+      "costmin": "Minimum quote cost for order_below_minimum and spend_below_minimum, decimal string when listed",
+      "lot_decimals": "Maximum volume decimals for order_below_minimum and spend_below_minimum",
+      "required": "insufficient_margin only: the margin the order needs, the order cost divided by the leverage, decimal string",
+      "available": "insufficient_margin only: the account's free margin for orders (free_margin_original, else free_margin, as trade-balance names them), decimal string",
+      "asset": "insufficient_margin only: the asset of required and available, the pair's quote asset",
+      "note": "order_below_minimum and insufficient_margin: order buy and order sell add the fact fields. They are absent when the CLI could not read or compute them (a viqc order, a volume of 0 that closes a margin position, or an order type other than market or an absolute-price limit), and on every other order command; the code is still present. trailing_offset_sign has no fact fields and comes from order buy, order sell and order batch. Both order buy --spend and fees --spend return spend_below_minimum with pair, ordermin and lot_decimals. They include costmin when the pair lists it."
+    },
+    "example_code": {
+      "error": "api",
+      "message": "EGeneral:Invalid arguments:volume minimum not met",
+      "code": "order_below_minimum",
+      "pair": "BTCUSD",
+      "ordermin": "0.00006",
+      "costmin": "0.5",
+      "lot_decimals": 8
     }
   },
   "categories": [
@@ -55,12 +78,17 @@
       "category": "api",
       "description": "Kraken API returned an application-level error (insufficient funds, unknown pair, order minimum not met).",
       "retryable": false,
-      "agent_action": "Log the error. Fix request parameters. Do not retry the same request.",
-      "backoff_strategy": null,
+      "agent_action": "Read `verify_first`. When true, Kraken may have executed the write. Check its state as the `network` entry describes before sending it again. When a read carries `retryable: true`, retry with increasing backoff as suggested. Otherwise Kraken refused the request. For `non_ecp`, stop and show the message to the user. Do not retry the order or change its pair. For `margin_pool_unavailable`, wait and send the same order again later. For other recognized codes, use the facts beside the code (see code_fields) and follow its section in the kraken-error-recovery skill. Fix the request or the underlying account condition as that code requires before resubmitting. For an unclassified refusal, log the error and correct the request parameters. Do not send the same request again.",
+      "backoff_strategy": {
+        "type": "agent_controlled",
+        "note": "The default retryable value is false. When a read's envelope sets retryable to true, follow its suggestion and increase the delay on successive failures."
+      },
       "common_causes": [
         "Insufficient funds",
         "Unknown trading pair",
-        "Order volume below minimum"
+        "Order volume below minimum",
+        "A temporary service or internal error on a read (retryable)",
+        "Deadline elapsed or an internal error on a write (verify_first)"
       ],
       "example_envelope": {
         "error": "api",
@@ -71,7 +99,7 @@
       "category": "auth",
       "description": "Authentication failed. API key invalid, expired, or lacks permissions.",
       "retryable": false,
-      "agent_action": "Re-authenticate. Verify KRAKEN_API_KEY and KRAKEN_API_SECRET.",
+      "agent_action": "Re-authenticate. Verify KRAKEN_API_KEY and KRAKEN_API_SECRET. If the message contains \"Futures API key\", the Spot key works: verify KRAKEN_FUTURES_API_KEY and KRAKEN_FUTURES_API_SECRET. With `\"verify_first\": true`, an order or cancel may have executed: check its state before any retry.",
       "backoff_strategy": null,
       "common_causes": [
         "Invalid API key",
@@ -90,7 +118,7 @@
       "category": "network",
       "description": "Network-level failure. The request could not reach the Kraken API, or it may have reached it and no usable answer came back.",
       "retryable": true,
-      "agent_action": "Read `verify_first`. Without it, nothing was sent or the call was a read: retry with exponential backoff and check connectivity. With `\"verify_first\": true`, an order, cancel, withdrawal, transfer or Earn move may already have executed, and the CLI does not resend it: check its state first. Spot orders: `kraken open-orders` and `kraken closed-orders` (match on `--cl-ord-id` or `--userref`), then `kraken trades-history` (match on the `ordertxid` from `kraken closed-orders`). Futures orders: `kraken futures open-orders`, `kraken futures fills`, `kraken futures history-orders`. Withdrawals and transfers: `kraken withdrawal status`, `kraken ledgers`, `kraken futures transfers`. Earn allocations: compare `amount_allocated.total.native` and `amount_allocated.pending.native` for the same `strategy_id` in `kraken earn allocations` with the values recorded before the call (a missing `pending`, or a strategy that is not listed, counts as zero), and check `kraken ledgers`; `kraken earn allocate-status` and `kraken earn deallocate-status` only say whether a known move is still pending. Send it again only if it is absent everywhere. The message prose restates the verdict ('verify its state before retrying') for older parsers.",
+      "agent_action": "Read `verify_first`. Without it, nothing was sent or the call was a read: retry with exponential backoff and check connectivity. With `\"verify_first\": true`, an order, cancel, withdrawal, transfer or Earn move may already have executed, and the CLI does not resend it: check its state first. Spot orders: wait 2 seconds, then `kraken open-orders` and `kraken closed-orders` matched on the `--cl-ord-id` you sent. A found order reached the exchange: its `status` and `volume_executed` say what it did (`--trades` adds its fill IDs), and one canceled or expired with nothing executed may be placed again with a new `--cl-ord-id`. An order sent without a `--cl-ord-id` (a live workspace refuses one) cannot be told apart from older orders: do not resend it; stop and ask a human to check the real account. For a Spot cancel by exchange order ID, check its `status` with `kraken query-orders <TXID>`. For a client order ID, use both `kraken open-orders` and `kraken closed-orders` with `--cl-ord-id <ID>`. For a numeric userref, use both with `--userref <N>` and check every matching order's `status`. Spot amends: `kraken query-orders <TXID>` shows whether the fields the amend set took. Futures orders: `kraken futures open-orders`, `kraken futures positions`, `kraken futures fills`, `kraken futures history-orders`. Withdrawals and transfers: `kraken withdrawal status`, `kraken ledgers`, `kraken futures transfers`. Earn allocations: compare `amount_allocated.total.native` and `amount_allocated.pending.native` for the same `strategy_id` in `kraken earn allocations` with the values recorded before the call (a missing `pending`, or a strategy that is not listed, counts as zero), and check `kraken ledgers`; a bonded deallocation can leave these unchanged until unbonding ends, so also record the entries in `amount_allocated.unbonding.allocations` and `amount_allocated.exit_queue.allocations` before the call: a new entry for the amount means it landed (amounts are decimal strings: compare them as numbers); `kraken earn allocate-status` and `kraken earn deallocate-status` only say whether a known move is still pending. Send it again only if it is absent everywhere. The message prose restates the verdict ('verify its state before retrying') for older parsers.",
       "backoff_strategy": {
         "type": "exponential",
         "initial_delay_ms": 1000,
@@ -114,7 +142,7 @@
       "category": "rate_limit",
       "description": "Throttled by Kraken's server-side rate limiter. The CLI returns this error immediately with no internal retry. The error includes a suggestion field with specific guidance and a docs_url linking to the relevant Kraken documentation.",
       "retryable": true,
-      "agent_action": "Read the suggestion field for tier-specific limits and recommended changes. Read docs_url for full documentation. Decide whether to retry, reduce request frequency, or switch to WebSocket streaming.",
+      "agent_action": "When `verify_first` is true, the write may have executed: follow the state-check suggestion before any retry. `retryable` is then false. Otherwise read `suggestion` and `docs_url` for tier-specific limits and recommended changes.",
       "backoff_strategy": {
         "type": "agent_controlled",
         "note": "CLI does not retry rate limit errors. The agent decides retry timing based on the suggestion and docs_url fields."
@@ -137,7 +165,7 @@
       "category": "validation",
       "description": "Input validation failed before the request was sent.",
       "retryable": false,
-      "agent_action": "Fix input parameters. Check types, required fields, allowed values.",
+      "agent_action": "Fix input parameters. Check types, required fields, allowed values. When `code` is present, fix the request as code_fields says.",
       "backoff_strategy": null,
       "common_causes": [
         "Missing required argument",
@@ -170,13 +198,13 @@
       "category": "websocket",
       "description": "WebSocket connection or protocol error.",
       "retryable": true,
-      "agent_action": "Spot streams self-heal: the CLI reconnects with paced exponential backoff (capped, jittered) until interrupted, and drops a subscription rejected again on a fresh token. `futures ws` stops with this error after 12 consecutive failed reconnects; restart it if you still need the feed. For one-shot order methods the envelope's `verify_first` field is the verdict: `\"verify_first\": true` means the request may have reached the exchange — confirm via open-orders/query-orders before resubmitting. Envelopes without `verify_first` failed before anything was sent and are safe to retry. The message prose restates the verdict ('verify its state before retrying') for older parsers.",
+      "agent_action": "Spot streams self-heal: the CLI reconnects with paced exponential backoff (capped, jittered), up to 12 attempts in a row without a stable (60 s) session, then stops the stream with this error (`auth` instead when the key was rejected or the sign-in key expired, `rate_limit` when the token mint was throttled), and drops a subscription rejected again on a fresh token. `futures ws` stops with this error after 12 consecutive failed reconnects; restart it if you still need the feed. For one-shot order methods the envelope's `verify_first` field is the verdict: `\"verify_first\": true` means the request may have reached the exchange, so check before resubmitting. `ws add-order` and `ws batch-add`: look the order up as for spot orders in the `network` entry (the `cl_ord_id` you sent is `--cl-ord-id` there). `ws cancel-order`, `ws batch-cancel`, `ws cancel-all` and `ws amend-order`: check the target orders in `kraken open-orders` and `kraken closed-orders`; an order already canceled, or already showing the new values, needs no resend. `ws cancel-after` only resets its timer and is safe to send again. Envelopes without `verify_first` failed before anything was sent and are safe to retry. The message prose restates the verdict ('verify its state before retrying') for older parsers.",
       "backoff_strategy": {
         "type": "exponential",
         "initial_delay_ms": 250,
         "max_delay_ms": 30000,
-        "max_retries": null,
-        "note": "Spot streams reconnect until interrupted, with no retry cap. `futures ws` waits 1s to 30s (plus jitter) between attempts and gives up after 12 consecutive failed reconnects; a connection that stays up for 30s resets the count. One-shot ws methods do not retry past their own timeout."
+        "max_retries": 12,
+        "note": "Spot streams retry 12 times in a row without a stable (60 s) session, then give up with an error; a stable session restores the budget, so a key that Kraken keeps rejecting is not retried forever. `futures ws` waits 1s to 30s (plus jitter) between attempts and gives up after 12 consecutive failed reconnects; a connection that stays up for 30s resets the count. One-shot ws methods do not retry past their own timeout."
       },
       "common_causes": [
         "Connection dropped",

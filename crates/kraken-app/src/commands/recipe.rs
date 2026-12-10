@@ -5,9 +5,14 @@ use crate::{
     cli::AppContext,
     config,
     errors::{KrakenError, Result},
+    logging::{HANDOFF_TARGET, REAL_MONEY_TARGET},
     output::CommandOutput,
 };
-use kraken_contract::recipe::{Create, List, RecipeCommand, Run, Show};
+use kraken_contract::{
+    command::Command,
+    recipe::{Create, List, RecipeCommand, Run, Show},
+    session::SessionCommand,
+};
 use kraken_recipe::{CreateSpec, Recipe, RecipeError, Recipes, StoredRecipe};
 use kraken_session::timeline::event::EventPayload;
 
@@ -24,6 +29,11 @@ fn recipes() -> Result<Recipes> {
 /// synthetic (epoch timestamps, no source session) — this artifact was
 /// shipped, not derived.
 const BUILTIN_NAME: &str = "playground";
+
+pub(super) const WATCH_HINT: &str = "kraken session show";
+pub(super) const STATUS_HINT: &str = "kraken workspace status";
+const REVIEW_HINT: &str = "kraken explain pnl && kraken lab score";
+pub(super) const STOP_HINT: &str = "kraken session stop";
 
 fn builtin_recipe() -> Recipe {
     Recipe {
@@ -78,10 +88,9 @@ fn runnable_recipe(name: &str) -> Result<(Recipe, Option<std::path::PathBuf>)> {
 /// `starting_balance` — packaging that into a portable artifact would leak a
 /// real balance as if it were sandbox capital.
 fn ensure_paper_scope(ctx: &AppContext) -> Result<()> {
-    match super::workspace_guard::active_mode(ctx)? {
-        super::workspace_guard::ActiveMode::Paper(_) => Ok(()),
-        super::workspace_guard::ActiveMode::Master
-        | super::workspace_guard::ActiveMode::Live(_) => {
+    match ctx.ledger()? {
+        kraken_workspace::Ledger::Simulated(_) => Ok(()),
+        kraken_workspace::Ledger::Account(_) | kraken_workspace::Ledger::Allocation(_) => {
             Err(crate::errors::KrakenError::Validation(
                 "recipe create packages a paper session's setup; select a paper workspace \
                  (--workspace or KRAKEN_WORKSPACE) — a real-account session would bake real \
@@ -94,14 +103,13 @@ fn ensure_paper_scope(ctx: &AppContext) -> Result<()> {
 
 impl Execute for Create {
     async fn execute(self, ctx: &AppContext) -> Result<CommandOutput> {
-        // `recipe run` provisions a paper workspace named after the recipe, so
+        // `recipe run` uses a paper workspace named after the recipe, so
         // the reserved real-account scope can never back a run — refuse the
         // name here rather than leave a dead recipe in the library.
         if self.name == kraken_workspace::DEFAULT_WORKSPACE {
             return Err(KrakenError::Validation(
-                "recipe name 'default' is reserved: 'recipe run' provisions a paper workspace \
-                 named after the recipe, and 'default' is the real account scope — pick another \
-                 name"
+                "recipe name 'default' is reserved: 'recipe run' uses a paper workspace named \
+                 after the recipe, and 'default' is the real account scope — pick another name"
                     .into(),
             ));
         }
@@ -174,7 +182,7 @@ impl Execute for List {
         let headers = ["Recipe", "Driver", "Symbols", "Created", "Note"]
             .map(String::from)
             .to_vec();
-        Ok(CommandOutput::new(data, headers, table))
+        Ok(CommandOutput::records(data, headers, table))
     }
 }
 
@@ -375,38 +383,38 @@ pub(crate) async fn run(args: &Run, ctx: &AppContext) -> Result<()> {
         // Real money: banner first, then the evidence caveats no recipe
         // design fixes, then the deliberate opt-in. `--from` is a clap
         // conflict, and the session guard refuses it again downstream.
-        eprintln!("{}", super::order::LIVE_BANNER);
-        eprintln!("real-account evidence caveats:");
-        eprintln!("  - the session window anchors on the WHOLE portfolio, not this recipe's slice");
-        eprintln!(
-            "  - 'session stop' reconciles every venue fill in the window, not only this recipe's"
+        let account = ctx.venues.spot_account();
+        super::workspace_guard::warn_live_account(&account);
+        tracing::warn!(
+            target: REAL_MONEY_TARGET,
+            recipe = %recipe.name,
+            "the session starts from the whole portfolio and session stop reconciles every venue fill in the window"
         );
-        eprintln!("  - friction reads as zero: reconciled fills carry no reference quote");
-        eprintln!(
-            "  - fills are invisible until stop — a driver polling 'session show' mid-run sees \
-             none"
+        tracing::warn!(
+            target: REAL_MONEY_TARGET,
+            recipe = %recipe.name,
+            "fills appear after session stop and friction reads as zero because fills have no reference quote"
         );
         ctx.confirm_destructive(&format!(
-            "Run recipe '{}' against the REAL Kraken account?",
+            "Run recipe '{}' for REAL against {account}?",
             recipe.name
         ))?;
-        ctx.rescope(None)
+        ctx.rescoped(None)
     } else {
-        // The artifact fully determines the run environment: a workspace
-        // named after the recipe, seeded once from its account spec. The
-        // ambient workspace is deliberately ignored, like the demo's.
+        // The recipe addresses its own workspace independently of the ambient
+        // selection, like the playground demo.
         let workspace: kraken_workspace::WorkspaceName = recipe.name.parse()?;
-        super::workspace::provision_paper_workspace(
+        super::workspace::require_paper_workspace(
             ctx,
             &workspace,
             recipe.account.capital,
             &recipe.account.currency,
         )?;
-        ctx.rescope(Some(recipe.name.clone()))
+        ctx.rescoped(Some(recipe.name.clone()))
     };
 
-    // The driver handoff goes to stderr — stdout stays the session's own
-    // machine-parseable stream, exactly like the demo.
+    // The driver handoff is a stderr log event — stdout stays the session's
+    // own machine-parseable stream, exactly like the demo.
     let skill = skill_path.map_or_else(
         || "built-in (load the driver skill by name)".to_string(),
         |path| path.display().to_string(),
@@ -415,33 +423,39 @@ pub(crate) async fn run(args: &Run, ctx: &AppContext) -> Result<()> {
         .params
         .as_ref()
         .map_or_else(|| "skill defaults".to_string(), ToString::to_string);
-    eprintln!(
-        "recipe:     {} (driver {})",
-        recipe.name,
-        recipe.driver.skill()
-    );
-    eprintln!("params:     {params}");
-    eprintln!("skill:      {skill}");
-    if args.real_account {
-        eprintln!("watch it:   kraken session show       # window, status, valuation");
+    // A paper run is watched from its own workspace; a market order is the
+    // example fill, and a replay has no live book to fill it.
+    let workspace = (!args.real_account).then_some(recipe.name.as_str());
+    let status = workspace.map(|_| STATUS_HINT);
+    let trade = example_symbol
+        .filter(|_| !args.real_account && args.from.is_none())
+        .map(|symbol| format!("kraken order buy {symbol} 0.001 --type market --reason \"...\""));
+    // Looping a driver is paper guidance: the CLI never asks for a loop that
+    // trades real money.
+    let message = if args.real_account {
+        "recipe handoff"
     } else {
-        eprintln!(
-            "drive it:   load the '{}' skill and /loop it",
-            recipe.driver.skill()
-        );
-        eprintln!("watch it:   export KRAKEN_WORKSPACE={}", recipe.name);
-        eprintln!("            kraken session show       # window, status, valuation");
-        eprintln!("            kraken workspace status   # the account itself");
-        if let Some(symbol) = &example_symbol
-            && args.from.is_none()
-        {
-            eprintln!("trade it:   kraken order buy {symbol} 0.001 --type market --reason \"...\"");
-        }
-    }
-    eprintln!("review it:  kraken explain pnl && kraken lab score");
-    eprintln!("stop early: kraken session stop");
+        "recipe handoff: load the driver skill and /loop it"
+    };
+    tracing::info!(
+        target: HANDOFF_TARGET,
+        recipe = %recipe.name,
+        driver = %recipe.driver.skill(),
+        %params,
+        %skill,
+        real_account = args.real_account,
+        workspace,
+        watch = WATCH_HINT,
+        status,
+        trade,
+        review = REVIEW_HINT,
+        stop = STOP_HINT,
+        "{message}"
+    );
 
-    super::session::start(&start, &scoped).await
+    super::executor::admit_composed(&scoped, Command::Session(SessionCommand::Start(start)))
+        .await?;
+    Ok(())
 }
 
 delegate_execute!(RecipeCommand {

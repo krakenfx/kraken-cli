@@ -1,16 +1,18 @@
 # The playground
 
-One command gives you a live market feed, a paper account with $10,000, and a
-recorded session you can inspect afterwards. No account, no API keys.
+Choose a simulated fee fraction for `PAPER_FEE_RATE` and initialize the
+playground once. Each run records a session against its existing paper account.
 
 ```bash
-kraken playground
+kraken paper init playground --capital 10000 --fee-rate "$PAPER_FEE_RATE" &&
+  kraken playground
 ```
+
+For later runs, start `kraken playground` directly.
 
 What happens:
 
-- A paper workspace named `playground` is created (or reused) with 10,000 USD of
-  simulated capital.
+- The session uses the balance and fee rates stored in `playground`.
 - A recorded session starts inside it, streaming live BTC/USD ticker and trade
   data to a local JSONL tape.
 - The stream prints to stdout as JSONL; guidance for what to do next prints to

@@ -3,6 +3,7 @@ name: kraken-subaccount-ops
 version: 1.0.0
 description: "Create and manage subaccounts with inter-account transfers."
 metadata:
+  kraken_cli_version: "0.6.0"
   openclaw:
     category: "finance"
   requires:
@@ -10,6 +11,8 @@ metadata:
 ---
 
 # kraken-subaccount-ops
+
+Once per session for each distinct `metadata.kraken_cli_version`, pass this skill's stamp to `kraken whats-new --skill-cli-version <version>` or to `kraken_whats_new` as `skill_cli_version`. If the option is unavailable, compare the stamp with `kraken --version` or MCP `serverInfo.version`.
 
 Use this skill for:
 - creating subaccounts for strategy isolation

@@ -37,3 +37,29 @@ fn master_order_anchors_the_journal_before_the_venue_and_never_fakes_an_order() 
         "a failed venue call must not fabricate an order: {events:?}"
     );
 }
+
+/// The master journal holds the real account's balances and orders.
+#[cfg(unix)]
+#[test]
+fn master_journal_and_its_directory_are_owner_only() {
+    use std::os::unix::fs::PermissionsExt;
+    let mode =
+        |path: &std::path::Path| std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
+    let home = tempfile::tempdir().unwrap();
+    // Without an instance ID, telemetry creates the config dir.
+    kraken_in(&home)
+        .env_remove("KRAKEN_INSTANCE_ID")
+        .env("KRAKEN_API_KEY", "test-api-key")
+        .env("KRAKEN_API_SECRET", TEST_SECRET)
+        .env("KRAKEN_SPOT_URL", "https://127.0.0.1:9/")
+        .env("KRAKEN_DANGER_ALLOW_ANY_URL_HOST", "1")
+        .args([
+            "order", "buy", "BTC/USD", "0.01", "--type", "limit", "--price", "100", "-o", "json",
+        ])
+        .output()
+        .unwrap();
+
+    let dir = config_dir_in(&home);
+    assert_eq!(mode(&dir.join("journal.jsonl")), 0o600);
+    assert_eq!(mode(&dir), 0o700);
+}

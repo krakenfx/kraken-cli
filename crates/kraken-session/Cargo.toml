@@ -19,6 +19,7 @@ clap                = { workspace = true, optional = true }
 kraken-core         = { workspace = true }
 kraken-paper        = { workspace = true }
 kraken-recording    = { workspace = true }
+kraken-types        = { workspace = true }
 rust_decimal        = { workspace = true }
 rust_decimal_macros = { workspace = true, optional = true }
 serde               = { workspace = true }

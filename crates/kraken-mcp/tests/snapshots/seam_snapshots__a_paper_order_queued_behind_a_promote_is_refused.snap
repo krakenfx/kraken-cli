@@ -1,0 +1,8 @@
+---
+source: crates/kraken-mcp/tests/seam_snapshots.rs
+expression: refusal
+---
+{
+  "code": -32602,
+  "message": "The workspace left paper mode while this call waited, so it would now run against the real account. Nothing was executed. Call it again to have it approved."
+}

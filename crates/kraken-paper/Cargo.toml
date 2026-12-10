@@ -1,5 +1,5 @@
 [package]
-description            = "Event-sourced spot paper-trading engine for kraken-cli: exact-Decimal money, journal-backed account"
+description            = "Paper-trading engines for kraken-cli over one exact-Decimal money core: event-sourced spot, margin futures"
 edition.workspace      = true
 license.workspace      = true
 name                   = "kraken-paper"
@@ -9,20 +9,27 @@ rust-version.workspace = true
 version.workspace      = true
 
 [dependencies]
-chrono           = { workspace = true }
+chrono = { workspace = true }
+# join_all marks held assets concurrently when a batch quote fails.
+futures-util     = { workspace = true }
 kraken-core      = { workspace = true }
 kraken-recording = { workspace = true }
+kraken-types     = { workspace = true }
 rust_decimal     = { workspace = true }
 # dec! money constants (DEFAULT_FEE_RATE, MAX_MONEY) — a real dep, not dev.
 rust_decimal_macros = { workspace = true }
 serde               = { workspace = true }
-serde_with          = { workspace = true, features = ["std"] }
-thiserror           = { workspace = true }
-tracing             = { workspace = true }
+# The futures account's JSON state file.
+serde_json = { workspace = true }
+serde_with = { workspace = true, features = ["std"] }
+strum      = { workspace = true }
+thiserror  = { workspace = true }
+tracing    = { workspace = true }
 
 [dev-dependencies]
-serde_json = { workspace = true }
-tempfile   = { workspace = true }
+tempfile = { workspace = true }
+# Drives the facade's async calls; the shipped crate stays runtime-free.
+tokio = { workspace = true, features = ["macros", "rt"] }
 
 [lints]
 workspace = true

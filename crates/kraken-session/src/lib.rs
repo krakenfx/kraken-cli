@@ -28,13 +28,25 @@ pub enum SessionError {
     /// A manifest the schema can't decode. → envelope `parse`.
     #[error("{0}")]
     Damaged(String),
-    /// Journal-store failure; the envelope mapping delegates to the recording
-    /// bridge (Rejected→validation, Damaged→parse, Io/Engine→io).
+    /// Journal-store failure, under the recording crate's category.
     #[error(transparent)]
     Recording(#[from] kraken_recording::Error),
     /// Filesystem failure reading the manifest. → envelope `io`.
     #[error(transparent)]
     Io(#[from] std::io::Error),
+}
+
+impl SessionError {
+    pub fn category(&self) -> kraken_core::ErrorCategory {
+        use kraken_core::ErrorCategory;
+        match self {
+            Self::Rejected(_) => ErrorCategory::Validation,
+            Self::IncompatibleManifest { .. } => ErrorCategory::Config,
+            Self::Damaged(_) => ErrorCategory::Parse,
+            Self::Recording(err) => err.category(),
+            Self::Io(_) => ErrorCategory::Io,
+        }
+    }
 }
 
 /// The manifest schema version (SemVer; a differing MAJOR is incompatible).
@@ -198,5 +210,17 @@ mod tests {
         assert!(is_compatible("1.7")); // newer minor, same major
         assert!(!is_compatible("2.0"));
         assert!(!is_compatible("0.9"));
+    }
+
+    #[test]
+    fn an_incompatible_manifest_names_both_versions() {
+        let err = SessionError::IncompatibleManifest {
+            found: "2.0".into(),
+            expected: "1.0".into(),
+        };
+        assert_eq!(
+            err.to_string(),
+            "session manifest version 2.0 is incompatible with this build (expects 1.0)"
+        );
     }
 }

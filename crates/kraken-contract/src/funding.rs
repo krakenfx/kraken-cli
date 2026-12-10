@@ -55,7 +55,7 @@ pub struct DepositAddresses {
     pub asset_class: Option<AssetClass>,
     /// Amount to deposit (required for Bitcoin Lightning).
     #[arg(long)]
-    pub amount: Option<String>,
+    pub amount: Option<kraken_types::Amount>,
 }
 
 // Shared by `deposit status` and `withdrawal status`, which differ only in the
@@ -131,7 +131,7 @@ pub struct WithdrawalAddresses {
 pub struct WithdrawalInfo {
     pub asset: String,
     pub key: String,
-    pub amount: String,
+    pub amount: kraken_types::Amount,
 }
 
 #[derive(Debug, clap::Args, serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
@@ -141,7 +141,7 @@ pub struct Withdraw {
     /// Withdrawal key name, as set up on your account.
     pub key: String,
     /// Amount to withdraw.
-    pub amount: String,
+    pub amount: kraken_types::Amount,
     /// Asset class (currency or tokenized_asset for xstocks).
     #[arg(long, alias = "aclass")]
     pub asset_class: Option<AssetClass>,
@@ -150,7 +150,7 @@ pub struct Withdraw {
     pub address: Option<String>,
     /// Max fee — fails if processed fee exceeds this.
     #[arg(long)]
-    pub max_fee: Option<String>,
+    pub max_fee: Option<kraken_types::Amount>,
     #[command(flatten)]
     #[serde(flatten)]
     pub rebase: RebaseOpts,
@@ -176,11 +176,11 @@ pub struct WalletTransfer {
     /// Asset.
     pub asset: String,
     /// Amount.
-    pub amount: String,
-    /// Source wallet.
+    pub amount: kraken_types::Amount,
+    /// Source wallet, named as Kraken names it: "Spot Wallet".
     #[arg(long)]
     pub from: String,
-    /// Destination wallet.
+    /// Destination wallet, named as Kraken names it: "Futures Wallet".
     #[arg(long)]
     pub to: String,
 }
@@ -188,11 +188,11 @@ pub struct WalletTransfer {
 crate::tools! {
     /// The `kraken deposit` commands.
     fn deposit in ["deposit"] of DepositCommand {
-        DepositMethods   as "methods"   => Funding, ReadOnly, Spot, Tool
+        DepositMethods   as "methods"   => Funding, ReadOnly,  Spot, Tool
             example "kraken deposit methods BTC";
-        DepositAddresses as "addresses" => Funding, ReadOnly, Spot, Tool
+        DepositAddresses as "addresses" => Funding, Dangerous, Spot, Tool
             example "kraken deposit addresses BTC \"Bitcoin\"";
-        DepositStatus    as "status"    => Funding, ReadOnly, Spot, Tool
+        DepositStatus    as "status"    => Funding, ReadOnly,  Spot, Tool
             example "kraken deposit status --asset BTC -o json";
     }
 }

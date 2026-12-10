@@ -1,15 +1,17 @@
 //! `kraken-mcp`: the MCP server, as its own product.
 //!
 //! An MCP client spawns this directly. It takes the same global options as
-//! every other kraken product, plus the two that are its own: which tool
-//! services to expose, and whether dangerous tools may run without per-call
-//! acknowledgment.
+//! every other kraken product, plus the server's own flags, each documented on
+//! `Cli` below.
 //!
 //! The binary target is a shim in the `kraken-cli` package, so the release
 //! installer ships it with `kraken`; everything it does lives here.
 
 use clap::Parser;
-use kraken_app::{AppContext, ConnectionArgs, GlobalArgs, output::OutputFormat};
+use kraken_app::{
+    AppContext, ConnectionArgs, GlobalArgs, LocalFiles, config, output::OutputFormat,
+    telemetry::ClientIdentity,
+};
 use std::process::ExitCode;
 
 #[derive(Parser)]
@@ -33,6 +35,11 @@ struct Cli {
     #[arg(long)]
     allow_dangerous: bool,
 
+    /// Let a tool call read a regular local file it names (`@path`, a batch
+    /// file). Off by default: a tool call must not read the server's files.
+    #[arg(long)]
+    allow_local_files: bool,
+
     /// Write the published command catalog to stdout and exit. The checked-in
     /// `agents/tool-catalog.json` is this output; a test asserts they match.
     #[arg(long)]
@@ -41,6 +48,9 @@ struct Cli {
 
 /// The `kraken-mcp` binary's `main`.
 pub fn main() -> ExitCode {
+    if kraken_app::update::run_worker_if_requested() {
+        return ExitCode::SUCCESS;
+    }
     let cli = Cli::parse();
     kraken_app::logging::LogConfig::resolve(cli.connection.log_format, cli.connection.verbose)
         .init();
@@ -50,6 +60,12 @@ pub fn main() -> ExitCode {
     // or key error, nor pay for a runtime it never uses.
     if cli.emit_catalog {
         return emit_catalog();
+    }
+    if let Some(notice) = kraken_app::update::notice(cli.connection.no_update_check) {
+        eprintln!(
+            "{}",
+            serde_json::json!({"update_notice":notice.to_string()})
+        );
     }
 
     let runtime = match tokio::runtime::Builder::new_multi_thread()
@@ -88,7 +104,11 @@ fn emit_catalog() -> ExitCode {
 async fn run(cli: Cli) -> ExitCode {
     let globals = GlobalArgs::connection_only(cli.connection);
 
-    let ctx = match AppContext::from_globals(&globals) {
+    let ctx = match AppContext::from_globals(
+        &globals,
+        ClientIdentity::detect(),
+        &config::stored_keys(),
+    ) {
         Ok(ctx) => ctx,
         Err(e) => {
             // Pre-context, so the server's own JSON is the only honest format.
@@ -96,7 +116,12 @@ async fn run(cli: Cli) -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    match crate::serve(&ctx, &cli.services, cli.allow_dangerous).await {
+    let local_files = if cli.allow_local_files {
+        LocalFiles::RegularFiles
+    } else {
+        LocalFiles::Refused
+    };
+    match crate::serve(&ctx, &cli.services, cli.allow_dangerous, local_files).await {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
             kraken_app::output::render_error(ctx.format, &e);

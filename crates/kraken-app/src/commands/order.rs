@@ -3,27 +3,46 @@
 //! The command *shapes* live in [`kraken_contract::order`]; the work of
 //! executing them stays here.
 
-use super::{Execute, rest_bridge, workspace_guard};
+use super::{
+    Confirmation, Execute,
+    journal_mirror::{self, LiveSync, Reconciled},
+};
 use crate::{
     cli::AppContext,
-    errors::{KrakenError, Result},
-    output::{CommandOutput, published_json, rounded},
+    errors::{CancelFailure, KrakenError, Result},
+    output::{CommandOutput, published_json},
 };
-use itertools::Itertools as _;
-use kraken_contract::order::{
-    Amend, Batch, Buy, Cancel, CancelAfter, CancelAll, CancelBatch, Edit, OrderCommand,
-    OrderRequest, Sell,
+use kraken_contract::{
+    json_input::JsonInput,
+    order::{
+        Amend, Batch, Buy, Cancel, CancelAfter, CancelAll, CancelBatch, CancelTarget, Edit,
+        OrderCommand, OrderRef, OrderRequest, Sell,
+    },
+    tool::{Credentials, long_flag},
+    value_types::AssetClass,
 };
-use kraken_core::{OrderSide, OrderType as Type};
-use kraken_rest::{
-    CommaList, Pair,
-    spot::{
-        Trigger,
-        trading::{self as rest, OrderKind, OrderPrice, OrderRef, OrderTag},
+use kraken_core::{FeePreference, MarginShortfall, OrderSide, Rejection};
+use kraken_fees::{CostRequest, Execution};
+use kraken_paper::spot::{PaperState, SpotQuotes as _, account::PaperAccount};
+use kraken_types::{
+    Symbol, TxId, VenuePair,
+    trade::{
+        AddOrderBatchRequest, BatchOrderEntry, FillPrice, OFlag, OrderType as Type, Price,
+        TimeInForce, ValidOrder,
+    },
+};
+use kraken_workspace::{
+    Ledger,
+    allocation::{LedgerOrder, Reconciliation, Screened},
+    backing::AccountBehind,
+    ledger::{Heal, WorkspaceLedger},
+    receipt::{
+        AllOrdersCancelled, CancelCount, CostOutcome, OrderCancelled, OrderReceipt, ReceiptCore,
+        ReceiptStatus, TradeMode, VenueCancel,
     },
 };
 use rust_decimal::Decimal;
-use strum::IntoEnumIterator as _;
+use std::path::Path;
 
 // `OrderCommand`'s variants are foreign types now, so the delegation is written
 // rather than derived — see `delegate_execute!`.
@@ -39,15 +58,62 @@ delegate_execute!(OrderCommand {
     CancelAfter,
 });
 
+pub(super) mod spend;
+
 impl Execute for Buy {
     async fn execute(self, ctx: &AppContext) -> Result<CommandOutput> {
-        route_order(OrderSide::Buy, self.order, ctx).await
+        let order = if let Some(budget) = self.spend {
+            spend::placement(self, budget, ctx).await?
+        } else {
+            let request = kraken_types::trade::OrderRequest::try_from(&self)?;
+            Placement::new(request, self.order)?
+        };
+        route_order(order, ctx).await
+    }
+
+    fn validates_only(&self) -> bool {
+        self.order.validate
     }
 }
 
 impl Execute for Sell {
     async fn execute(self, ctx: &AppContext) -> Result<CommandOutput> {
-        route_order(OrderSide::Sell, self.order, ctx).await
+        let request = kraken_types::trade::OrderRequest::try_from(&self)?;
+        route_order(Placement::new(request, self.order)?, ctx).await
+    }
+
+    fn validates_only(&self) -> bool {
+        self.order.validate
+    }
+}
+
+/// A validated order plus the command-only inputs Kraken's request lacks.
+struct Placement {
+    order: ValidOrder,
+    cost: Option<kraken_fees::OrderCost>,
+    asset_class: Option<AssetClass>,
+    reason: Option<String>,
+}
+
+impl Placement {
+    /// Validated before any sync, ticker read or venue call, whichever account
+    /// it is for.
+    fn new(request: kraken_types::trade::OrderRequest, args: OrderRequest) -> Result<Self> {
+        let OrderRequest {
+            asset_class,
+            reason,
+            ..
+        } = args;
+        Ok(Self {
+            order: ValidOrder::try_from(request)?,
+            cost: None,
+            asset_class,
+            reason,
+        })
+    }
+
+    fn request(&self) -> &kraken_types::trade::OrderRequest {
+        self.order.request()
     }
 }
 
@@ -60,969 +126,647 @@ impl Execute for Batch {
             deadline,
             validate,
         } = self;
-        let contents = std::fs::read_to_string(json_file)?;
-        let orders = batch_orders(&contents)?;
-        let pair = pair
-            .map(Pair::from)
-            .or_else(|| orders.first().and_then(|o| o.pair.clone()))
-            .ok_or_else(|| {
-                KrakenError::Validation(
-                    "Batch needs a pair: pass --pair or name it in the first order".into(),
-                )
-            })?;
-        let request = rest::AddOrderBatch {
-            orders,
-            pair,
-            asset_class: asset_class.as_deref().map(rest_bridge::open_asset_class),
-            deadline,
-            validate,
-        };
-        let placed = ctx.spot_account()?.sign(&request).await?;
-        CommandOutput::published(&placed)
+        let contents = ctx.local_files.json_file(&json_file).await?;
+        let mut batch =
+            AddOrderBatchRequest::new(pair, batch_entries(&contents)?).validate_only(validate);
+        batch.deadline = deadline;
+        batch.validate()?;
+        let placed = ctx
+            .venues
+            .spot()
+            .trade()
+            .order_batch(&batch, asset_class)
+            .await?;
+        CommandOutput::field_table(&placed)
+    }
+
+    fn validates_only(&self) -> bool {
+        self.validate
     }
 }
 
 impl Execute for Amend {
     async fn execute(self, ctx: &AppContext) -> Result<CommandOutput> {
-        let Self {
-            txid,
-            cl_ord_id,
-            order_qty,
-            display_qty,
-            limit_price,
-            trigger_price,
-            pair,
-            post_only,
-            deadline,
-        } = self;
-        let request = rest::AmendOrder {
-            order: amend_target(txid, cl_ord_id)?,
-            order_qty: rest_bridge::optional_amount("--order-qty", order_qty.as_deref())?,
-            display_qty: rest_bridge::optional_amount("--display-qty", display_qty.as_deref())?,
-            limit_price: limit_price.as_deref().map(price).transpose()?,
-            trigger_price: trigger_price.as_deref().map(price).transpose()?,
-            pair: pair.map(Pair::from),
-            post_only,
-            deadline,
-        };
-        let amended = ctx.spot_account()?.sign(&request).await?;
-        CommandOutput::published(&amended)
+        let amended = ctx.venues.spot().trade().order_amend(self).await?;
+        CommandOutput::field_table(&amended)
     }
 }
 
 impl Execute for Edit {
     async fn execute(self, ctx: &AppContext) -> Result<CommandOutput> {
-        let Self {
-            txid,
-            volume,
-            price: new_price,
-            pair,
-        } = self;
-        let request = rest::EditOrder {
-            txid: txid.into(),
-            volume: rest_bridge::optional_amount("--volume", volume.as_deref())?,
-            price: new_price.as_deref().map(price).transpose()?,
-            pair: pair.map(Pair::from),
-        };
-        let edited = ctx.spot_account()?.sign(&request).await?;
-        CommandOutput::published(&edited)
+        let edited = ctx.venues.spot().trade().order_edit(self).await?;
+        CommandOutput::field_table(&edited)
     }
 }
 
 impl Execute for Cancel {
     async fn execute(self, ctx: &AppContext) -> Result<CommandOutput> {
-        let Self {
-            txids,
-            cl_ord_id,
-            reason,
-        } = self;
-        if txids.is_empty() && cl_ord_id.is_none() {
-            return Err(KrakenError::Validation(
-                "Provide txid(s) or --cl-ord-id to cancel".into(),
-            ));
-        }
-        if !txids.is_empty() && cl_ord_id.is_some() {
-            return Err(KrakenError::Validation(
-                "Provide either txid(s) or --cl-ord-id, not both".into(),
-            ));
-        }
-        match workspace_guard::active_mode(ctx)? {
-            workspace_guard::ActiveMode::Paper(manifest) => {
-                if cl_ord_id.is_some() {
-                    return Err(kraken_workspace::policy::unsupported(
-                        "order cancel --cl-ord-id",
-                        &manifest.name,
-                        manifest.mode,
-                    )
-                    .into());
-                }
-                let [txid] = txids.as_slice() else {
-                    return Err(kraken_workspace::policy::unsupported(
-                        "order cancel with multiple txids",
-                        &manifest.name,
-                        manifest.mode,
-                    )
-                    .into());
+        let target = CancelTarget::try_from(&self)?;
+        let reason = self.reason.as_deref();
+        let ledger = ctx.ledger()?;
+        match ledger {
+            Ledger::Simulated(workspace) => {
+                let manifest = workspace.manifest();
+                let txids = match &target {
+                    CancelTarget::Txids(txids) => txids.as_slice(),
+                    CancelTarget::ClientOrderId(_) => {
+                        return Err(manifest.unsupported("order cancel --cl-ord-id").into());
+                    }
                 };
-                super::paper::cancel_on_workspace(ctx, &manifest, txid, reason.as_deref()).await
+                let [txid] = txids else {
+                    return Err(manifest
+                        .unsupported("order cancel with multiple txids")
+                        .into());
+                };
+                super::paper::cancel_on_workspace(ctx, workspace, txid, reason).await
             }
-            workspace_guard::ActiveMode::Live(manifest) => {
-                live_cancel(txids, cl_ord_id, reason.as_deref(), &manifest, ctx).await
-            }
-            workspace_guard::ActiveMode::Master => {
-                master_cancel(txids, cl_ord_id, reason.as_deref(), ctx).await
-            }
+            Ledger::Allocation(workspace) => live_cancel(target, reason, workspace, ctx).await,
+            Ledger::Account(_) => master_cancel(target, reason, ledger, ctx).await,
         }
     }
 }
 
 async fn live_cancel(
-    txids: Vec<String>,
-    cl_ord_id: Option<String>,
+    target: CancelTarget,
     reason: Option<&str>,
-    manifest: &kraken_workspace::WorkspaceManifest,
+    workspace: &WorkspaceLedger,
     ctx: &AppContext,
 ) -> Result<CommandOutput> {
-    workspace_guard::warn_live_workspace(manifest);
-    if cl_ord_id.is_some() {
-        return Err(KrakenError::Validation(format!(
-            "order cancel --cl-ord-id is not supported in live workspace '{}'; cancel by venue \
-             txid so the workspace can check that it owns the order",
-            manifest.name
-        )));
-    }
-    let name: kraken_workspace::WorkspaceName = manifest.name.parse()?;
-    let scope = kraken_workspace::workspace_dir(&crate::config::config_dir()?, &name);
-    let journal = scope.join(kraken_workspace::JOURNAL_FILE);
+    let txids = match target {
+        CancelTarget::Txids(txids) => txids,
+        CancelTarget::ClientOrderId(_) => {
+            return Err(KrakenError::Validation(format!(
+                "order cancel --cl-ord-id is not supported in live workspace '{}'; cancel by \
+                 venue txid so the workspace can check that it owns the order",
+                workspace.name()
+            )));
+        }
+    };
     // Reconcile before the ownership check, so an order the venue has already
     // closed is reported as closed rather than accepted for cancellation.
-    super::journal_mirror::sync_live_workspace(ctx, manifest).await?;
-    let mut out = cancel_at(
-        journal,
-        &scope,
-        txids,
-        None,
-        reason,
-        ctx,
-        Some(&manifest.name),
-    )
-    .await?;
-    // Stamped from a POST-cancel sync: the pre-cancel one would assert
-    // `reconciled` about a ledger the cancel just changed — and if the
-    // cancel's own fold failed, this retries it before anything is claimed.
-    let sync = super::journal_mirror::sync_live_workspace(ctx, manifest).await?;
-    sync.stamp(&mut out, &manifest.name);
+    let mirror = journal_mirror::open_reconciled(ctx, workspace.journal())
+        .await?
+        .account;
+    let behind = journal_mirror::account_behind(ctx, workspace).await?;
+    let (cancel, sync) =
+        cancel_on_allocation(mirror, workspace, &behind, txids.as_slice(), reason, ctx).await?;
+    let mut out = CommandOutput::own_table(&OrderCancelled::Venue(cancel))?;
+    sync.stamp(&mut out);
     Ok(out)
 }
 
 async fn master_cancel(
-    txids: Vec<String>,
-    cl_ord_id: Option<String>,
+    target: CancelTarget,
     reason: Option<&str>,
+    ledger: &Ledger,
     ctx: &AppContext,
-) -> Result<CommandOutput> {
-    eprintln!("{LIVE_BANNER}");
-    let scope = crate::config::config_dir()?;
-    cancel_at(
-        super::journal_mirror::master_journal_path()?,
-        &scope,
-        txids,
-        cl_ord_id,
-        reason,
-        ctx,
-        None,
-    )
-    .await
-}
-
-async fn cancel_at(
-    journal: std::path::PathBuf,
-    decision_scope: &std::path::Path,
-    txids: Vec<String>,
-    cl_ord_id: Option<String>,
-    reason: Option<&str>,
-    ctx: &AppContext,
-    workspace: Option<&str>,
 ) -> Result<CommandOutput> {
     // Open the mirror first so local lock failure cannot follow execution.
-    // A cl_ord_id cancel has no txid to mirror; reconciliation closes that gap.
-    let mut mirror = super::journal_mirror::open_attached_at(journal, ctx).await?;
-    if let Some(workspace) = workspace {
-        let open_ids = mirror
-            .state()?
-            .open_orders
-            .iter()
-            .map(|order| order.id.as_str())
-            .collect::<Vec<_>>();
-        if let Some(unknown) = txids.iter().find(|txid| !open_ids.contains(&txid.as_str())) {
-            return Err(KrakenError::Validation(format!(
-                "Order '{unknown}' is not an open order recorded by workspace '{workspace}'. A \
-                 workspace can only cancel the orders it placed."
-            )));
-        }
-    }
-    let account = ctx.spot_account()?;
-
-    // A client order ID names no txid, so there is nothing to own-check or
-    // mirror; reconciliation closes that gap.
-    if let Some(id) = cl_ord_id {
-        let request = rest::CancelOrder {
-            order: OrderRef::ClientOrderId(id),
-        };
-        let cancelled = account.sign(&request).await?;
-        return CommandOutput::published(&cancelled);
-    }
-
-    // One request per order. Kraken's CancelOrder cancels a single txid, and
-    // its per-order reply is the only way to learn which orders actually
-    // closed — a batch reply carries a bare count. Mirroring a cancel the
-    // venue never confirmed would close the order locally while it stays live,
-    // and the ownership check above would then refuse every retry.
-    let mut cancelled = Vec::new();
-    let mut failed = Vec::new();
-    let mut already_gone = Vec::new();
-    for txid in &txids {
-        let request = rest::CancelOrder {
-            order: OrderRef::Txid(txid.as_str().into()),
-        };
-        if let Err(err) = account.sign(&request).await.map_err(KrakenError::from) {
-            // "No such order" means there is nothing left to cancel there, so a
-            // flatten has achieved what it asked for and must not keep failing.
-            // Only where the ownership check above proved the txid is this
-            // workspace's: without a workspace a bad txid is a typo, and
-            // reporting success for it would hide the mistake.
-            //
-            // The ledger is deliberately untouched. Kraken answers this for any
-            // txid it does not hold OPEN — including one that filled between
-            // the reconcile above and this call — so retiring the row here
-            // would drop a real execution. Left open, `QueryOrders` keeps being
-            // asked about it and still folds the fill if the venue answers.
-            if workspace.is_some() && matches!(err, KrakenError::UnknownOrder(_)) {
-                tracing::warn!(txid, "the venue holds no such order; nothing to cancel");
-                already_gone.push(txid.clone());
-                continue;
+    let mut mirror = journal_mirror::open_mirror(ledger, ctx).await?;
+    let cancel = match target {
+        // No txid to mirror; reconciliation closes the gap.
+        CancelTarget::ClientOrderId(id) => {
+            let cancel = ctx
+                .venues
+                .spot()
+                .trade()
+                .cancel(OrderRef::ClientOrderId(id.clone()))
+                .await?;
+            if cancel.confirmed_one()
+                && let Some(reason) = reason
+            {
+                record_cancel_reason(ledger.scope(), &id, reason);
             }
-            failed.push(crate::errors::CancelFailure {
-                txid: txid.clone(),
-                verify_first: err.is_verify_first(),
-                error: err.to_string(),
-            });
-            continue;
+            cancel.into()
         }
-        // A master cancel books the plain local cancel: the account's session
-        // healer folds its executions from venue trade ids, and a per-txid
-        // fold here would book the same execution twice under two id schemes.
-        if workspace.is_none() {
-            super::journal_mirror::mirror_cancelled(&mut mirror, txid);
-        }
-        if let Some(reason) = reason
-            && let Err(err) =
-                super::paper::log_routed_cancel_decision_at(decision_scope, txid, reason)
-        {
-            tracing::warn!(txid, %err, "order cancelled but decision-log append failed");
-        }
-        cancelled.push(txid.clone());
-    }
+        CancelTarget::Txids(txids) => cancel_each(
+            &mut mirror,
+            Heal::TradeHistory,
+            ledger.scope(),
+            txids.as_slice(),
+            reason,
+            ctx,
+        )
+        .await?
+        .into_receipt()?,
+    };
+    CommandOutput::own_table(&OrderCancelled::Venue(cancel))
+}
 
-    // A workspace ledger adopts the venue's verdict on the cancelled rows
-    // rather than assuming one: a cancel that partly filled comes back
-    // `canceled` with `vol_exec` set, and booking a plain local cancel would
-    // drop that real execution for good — reconciliation only asks about rows
-    // still open. Best-effort like the mirror itself: the cancels are already
-    // real, so a failed fold is a warning and the rows stay open for the next
-    // sync.
-    if workspace.is_some() && !cancelled.is_empty() {
-        match super::journal_mirror::reconcile_open_orders(&mut mirror, ctx).await {
-            Ok(fold) if !fold.complete => {
+/// Folds the venue's verdict once, after the sweep. `mirror` is opened and
+/// `behind` read before anything is sent, so a local lock failure cannot
+/// follow execution.
+async fn cancel_on_allocation(
+    mut mirror: PaperAccount,
+    workspace: &WorkspaceLedger,
+    behind: &AccountBehind,
+    txids: &[TxId],
+    reason: Option<&str>,
+    ctx: &AppContext,
+) -> Result<(VenueCancel, LiveSync)> {
+    ensure_recorded(mirror.state()?, txids, workspace)?;
+    let sweep = cancel_each(
+        &mut mirror,
+        Heal::TxidFold,
+        workspace.scope(),
+        txids,
+        reason,
+        ctx,
+    )
+    .await?;
+    if sweep.changed_nothing() {
+        return Err(sweep.into_failure());
+    }
+    let fold = fold_sweep(&mut mirror, workspace.name().as_ref(), Heal::TxidFold, ctx).await;
+    let cancel = sweep.into_receipt()?;
+    let sync = LiveSync::new(workspace, fold, mirror.into_state()?, behind);
+    Ok((cancel, sync))
+}
+
+fn ensure_recorded(state: &PaperState, txids: &[TxId], workspace: &WorkspaceLedger) -> Result<()> {
+    let open = open_txids(state);
+    match txids.iter().find(|txid| !open.contains(txid)) {
+        Some(unknown) => Err(KrakenError::Validation(format!(
+            "Order '{unknown}' is not an open order recorded by workspace '{}'. A workspace can \
+             only cancel the orders it placed.",
+            workspace.name()
+        ))),
+        None => Ok(()),
+    }
+}
+
+/// Applies [`Heal::order_outcome`] to the venue verdicts. The cancellations
+/// have already been sent, so a failed read warns and leaves the rows open.
+async fn fold_sweep(
+    mirror: &mut PaperAccount,
+    scope: &str,
+    heal: Heal,
+    ctx: &AppContext,
+) -> Reconciliation {
+    match journal_mirror::reconcile_open_orders(mirror, heal, ctx).await {
+        Ok(fold) => {
+            if !fold.complete {
                 tracing::warn!(
-                    ?cancelled,
-                    workspace,
-                    "venue verdict on cancelled orders incomplete; next sync retries"
+                    scope,
+                    "venue verdict on open orders incomplete; unresolved orders remain in the \
+                     mirror"
                 );
             }
-            Err(err) => {
+            fold
+        }
+        Err(err) => {
+            tracing::warn!(
+                scope,
+                %err,
+                "could not reconcile the ledger after the cancel request"
+            );
+            Reconciliation::unconfirmed()
+        }
+    }
+}
+
+/// One request per order: only Kraken's per-txid CancelOrder reply says which
+/// orders closed (a batch reply is a bare count). Mirroring an unconfirmed
+/// cancel would close a live order locally, and its retry would be refused.
+async fn cancel_each(
+    mirror: &mut PaperAccount,
+    heal: Heal,
+    decisions: &Path,
+    txids: &[TxId],
+    reason: Option<&str>,
+    ctx: &AppContext,
+) -> Result<CancelSweep> {
+    // A missing key fails the command, not each order in turn.
+    ctx.venues.ensure_signed_in(Credentials::Spot)?;
+    let trade = ctx.venues.spot().trade();
+    let mut sweep = CancelSweep::default();
+    for txid in txids {
+        match trade.cancel(OrderRef::Txid(txid.clone())).await {
+            Ok(ack) => {
+                sweep.totals.include(ack);
+                if ack.confirms_exchange_order(txid) {
+                    book_cancel(heal, mirror, txid);
+                    if let Some(reason) = reason {
+                        record_cancel_reason(decisions, txid.as_str(), reason);
+                    }
+                    sweep.cancelled.push(txid.clone());
+                } else {
+                    sweep.count_only = true;
+                }
+            }
+            Err(err) => sweep.refused(heal, txid, err),
+        }
+    }
+    Ok(sweep)
+}
+
+/// What the ledger books for a cancel the venue accepted.
+fn book_cancel(heal: Heal, mirror: &mut PaperAccount, txid: &TxId) {
+    match heal {
+        Heal::TradeHistory => {
+            if let Err(err) = journal_mirror::mirror_cancelled(mirror, txid) {
                 tracing::warn!(
-                    ?cancelled,
-                    workspace,
+                    %txid,
                     %err,
-                    "cancelled at the venue but the ledger fold failed"
+                    "cancelled at the venue, but the mirror could not be read to record it"
                 );
             }
-            Ok(_) => {}
         }
+        // Folded from the venue's verdict once the sweep is sent.
+        Heal::TxidFold => {}
     }
+}
 
-    if !failed.is_empty() {
-        return Err(KrakenError::PartialCancel {
-            cancelled,
-            already_gone,
-            failed,
+/// What the venue answered for each txid a sweep named.
+#[derive(Default)]
+struct CancelSweep {
+    totals: CancelCount,
+    count_only: bool,
+    cancelled: Vec<TxId>,
+    already_gone: Vec<TxId>,
+    failed: Vec<CancelFailure>,
+}
+
+impl CancelSweep {
+    fn refused(&mut self, heal: Heal, txid: &TxId, err: KrakenError) {
+        // "No such order" ends a flatten only where ownership was checked; else
+        // it is a typo. The row stays open: Kraken says this for any txid not
+        // OPEN, a just-filled one included, and `QueryOrders` still folds it.
+        let nothing_left = match heal {
+            Heal::TxidFold => matches!(err, KrakenError::UnknownOrder(_)),
+            Heal::TradeHistory => false,
+        };
+        if nothing_left {
+            tracing::warn!(%txid, "the venue holds no such order; nothing to cancel");
+            self.already_gone.push(txid.clone());
+            return;
+        }
+        self.failed.push(CancelFailure {
+            txid: txid.to_string(),
+            verify_first: err.is_verify_first(),
+            error: err.to_string(),
         });
     }
-    // Same row shape the simulator's cancel prints, so a cancel reads the same
-    // before and after promotion — led by the mode, because this one closed
-    // real orders at the venue.
-    let mut out = CommandOutput::key_value(
-        vec![
-            (
-                "Mode".to_string(),
-                crate::output::mode_label(kraken_workspace::receipt::TradeMode::Live).to_string(),
-            ),
-            ("Action".to_string(), "Orders cancelled".to_string()),
-            ("Cancelled".to_string(), cancelled.len().to_string()),
-            ("Order IDs".to_string(), cancelled.join(", ")),
-        ],
-        serde_json::json!({
-            "count": cancelled.len(),
-            "cancelled": cancelled,
-            "already_gone_at_venue": already_gone,
-        }),
-    );
-    if !already_gone.is_empty() {
-        out.stamp_context_row("Already gone at the venue", &already_gone.len().to_string());
-        out.footer.push(format!(
-            "The venue holds no order with {}: nothing left to cancel there. Still recorded here \
-             until it answers for {} — see `open-orders`.",
-            already_gone.join(", "),
-            if already_gone.len() == 1 {
-                "it"
-            } else {
-                "them"
-            },
-        ));
+
+    /// Nothing cancelled and something failed: no order the sweep named can
+    /// have changed at the venue.
+    fn changed_nothing(&self) -> bool {
+        self.totals.count == 0 && self.totals.pending != Some(true) && !self.failed.is_empty()
     }
-    Ok(out)
+
+    fn into_receipt(self) -> Result<VenueCancel> {
+        if !self.failed.is_empty() {
+            return Err(self.into_failure());
+        }
+        Ok(VenueCancel::Txids {
+            totals: self.totals,
+            has_count_only: self.count_only,
+            cancelled: self.cancelled,
+            already_gone: self.already_gone,
+        })
+    }
+
+    fn into_failure(self) -> KrakenError {
+        let ids = |txids: Vec<TxId>| txids.iter().map(ToString::to_string).collect();
+        KrakenError::PartialCancel {
+            totals: self.count_only.then_some(self.totals),
+            cancelled: ids(self.cancelled),
+            already_gone: ids(self.already_gone),
+            failed: self.failed,
+        }
+    }
 }
 
 impl Execute for CancelBatch {
     async fn execute(self, ctx: &AppContext) -> Result<CommandOutput> {
-        let Self { txids, cl_ord_ids } = self;
-        validate_cancel_batch(&txids, &cl_ord_ids)?;
-        let request = rest::CancelOrderBatch {
-            orders: txids.into_iter().map(Into::into).collect(),
-            cl_ord_ids,
-        };
-        let cancelled = ctx.spot_account()?.sign(&request).await?;
-        CommandOutput::published(&cancelled)
+        let batch = kraken_types::trade::CancelOrderBatchRequest::try_from(self)?;
+        let cancelled = ctx.venues.spot().trade().cancel_batch(batch).await?;
+        CommandOutput::field_table(&cancelled)
     }
 }
 
 impl Execute for CancelAll {
     async fn execute(self, ctx: &AppContext) -> Result<CommandOutput> {
-        match workspace_guard::active_mode(ctx)? {
-            workspace_guard::ActiveMode::Paper(manifest) => {
-                super::paper::cancel_all_on_workspace(ctx, &manifest).await
+        let ledger = ctx.ledger()?;
+        match ledger {
+            Ledger::Simulated(workspace) => {
+                super::paper::cancel_all_on_workspace(ctx, workspace).await
             }
-            workspace_guard::ActiveMode::Live(manifest) => live_cancel_all(&manifest, ctx).await,
-            workspace_guard::ActiveMode::Master => master_cancel_all(ctx).await,
+            Ledger::Allocation(workspace) => live_cancel_all(workspace, ctx).await,
+            Ledger::Account(_) => master_cancel_all(ledger, ctx).await,
         }
+    }
+
+    /// Only the whole account is asked up front: a paper workspace simulates
+    /// the sweep, and a live one asks once its sync has counted its orders.
+    fn confirmation(&self, ctx: &AppContext) -> Result<Option<Confirmation>> {
+        Ok(match ctx.ledger()? {
+            Ledger::Account(_) => Some(Confirmation::new("Cancel ALL open orders?")),
+            Ledger::Simulated(_) | Ledger::Allocation(_) => None,
+        })
     }
 }
 
-async fn live_cancel_all(
-    manifest: &kraken_workspace::WorkspaceManifest,
-    ctx: &AppContext,
-) -> Result<CommandOutput> {
-    workspace_guard::warn_live_workspace(manifest);
-    let name: kraken_workspace::WorkspaceName = manifest.name.parse()?;
-    let journal =
-        kraken_workspace::Workspaces::new(crate::config::config_dir()?).journal_path(&name);
+async fn live_cancel_all(workspace: &WorkspaceLedger, ctx: &AppContext) -> Result<CommandOutput> {
     // Reconcile before collecting the sweep: without it the mirror would still
-    // list orders the venue already filled, and every one of those becomes a
-    // doomed cancel that fails the whole command.
-    let sync = super::journal_mirror::sync_live_workspace(ctx, manifest).await?;
-    let open_ids = workspace_open_order_ids(&journal, ctx)?;
+    // list orders the venue already filled, and the sweep would count and
+    // cancel orders that are gone.
+    let Reconciled { account, fold } =
+        journal_mirror::open_reconciled(ctx, workspace.journal()).await?;
+    // Released before the prompt, which can wait on a person indefinitely.
+    let state = account.into_state()?;
+    let behind = journal_mirror::account_behind(ctx, workspace).await?;
+    let open_ids = open_txids(&state);
     if open_ids.is_empty() {
-        let mut out = CommandOutput::key_value(
-            vec![("Count".to_string(), "0".to_string())],
-            serde_json::json!({ "count": 0 }),
-        );
-        sync.stamp(&mut out, &manifest.name);
+        let mut out = CommandOutput::own_table(&AllOrdersCancelled::Venue(VenueCancel::Counted(
+            CancelCount {
+                count: 0,
+                pending: None,
+            },
+        )))?;
+        LiveSync::new(workspace, fold, state, &behind).stamp(&mut out);
         return Ok(out);
     }
+    // The sync above tolerates a missing key; the prompt must not ask for a
+    // cancel that cannot be sent.
+    ctx.venues.ensure_signed_in(Credentials::Spot)?;
     ctx.confirm_destructive(&format!(
         "Cancel all {} open order(s) recorded by live workspace '{}'?",
         open_ids.len(),
-        manifest.name
+        workspace.name(),
     ))?;
-    let scope = kraken_workspace::workspace_dir(&crate::config::config_dir()?, &name);
-    let mut out = cancel_at(
-        journal,
-        &scope,
-        open_ids,
-        None,
-        None,
-        ctx,
-        Some(&manifest.name),
-    )
-    .await?;
-    // Stamped from a POST-cancel sync, for the same reason as `live_cancel`:
-    // the pre-cancel flag would vouch for a ledger the sweep just changed.
-    let sync = super::journal_mirror::sync_live_workspace(ctx, manifest).await?;
-    sync.stamp(&mut out, &manifest.name);
+    let mirror = PaperAccount::open_at(workspace.journal(), ctx.origin())?;
+    let (cancel, sync) =
+        cancel_on_allocation(mirror, workspace, &behind, &open_ids, None, ctx).await?;
+    let mut out = CommandOutput::own_table(&AllOrdersCancelled::Venue(cancel))?;
+    sync.stamp(&mut out);
     Ok(out)
 }
 
-fn workspace_open_order_ids(journal: &std::path::Path, ctx: &AppContext) -> Result<Vec<String>> {
-    let account = kraken_paper::account::PaperAccount::open_at(
-        journal.to_path_buf(),
-        kraken_paper::account::Origin::from_mcp_mode(ctx.mcp_mode),
-    )?;
-    Ok(account
-        .state()?
-        .open_orders
+fn open_txids(state: &PaperState) -> Vec<TxId> {
+    state
+        .open_orders()
         .iter()
-        .map(|order| order.id.clone())
-        .collect())
+        .map(|order| TxId::from(&order.id))
+        .collect()
 }
 
-async fn master_cancel_all(ctx: &AppContext) -> Result<CommandOutput> {
-    eprintln!("{LIVE_BANNER}");
-    // Confirm and lock the mirror before execution can succeed.
-    // The venue reports only a count, so the mirror closes
-    // every order it knows — anything it never saw is reconciliation's.
-    ctx.confirm_destructive("Cancel ALL open orders?")?;
-    cancel_all_at(super::journal_mirror::master_journal_path()?, ctx).await
-}
-
-async fn cancel_all_at(journal: std::path::PathBuf, ctx: &AppContext) -> Result<CommandOutput> {
-    let mut mirror = super::journal_mirror::open_attached_at(journal, ctx).await?;
-    let cancelled = ctx
-        .spot_account()?
-        .sign(&rest::CancelAll::default())
-        .await?;
-    let known: Vec<String> = mirror
-        .state()
-        .ok()
-        .map(|state| state.open_orders.iter().map(|o| o.id.clone()).collect())
-        .unwrap_or_default();
-    for txid in &known {
-        super::journal_mirror::mirror_cancelled(&mut mirror, txid);
+/// The account-wide count cannot identify which mirrored orders closed or
+/// filled.
+async fn master_cancel_all(ledger: &Ledger, ctx: &AppContext) -> Result<CommandOutput> {
+    let mut mirror = journal_mirror::open_mirror(ledger, ctx).await?;
+    let has_orders = !mirror.state()?.open_orders().is_empty();
+    let cancel = ctx.venues.spot().trade().cancel_all().await?;
+    if has_orders && cancel.pending != Some(true) {
+        fold_sweep(&mut mirror, "whole account", Heal::TradeHistory, ctx).await;
     }
-    CommandOutput::published(&cancelled)
+    CommandOutput::own_table(&AllOrdersCancelled::Venue(cancel.into()))
 }
 
 impl Execute for CancelAfter {
     async fn execute(self, ctx: &AppContext) -> Result<CommandOutput> {
         let Self { timeout } = self;
-        let request = rest::CancelAllOrdersAfter { timeout };
-        let switch = ctx.spot_account()?.sign(&request).await?;
-        CommandOutput::published(&switch)
+        let switch = ctx
+            .venues
+            .spot()
+            .trade()
+            .cancel_all_orders_after(timeout)
+            .await?;
+        CommandOutput::field_table(&switch)
     }
 }
 
-/// One line of live-mode visibility on every real-account trading verb
-/// — stderr, so `-o json` pipelines stay clean. Pinned by test;
-/// skills quote it.
-pub(crate) const LIVE_BANNER: &str = "live: this goes to the real Kraken account";
+/// A rationale for a live cancel, which names an order but no pair.
+/// Best-effort: the cancel is already real.
+fn record_cancel_reason(scope: &Path, order_id: &str, reason: &str) {
+    let appended = super::paper::reason_target(scope)
+        .and_then(|log| super::paper::log_cancel_at(&log, None, order_id, reason));
+    if let Err(err) = appended {
+        tracing::warn!(order_id, %err, "order cancelled but decision-log append failed");
+    }
+}
+
+/// A rationale for a live order. Best-effort like the paper path: the order is
+/// already real.
+fn record_order_reason(scope: &Path, side: OrderSide, pair: &str, txid: &str, reason: &str) {
+    let appended = super::paper::reason_target(scope)
+        .and_then(|log| super::paper::log_decision_at(&log, side, pair, txid, reason));
+    if let Err(err) = appended {
+        tracing::warn!(txid, %err, "live order placed but decision-log append failed");
+    }
+}
 
 /// The mode switch: one order vocabulary, the backend picked
 /// by the workspace the guard resolved. This boundary keeps named live
 /// workspaces from falling through to the real account.
-async fn route_order(
-    side: OrderSide,
-    order: OrderRequest,
-    ctx: &AppContext,
-) -> Result<CommandOutput> {
-    match workspace_guard::active_mode(ctx)? {
-        workspace_guard::ActiveMode::Paper(manifest) => {
-            paper_order(side, order, &manifest, ctx).await
-        }
-        workspace_guard::ActiveMode::Master => master_order(side, order, ctx).await,
-        workspace_guard::ActiveMode::Live(manifest) => {
-            live_order(side, order, &manifest, ctx).await
-        }
+async fn route_order(placement: Placement, ctx: &AppContext) -> Result<CommandOutput> {
+    let (order, asset_class) = (placement.order.clone(), placement.asset_class);
+    let ledger = ctx.ledger()?;
+    let routed = match ledger {
+        Ledger::Simulated(workspace) => paper_order(placement, workspace, ctx).await,
+        Ledger::Account(_) => master_order(placement, ledger, ctx).await,
+        Ledger::Allocation(workspace) => live_order(placement, workspace, ctx).await,
+    };
+    // Each route has released the order's lock by now.
+    match routed {
+        Err(err) => Err(with_rejection_facts(ctx, err, &order, asset_class).await),
+        placed => placed,
     }
 }
 
 async fn live_order(
-    side: OrderSide,
-    order: OrderRequest,
-    manifest: &kraken_workspace::WorkspaceManifest,
+    placement: Placement,
+    workspace: &WorkspaceLedger,
     ctx: &AppContext,
 ) -> Result<CommandOutput> {
-    live_order_at(&crate::config::config_dir()?, side, order, manifest, ctx).await
-}
-
-/// [`live_order`] against a caller-chosen config base — the unit-test seam.
-async fn live_order_at(
-    base: &std::path::Path,
-    side: OrderSide,
-    order: OrderRequest,
-    manifest: &kraken_workspace::WorkspaceManifest,
-    ctx: &AppContext,
-) -> Result<CommandOutput> {
-    ensure_paper_mappable(&order, manifest)?;
-    let canonical_pair = kraken_workspace::policy::canonical_pair(&order.pair)?;
-    kraken_workspace::policy::ensure_pair_allowed(manifest, &canonical_pair)?;
-    if !order.validate {
-        workspace_guard::warn_live_workspace(manifest);
-    }
-    let name: kraken_workspace::WorkspaceName = manifest.name.parse()?;
-    let journal = kraken_workspace::Workspaces::new(base).journal_path(&name);
+    let manifest = workspace.manifest();
+    ensure_paper_mappable(&placement, manifest)?;
+    let request = placement.request();
+    let limit = kraken_workspace::policy::ledger_price(manifest.mode, request.price)?;
+    let pair: VenuePair = request.pair.parse()?;
+    kraken_workspace::policy::ensure_pair_allowed(manifest, pair.symbol().as_str())?;
+    let order = LedgerOrder {
+        side: request.side,
+        pair,
+        volume: request.volume,
+        limit,
+    };
     // Level the ledger and check the allocation BEFORE the venue call: an
     // over-allocated workspace would otherwise record real orders against
     // money the account no longer holds.
-    let sync = super::journal_mirror::sync_live_workspace_at(base, ctx, manifest).await?;
-    ensure_backed(manifest, &sync, side, &canonical_pair)?;
-    // Price the spend before the journal opens: the ask fetch is a venue
-    // round-trip and the lock below should span only the check and the order.
-    let spend = if acquires(side, &canonical_pair, &sync.backing().asset)? {
-        // The exit is never refused, so it carries no gate figure.
-        None
-    } else {
-        Some(gate_spend(ctx, side, &canonical_pair, &order).await?)
-    };
-    // A pending market order reserves its spend until the fill folds: with a
-    // zero reservation, every order until reconciliation would pass the funds
-    // check against money already committed. Exits too — skipping their
-    // refusal must not skip their reservation — but priced best-effort, so
-    // an unpriceable exit is still never blocked.
-    let market_valuation = if !order.r#type.eq_ignore_ascii_case("market") {
-        None
-    } else if let Some((_, price)) = spend {
-        Some(price)
-    } else if order.validate {
-        // A dry run mirrors nothing; pricing it would fund nothing.
-        None
-    } else {
-        exit_market_valuation(ctx, side, &canonical_pair).await
+    let sync = journal_mirror::sync_live_workspace(ctx, workspace).await?;
+    let gate = sync.allocation();
+    let order = match gate.screen(order)? {
+        Screened::Priced(order) => order,
+        // Priced before the journal opens: the ask fetch is a venue round-trip
+        // and the lock below should span only the check and the order.
+        Screened::AtMarket(order) => {
+            let ask = market_ask(ctx, order.pair()).await;
+            order.at(ask)?
+        }
     };
     // Open the mirror BEFORE the funds check: its writer lock serializes
     // concurrent trades, so the ledger checked here is the ledger this order
     // lands on — two parallel orders cannot both pass against one snapshot.
     // A validate-only request places nothing, so no mirror and no race.
-    let mirror = if order.validate {
+    let mut mirror = if request.validate {
         None
     } else {
-        Some(super::journal_mirror::open_attached_at(journal.clone(), ctx).await?)
+        Some(PaperAccount::open_at(workspace.journal(), ctx.origin())?)
     };
-    if let Some((volume, price)) = spend {
-        let state = match &mirror {
-            Some(mirror) => mirror.state()?,
-            None => sync.state(),
-        };
-        ensure_allocation_funds(manifest, &sync, state, side, &canonical_pair, volume, price)?;
-    }
-    let mut out = master_order_on(mirror, &journal, side, order, market_valuation, ctx).await?;
+    let ledger = match &mirror {
+        Some(mirror) => mirror.state()?,
+        None => sync.ledger(),
+    };
+    let admitted = gate.admit(&order, ledger)?;
+    // A pending market order reserves its spend until the fill folds: with a
+    // zero reservation, every order until reconciliation would pass the funds
+    // check against money already committed.
+    let mut out = master_order_on(
+        mirror.as_mut(),
+        workspace.scope(),
+        placement,
+        admitted.valuation(),
+        ctx,
+    )
+    .await?;
     // The receipt's spendable figure must carry the order it reports: the
     // sync's snapshot predates the reservation just booked. Best-effort like
-    // the mirror itself — the order is already real, so a failed re-read
+    // the mirror itself — the order is already real, so an unreadable mirror
     // falls back to the sync's figure rather than failing the receipt.
-    match kraken_paper::account::PaperAccount::open_at(
-        journal,
-        kraken_paper::account::Origin::from_mcp_mode(ctx.mcp_mode),
-    )
-    .and_then(|account| Ok(account.state()?.available_balance(&sync.backing().asset)))
-    {
-        Ok(spendable) => sync.stamp_with_spendable(&mut out, &manifest.name, spendable),
+    let ledger = match &mirror {
+        Some(mirror) => mirror.state(),
+        None => Ok(sync.ledger()),
+    };
+    match ledger {
+        Ok(ledger) => sync.stamp_with_spendable(&mut out, gate.spendable(ledger)),
         Err(err) => {
             tracing::warn!(%err, "receipt stamped with the pre-order spendable figure");
-            sync.stamp(&mut out, &manifest.name);
+            sync.stamp(&mut out);
         }
     }
     Ok(out)
 }
 
-/// Refuse an order that would spend more of an allocation the account can no
-/// longer stand behind — or cannot currently be shown to stand behind — but
-/// never the order that gets the user out.
-///
-/// The CLI enforces the allocation; Kraken does not. Another tool on the same
-/// key can spend allocated funds at any time, which is exactly the case this
-/// catches — and why the refusal names the numbers instead of asserting a
-/// boundary that does not exist at the venue. An unreadable balance fails the
-/// same direction: `workspace create` refuses an allocation it cannot verify,
-/// and letting orders spend against one would make the outage the loophole.
-///
-/// The exemption is deliberately not "sells": in a BTC-denominated workspace,
-/// selling BTC is what spends the allocation and buying it back is the exit, so
-/// a side-based rule would trap that user and wave through the harmful
-/// direction. What matters is which leg the allocated asset is on. Refusing the
-/// acquiring order too would leave real exposure with no way out through the
-/// workspace, and an unbacked allocation is a reason to stop adding risk, never
-/// a reason to hold someone in a position.
-fn ensure_backed(
-    manifest: &kraken_workspace::WorkspaceManifest,
-    sync: &super::journal_mirror::LiveSync,
-    side: OrderSide,
-    canonical_pair: &str,
-) -> Result<()> {
-    use kraken_workspace::backing::BackingStatus;
-    let backing = sync.backing();
-    let asset = &backing.asset;
-    if acquires(side, canonical_pair, asset)? {
-        return Ok(());
-    }
-    match backing.status {
-        BackingStatus::Backed => Ok(()),
-        BackingStatus::OverAllocated => Err(KrakenError::Refused {
-            message: format!(
-                "workspace '{}' is over-allocated, so it will not spend more {asset}: {}. An \
-                 order that pays {asset} back into the workspace — closing a position — is still \
-                 allowed; otherwise move funds into the account until it covers the allocation.",
-                manifest.name,
-                backing.summary()
-            ),
-            refusal: Box::new(crate::errors::Refusal::OverAllocated {
-                workspace: manifest.name.clone(),
-                backing: backing.clone(),
-            }),
-        }),
-        BackingStatus::Unverified => Err(KrakenError::Refused {
-            message: format!(
-                "workspace '{}' cannot verify the account behind its allocation, so it will not \
-                 spend more {asset}: {}. An order that pays {asset} back into the workspace — \
-                 closing a position — is still allowed; fix what the summary names — credentials, \
-                 venue connectivity, or an unreadable workspace — then retry.",
-                manifest.name,
-                backing.summary()
-            ),
-            refusal: Box::new(crate::errors::Refusal::Unverified {
-                workspace: manifest.name.clone(),
-                backing: backing.clone(),
-            }),
-        }),
-    }
-}
-
-/// Whether filling this order pays `asset` INTO the workspace.
-///
-/// A buy spends the quote to acquire the base; a sell the reverse. A pair
-/// carrying `asset` on neither leg cannot reduce the shortfall, so it counts as
-/// spending — the conservative side, and it still leaves the allocated asset's
-/// own exit open.
-fn acquires(side: OrderSide, canonical_pair: &str, asset: &str) -> Result<bool> {
-    let (_, base, quote) = kraken_paper::parse_pair(canonical_pair)?;
-    let acquired = match side {
-        OrderSide::Buy => base,
-        OrderSide::Sell => quote,
-    };
-    Ok(acquired.eq_ignore_ascii_case(asset))
-}
-
-/// The `(volume, price)` the funds gate values a spending order at.
-///
-/// A market buy is priced at the venue's current ask even when a `--price`
-/// came along — the venue ignores that price, so gating at it would let a
-/// token `--price 0.01` walk an arbitrarily large market order through the
-/// budget. Fail closed when no usable ask is readable: an unpriceable order
-/// must not be the one order that bypasses the budget. A sell spends the base
-/// leg, so its requirement is the volume itself and no price enters it.
-async fn gate_spend(
-    ctx: &AppContext,
-    side: OrderSide,
-    canonical_pair: &str,
-    order: &OrderRequest,
-) -> Result<(Decimal, Decimal)> {
-    let volume: Decimal = order.volume.parse().map_err(|_| {
-        KrakenError::Validation(format!("Volume '{}' is not a number", order.volume))
-    })?;
-    kraken_paper::validate_money(volume, "Volume")?;
-    let price = match side {
-        OrderSide::Sell => Decimal::ZERO,
-        OrderSide::Buy if order.r#type.eq_ignore_ascii_case("market") => {
-            let (api_pair, _, _) = kraken_paper::parse_pair(canonical_pair)?;
-            let (ask, _) = super::paper::fetch_ticker_price(ctx.spot(), &api_pair).await?;
-            kraken_paper::validate_money(ask, "Ask")?;
-            ask
-        }
-        OrderSide::Buy => match order.price.as_deref() {
-            Some(price) => {
-                let price: Decimal = price.parse().map_err(|_| {
-                    KrakenError::Validation(format!("Price '{price}' is not a number"))
-                })?;
-                kraken_paper::validate_money(price, "Price")?;
-                price
-            }
-            None => {
-                return Err(KrakenError::Validation(
-                    "order --type limit requires --price".into(),
-                ));
-            }
-        },
-    };
-    Ok((volume, price))
-}
-
-/// The valuation funding an exit market order's reservation.
-///
-/// Best-effort by the exit doctrine: pricing must never become refusing, so
-/// an unreadable ask books no reservation instead of failing the order. A
-/// sell needs no valuation at all — its commitment is the base volume it
-/// names, and the mirror books that without a price.
-async fn exit_market_valuation(
-    ctx: &AppContext,
-    side: OrderSide,
-    canonical_pair: &str,
-) -> Option<Decimal> {
-    if matches!(side, OrderSide::Sell) {
-        return None;
-    }
-    let ask: Result<Decimal> = async {
-        let (api_pair, _, _) = kraken_paper::parse_pair(canonical_pair)?;
-        let (ask, _) = super::paper::fetch_ticker_price(ctx.spot(), &api_pair).await?;
-        kraken_paper::validate_money(ask, "Ask")?;
-        Ok(ask)
-    }
-    .await;
-    match ask {
-        Ok(ask) => Some(ask),
-        Err(err) => {
-            tracing::warn!(
-                %err,
-                pair = canonical_pair,
-                "exit market buy books no reservation: ask unreadable"
-            );
-            None
-        }
-    }
-}
-
-/// Refuse an order the workspace's own ledger cannot fund, before the venue
-/// sees it. [`ensure_backed`] guards the account behind the allocation; this
-/// guards the allocation itself, and shares the exemption doctrine: the
-/// caller skips it entirely for the order that pays the allocated asset back
-/// in — an exit is never refused.
-fn ensure_allocation_funds(
-    manifest: &kraken_workspace::WorkspaceManifest,
-    sync: &super::journal_mirror::LiveSync,
-    state: &kraken_paper::PaperState,
-    side: OrderSide,
-    canonical_pair: &str,
-    volume: Decimal,
-    price: Decimal,
-) -> Result<()> {
-    let Some(shortfall) = allocation_shortfall(state, side, canonical_pair, volume, price)? else {
-        return Ok(());
-    };
-    // Normalized so "60000.0" and "3.48440" read (and serialize) as the
-    // figures they are, in prose, rows, and envelope fields alike.
-    let available = shortfall.available.normalize();
-    let required = shortfall.required.normalize();
-    Err(KrakenError::Refused {
-        message: format!(
-            "Insufficient {funding} in live workspace '{workspace}': available {available}, \
-             required {required}. The workspace spends only its own allocation ledger; reduce the \
-             order or cancel resting orders to free reserves.{stale}",
-            funding = shortfall.funding,
-            workspace = manifest.name,
-            stale = if sync.reconciled() {
-                ""
-            } else {
-                " The ledger could not be fully confirmed against the venue, so the available \
-                 figure may be stale."
-            }
-        ),
-        refusal: Box::new(crate::errors::Refusal::AllocationBudget {
-            workspace: manifest.name.clone(),
-            funding: shortfall.funding,
-            available,
-            required,
-            reconciled: sync.reconciled(),
-        }),
-    })
-}
-
-/// A spend the ledger cannot cover, in the order's funding asset.
-#[derive(Debug)]
-struct Shortfall {
-    funding: String,
-    required: Decimal,
-    available: Decimal,
-}
-
-/// The order's spend set against what the ledger holds free of reservations:
-/// `Some` when the ledger cannot fund it, `None` when it can.
-///
-/// Fee-free on purpose, matching the reservations `commitment` books in the
-/// journal mirror: the venue charges its own fee, and padding by the contract's
-/// simulated rate would refuse orders the venue itself accepts — so this
-/// figure and `workspace balance` always agree.
-fn allocation_shortfall(
-    state: &kraken_paper::PaperState,
-    side: OrderSide,
-    canonical_pair: &str,
-    volume: Decimal,
-    price: Decimal,
-) -> Result<Option<Shortfall>> {
-    let (funding, required) = spend_requirement(side, canonical_pair, volume, price)?;
-    let available = state.available_balance(&funding);
-    Ok((required > available).then_some(Shortfall {
-        funding,
-        required,
-        available,
-    }))
-}
-
-/// What the order spends, in which asset: a buy spends the quote at
-/// `volume × price`, a sell spends the base by volume.
-fn spend_requirement(
-    side: OrderSide,
-    canonical_pair: &str,
-    volume: Decimal,
-    price: Decimal,
-) -> Result<(String, Decimal)> {
-    let (_, base, quote) = kraken_paper::parse_pair(canonical_pair)?;
-    match side {
-        OrderSide::Buy => {
-            let required = volume.checked_mul(price).ok_or_else(|| {
-                KrakenError::Validation("order volume times price overflows".into())
-            })?;
-            Ok((quote, required))
-        }
-        OrderSide::Sell => Ok((base, volume)),
-    }
+async fn market_ask(ctx: &AppContext, pair: &VenuePair) -> Result<Decimal> {
+    Ok(ctx.venues.spot().market().quote(pair).await?.ask)
 }
 
 /// The explicit paper mapping: market/limit, price, --validate, and
 /// --reason cross 1:1; any other set flag is refused naming the parameter —
 /// honest validation, never silent degradation.
 fn ensure_paper_mappable(
-    order: &OrderRequest,
+    placement: &Placement,
     manifest: &kraken_workspace::WorkspaceManifest,
 ) -> Result<()> {
+    // Exhaustive: a request field added here must be mapped or refused.
+    let kraken_types::trade::OrderRequest {
+        side: _,
+        pair: _,
+        volume: _,
+        order_type,
+        price: _,
+        price2,
+        leverage,
+        oflags,
+        reduce_only,
+        stp_type,
+        trigger,
+        time_in_force,
+        display_vol,
+        start_time,
+        expire_time,
+        deadline,
+        userref,
+        cl_ord_id,
+        conditional_close,
+        validate: _,
+    } = placement.request();
+    // Keyed by the clap ids of `order buy`'s arguments, which name the flags.
     let unsupported: &[(&str, bool)] = &[
-        ("--price2", order.price2.is_some()),
-        ("--displayvol", order.displayvol.is_some()),
-        ("--trigger", order.trigger.is_some()),
-        ("--leverage", order.leverage.is_some()),
-        ("--reduce-only", order.reduce_only),
-        ("--timeinforce", order.timeinforce.is_some()),
-        ("--start-time", order.start_time.is_some()),
-        ("--expire-time", order.expire_time.is_some()),
-        ("--userref", order.userref.is_some()),
-        ("--cl-ord-id", order.cl_ord_id.is_some()),
-        ("--oflags", order.oflags.is_some()),
-        ("--stptype", order.stptype.is_some()),
-        ("--close-ordertype", order.close_ordertype.is_some()),
-        ("--close-price", order.close_price.is_some()),
-        ("--close-price2", order.close_price2.is_some()),
-        ("--deadline", order.deadline.is_some()),
-        ("--asset-class", order.asset_class.is_some()),
+        ("price2", price2.is_some()),
+        ("displayvol", display_vol.is_some()),
+        ("trigger", trigger.is_some()),
+        ("leverage", leverage.is_some()),
+        ("reduce_only", *reduce_only == Some(true)),
+        ("timeinforce", time_in_force.is_some()),
+        ("start_time", start_time.is_some()),
+        ("expire_time", expire_time.is_some()),
+        ("userref", userref.is_some()),
+        ("cl_ord_id", cl_ord_id.is_some()),
+        ("oflags", !oflags.is_empty()),
+        ("stptype", stp_type.is_some()),
+        ("close_ordertype", conditional_close.is_some()),
+        ("deadline", deadline.is_some()),
+        // Paper prices from the unscoped pair catalog, so only a class that
+        // scopes the request is one it cannot honour.
+        (
+            "asset_class",
+            placement
+                .asset_class
+                .and_then(crate::venue::pair_class)
+                .is_some(),
+        ),
     ];
-    if let Some((flag, _)) = unsupported.iter().find(|(_, set)| *set) {
-        return Err(kraken_workspace::policy::unsupported(
-            &format!("order {flag}"),
-            &manifest.name,
-            manifest.mode,
-        )
-        .into());
+    let flag = long_flag::<OrderRequest>;
+    if let Some((id, _)) = unsupported.iter().find(|(_, set)| *set) {
+        return Err(manifest.unsupported(format!("order {}", flag(id))).into());
     }
-    if !order.r#type.eq_ignore_ascii_case("market") && !order.r#type.eq_ignore_ascii_case("limit") {
-        return Err(kraken_workspace::policy::unsupported(
-            &format!("order --type {}", order.r#type),
-            &manifest.name,
-            manifest.mode,
-        )
-        .into());
+    if !matches!(order_type, Type::Market | Type::Limit) {
+        return Err(manifest
+            .unsupported(format!("order {} {order_type}", flag("type")))
+            .into());
     }
     Ok(())
 }
 
 async fn paper_order(
-    side: OrderSide,
-    order: OrderRequest,
-    manifest: &kraken_workspace::WorkspaceManifest,
+    mut placement: Placement,
+    workspace: &WorkspaceLedger,
     ctx: &AppContext,
 ) -> Result<CommandOutput> {
-    use kraken_workspace::receipt::{
-        OrderReceipt, PaperFill, ReceiptCore, ReceiptStatus, TradeMode,
-    };
-    ensure_paper_mappable(&order, manifest)?;
+    let manifest = workspace.manifest();
+    ensure_paper_mappable(&placement, manifest)?;
+    let cost = placement.cost.take();
+    let request = placement.request();
+    let order_type = request.order_type.to_string();
     let routed = super::paper::RoutedOrder {
-        side,
-        pair: &order.pair,
-        volume: &order.volume,
-        order_type: &order.r#type,
-        price: order.price.as_deref(),
-        reason: order.reason.as_deref(),
+        side: request.side,
+        pair: &request.pair,
+        volume: request.volume,
+        order_type: &order_type,
+        price: kraken_workspace::policy::ledger_price(manifest.mode, request.price)?,
+        reason: placement.reason.as_deref(),
     };
-    if order.validate {
-        super::paper::validate_routed_order(ctx, manifest, routed).await?;
-        return receipt_output(OrderReceipt {
-            core: ReceiptCore {
-                mode: TradeMode::Paper,
-                status: ReceiptStatus::Validated,
-                order_id: None,
-                // Canonical, matching the placed receipts: `--validate` must
-                // report the pair the real order would carry.
-                pair: Some(
-                    kraken_paper::parse_pair(&order.pair)
-                        .map_or_else(|_| order.pair.to_uppercase(), |(api, _, _)| api),
-                ),
-                side: Some(side),
-                order_type: Some(order.r#type.to_lowercase()),
-                volume: order.volume.parse().ok(),
-                price: order.price.as_deref().and_then(|p| p.parse().ok()),
-            },
-            venue: None,
-            paper: None,
-        });
+    if !request.validate {
+        return super::paper::place_routed_order(ctx, workspace, routed, cost).await;
     }
-    let placement = super::paper::place_routed_order(ctx, manifest, routed).await?;
-    let receipt = match placement {
-        super::paper::PaperPlacement::Limit { order: placed } => OrderReceipt {
-            core: ReceiptCore {
-                mode: TradeMode::Paper,
-                status: ReceiptStatus::Submitted,
-                order_id: Some(placed.id),
-                pair: Some(placed.pair),
-                side: Some(side),
-                order_type: Some("limit".into()),
-                volume: Some(placed.volume),
-                price: Some(placed.price),
-            },
-            venue: None,
-            paper: None,
-        },
-        super::paper::PaperPlacement::Market { trade } => OrderReceipt {
-            core: ReceiptCore {
-                mode: TradeMode::Paper,
-                status: ReceiptStatus::Filled,
-                order_id: Some(trade.order_id.clone()),
-                pair: Some(trade.pair.clone()),
-                side: Some(side),
-                order_type: Some("market".into()),
-                volume: Some(trade.volume),
-                price: Some(trade.price),
-            },
-            venue: None,
-            paper: Some(PaperFill {
-                trade_id: Some(trade.id),
-                fee: Some(trade.fee),
-                cost: Some(trade.cost),
-            }),
-        },
-    };
-    // Show where the fill landed — the active session (or `none`) and the
-    // workspace, the same Run/Workspace rows `explain pnl` stamps.
-    let mut out = receipt_output(receipt)?;
-    let run = match kraken_workspace::session::active(&ctx.scoped_base()?) {
-        Ok(Some((session_id, _))) => session_id.to_string(),
-        _ => "none".to_string(),
-    };
-    out.stamp_session(&run);
-    out.stamp_workspace(&manifest.name);
-    Ok(out)
+    super::paper::validate_routed_order(ctx, workspace, routed).await?;
+    CommandOutput::own_table(&OrderReceipt {
+        core: ReceiptCore::requested(TradeMode::Paper, ReceiptStatus::Validated, None, request),
+        venue: None,
+        paper: None,
+        cost: cost.map(CostOutcome::Estimated),
+    })
 }
 
 async fn master_order(
-    side: OrderSide,
-    order: OrderRequest,
+    placement: Placement,
+    ledger: &Ledger,
     ctx: &AppContext,
 ) -> Result<CommandOutput> {
-    // A validate-only request executes nothing, so no banner.
-    if !order.validate {
-        eprintln!("{LIVE_BANNER}");
-    }
-    let mut out = master_order_at(
-        super::journal_mirror::master_journal_path()?,
-        side,
-        order,
-        ctx,
-    )
-    .await?;
+    // A validate-only request places nothing, so no mirror.
+    let mut mirror = if placement.request().validate {
+        None
+    } else {
+        Some(journal_mirror::open_mirror(ledger, ctx).await?)
+    };
+    // No allocation gate on the whole-account path, so a market order stays
+    // unvalued and books no reservation; a relative price is Kraken's to
+    // resolve, so it books none either.
+    let valuation = placement.request().price.and_then(Price::absolute);
+    let mut out =
+        master_order_on(mirror.as_mut(), ledger.scope(), placement, valuation, ctx).await?;
     // Name the scope rather than letting its absence imply it: a live workspace
     // adds `Scope: … allocation …` here, so an unlabelled table would leave the
     // widest-reaching order in the CLI as the one that says least about itself.
@@ -1030,977 +774,752 @@ async fn master_order(
     Ok(out)
 }
 
-/// [`master_order`] with a caller-chosen mirror journal — the unit-test seam.
-async fn master_order_at(
-    journal: std::path::PathBuf,
-    side: OrderSide,
-    order: OrderRequest,
-    ctx: &AppContext,
-) -> Result<CommandOutput> {
-    // Open the mirror before the venue call: a busy journal
-    // refuses before money moves, and its writer lock serializes concurrent
-    // trades. A validate-only request places nothing, so no mirror.
-    let mirror = if order.validate {
-        None
-    } else {
-        Some(super::journal_mirror::open_attached_at(journal.clone(), ctx).await?)
-    };
-    // No allocation gate on the whole-account path, so a market order stays
-    // unvalued and books no reservation.
-    master_order_on(mirror, &journal, side, order, None, ctx).await
-}
-
-/// [`master_order_at`] on an already-opened mirror — the live path opens it
-/// before its funds gate so the check and the submission share one lock
-/// window, leaving no gap for a concurrent order to pass against the same
-/// ledger snapshot. `market_valuation` is the price that gate admitted a
-/// market order at, mirrored as its reservation.
+/// Takes an already-opened mirror so the live path's funds check, submission
+/// and receipt share one lock window. The mirror reserves the order at
+/// `valuation`.
 async fn master_order_on(
-    mut mirror: Option<kraken_paper::account::PaperAccount>,
-    journal: &std::path::Path,
-    side: OrderSide,
-    order: OrderRequest,
-    market_valuation: Option<Decimal>,
+    mirror: Option<&mut PaperAccount>,
+    decision_scope: &Path,
+    placement: Placement,
+    valuation: Option<Decimal>,
     ctx: &AppContext,
 ) -> Result<CommandOutput> {
-    use kraken_workspace::receipt::{OrderReceipt, ReceiptCore, ReceiptStatus, TradeMode};
-    let decision_scope = journal
-        .parent()
-        .ok_or_else(|| KrakenError::Config("journal path has no parent".into()))?
-        .to_path_buf();
-    let facts = (
-        order.pair.clone(),
-        order.volume.clone(),
-        order.r#type.clone(),
-        order.price.clone(),
-        order.validate,
-        order.reason.clone(),
-    );
-    let request = add_order_request(side, order)?;
-    let added = ctx.spot_account()?.sign(&request).await?;
-
-    let (pair, volume, order_type, price, validated, reason) = facts;
-    let txid = added
-        .txid
-        .as_ref()
-        .and_then(|ids| ids.first())
-        .map(ToString::to_string);
-    if let (Some(mirror), Some(txid)) = (mirror.as_mut(), txid.as_deref()) {
-        let market = order_type.eq_ignore_ascii_case("market");
-        let paper_type = if market {
-            kraken_paper::PaperOrderType::Market
-        } else {
-            kraken_paper::PaperOrderType::Limit
-        };
-        super::journal_mirror::mirror_submitted(
-            mirror,
-            txid,
-            side,
-            &pair,
-            paper_type,
-            volume.parse().unwrap_or_default(),
-            // A market order is valued at the gate's own estimate — never at
-            // a --price the venue ignores, which would let a token figure
-            // shrink the reservation.
-            if market {
-                market_valuation
-            } else {
-                price.as_deref().and_then(|p| p.parse().ok())
-            },
-        );
-        if let Some(reason) = reason.as_deref() {
-            // Best-effort like the paper path: the order is already real.
-            if let Err(err) =
-                super::paper::log_routed_decision_at(&decision_scope, side, &pair, txid, reason)
-            {
-                tracing::warn!(txid, %err, "live order placed but decision-log append failed");
-            }
-        }
-    }
-    receipt_output(OrderReceipt {
-        core: ReceiptCore {
-            mode: TradeMode::Live,
-            status: if validated {
-                ReceiptStatus::Validated
-            } else {
-                ReceiptStatus::Submitted
-            },
-            order_id: txid,
-            // The same canonical form the paper receipt reports, so `pair` does
-            // not change spelling when a strategy is promoted. Falls back to the
-            // raw request for a pair the canonicaliser does not know, rather
-            // than failing an order the venue already accepted.
-            pair: Some(
-                kraken_paper::parse_pair(&pair)
-                    .map_or_else(|_| pair.to_uppercase(), |(api_pair, _, _)| api_pair),
-            ),
-            side: Some(side),
-            order_type: Some(order_type.to_lowercase()),
-            volume: volume.parse().ok(),
-            price: price.as_deref().and_then(|p| p.parse().ok()),
-        },
-        venue: Some(published_json(&added)?),
-        paper: None,
-    })
-}
-
-/// Render an order receipt: one labelled table for paper and live alike.
-///
-/// `order buy` is the verb that survives promotion unchanged, so its receipt is
-/// the one place a user most needs to see which kind of money just moved. The
-/// untyped fallback this replaced dumped the JSON keys alphabetically and put
-/// `mode: live` lowercase between `order_id` and `pair` — the single most
-/// consequential fact in the CLI, rendered as its least prominent row.
-fn receipt_output(receipt: kraken_workspace::receipt::OrderReceipt) -> Result<CommandOutput> {
-    let data = serde_json::to_value(&receipt)
-        .map_err(|e| KrakenError::Parse(format!("receipt serialization failed: {e}")))?;
-    Ok(CommandOutput::key_value(receipt_rows(&receipt), data))
-}
-
-fn receipt_rows(receipt: &kraken_workspace::receipt::OrderReceipt) -> Vec<(String, String)> {
-    use kraken_workspace::receipt::ReceiptStatus;
-    let core = &receipt.core;
-    let mut rows = vec![
-        (
-            "Mode".to_string(),
-            crate::output::mode_label(core.mode).to_string(),
-        ),
-        ("Action".to_string(), receipt_action(core)),
-    ];
-    let mut push = |label: &str, value: Option<String>| {
-        if let Some(value) = value {
-            rows.push((label.to_string(), value));
-        }
-    };
-    push("Order ID", core.order_id.clone());
-    push("Pair", core.pair.clone());
-    push("OrderSide", core.side.map(|s| s.to_string()));
-    push("Type", core.order_type.clone());
-    push(
-        "Volume",
-        core.volume.map(|v| format!("{:.8}", rounded(v, 8))),
-    );
-    push("Price", core.price.map(|p| format!("{:.2}", rounded(p, 2))));
-    if let Some(fill) = &receipt.paper {
-        push("Trade ID", fill.trade_id.clone());
-        push("Fee", fill.fee.map(|f| format!("{:.4}", rounded(f, 4))));
-        push("Cost", fill.cost.map(|c| format!("{:.2}", rounded(c, 2))));
-    }
-    if core.status == ReceiptStatus::Validated {
-        rows.push((
-            "Placed".to_string(),
-            "no — --validate only checked the order".to_string(),
-        ));
-    }
-    rows
-}
-
-/// The one-line "what just happened", worded as the paper verbs word it so the
-/// two surfaces read alike.
-fn receipt_action(core: &kraken_workspace::receipt::ReceiptCore) -> String {
-    use kraken_workspace::receipt::ReceiptStatus;
-    let side = core
-        .side
-        .map_or_else(|| "order".to_string(), |s| s.to_string());
-    // Capitalized to read as the sentence the paper verbs already print
-    // ("Market buy executed"), so the two surfaces sound like one CLI.
-    let kind = match core.order_type.as_deref() {
-        Some("market") => "Market",
-        Some("limit") => "Limit",
-        Some(other) => return format!("{other} {side}: {:?}", core.status),
-        None => "Order",
-    };
-    match core.status {
-        ReceiptStatus::Validated => format!("{kind} {side} validated, NOT placed"),
-        // A market order the simulator handles comes back `Filled`, so this arm
-        // is the venue's: it accepted the order but has not reported the fill
-        // yet. Saying only "placed" next to paper's "executed" would read as a
-        // market order that failed to fill.
-        ReceiptStatus::Submitted if kind == "Market" => {
-            format!("Market {side} placed at the venue; the fill lands on the next read")
-        }
-        ReceiptStatus::Submitted => format!("{kind} {side} order placed"),
-        ReceiptStatus::Filled => format!("{kind} {side} executed"),
-        ReceiptStatus::Cancelled => format!("{kind} {side} cancelled"),
-    }
-}
-
-/// The command line's order, checked once into a request Kraken can only
-/// accept or reject on its merits: every type-dependent price rule is enforced
-/// by building the [`OrderKind`].
-fn add_order_request(side: OrderSide, order: OrderRequest) -> Result<rest::AddOrder> {
-    let OrderRequest {
-        pair,
-        volume,
-        r#type,
-        price: limit,
-        // Decision-log rationale, consumed by the routing layer — never a
-        // venue parameter.
-        reason: _,
-        price2,
-        displayvol,
-        trigger,
-        leverage,
-        reduce_only,
-        timeinforce,
-        start_time,
-        expire_time,
-        userref,
-        cl_ord_id,
-        oflags,
-        stptype,
-        close_ordertype,
-        close_price,
-        close_price2,
-        deadline,
-        validate,
+    let Placement {
+        order,
+        cost,
         asset_class,
-    } = order;
-    let kind = order_kind(&r#type, limit, price2, displayvol, trigger)?;
-    let tag = match (userref, cl_ord_id) {
-        (Some(_), Some(_)) => {
-            return Err(KrakenError::Validation(
-                "userref and cl_ord_id are mutually exclusive".into(),
-            ));
+        reason,
+    } = placement;
+    let placed = ctx.venues.spot().trade().order(&order, asset_class).await?;
+
+    let request = order.request();
+    if let (Some(mirror), Some(txid)) = (mirror, placed.txid.as_ref()) {
+        journal_mirror::mirror_submitted(mirror, txid, request, valuation);
+        if let Some(reason) = reason.as_deref() {
+            record_order_reason(
+                decision_scope,
+                request.side,
+                &request.pair,
+                txid.as_str(),
+                reason,
+            );
         }
-        (Some(userref), None) => Some(OrderTag::UserRef(userref)),
-        (None, Some(id)) => Some(OrderTag::ClientOrderId(id)),
-        (None, None) => None,
+    }
+    let status = if request.validate {
+        ReceiptStatus::Validated
+    } else {
+        ReceiptStatus::Submitted
     };
-    let close = match (close_ordertype, close_price, close_price2) {
-        (None, None, None) => None,
-        (None, _, _) => {
-            return Err(KrakenError::Validation(
-                "close_ordertype is required when close_price or close_price2 is set".into(),
-            ));
-        }
-        (Some(kind), close_price, close_price2) => Some(rest::CloseOrder {
-            kind: rest_bridge::token("--close-ordertype", &kind, CLOSE_TYPES)?,
-            price: close_price.as_deref().map(price).transpose()?,
-            price2: close_price2.as_deref().map(price).transpose()?,
-        }),
+    let cost = if let Some(cost) = cost {
+        Some(CostOutcome::Estimated(cost))
+    } else if request.validate {
+        validated_cost(ctx, &order, asset_class).await
+    } else {
+        None
     };
-    Ok(rest::AddOrder {
-        pair: Pair::from(pair),
-        side,
-        volume: rest_bridge::amount("volume", &volume)?,
-        kind,
-        leverage,
-        reduce_only,
-        time_in_force: timeinforce
-            .map(|tif| {
-                rest_bridge::token("--timeinforce", &tif.to_uppercase(), "GTC, IOC, GTD, FOK")
-            })
-            .transpose()?,
-        starttm: start_time,
-        expiretm: expire_time,
-        tag,
-        oflags: oflags
-            .map(|flags| {
-                rest_bridge::token::<CommaList<_>>(
-                    "--oflags",
-                    &flags,
-                    "post, fcib, fciq, nompp, viqc",
-                )
-            })
-            .transpose()?
-            .unwrap_or_default(),
-        stptype: stptype
-            .map(|stp| {
-                rest_bridge::token(
-                    "--stptype",
-                    &stp,
-                    "cancel-newest, cancel-oldest, cancel-both",
-                )
-            })
-            .transpose()?,
-        close,
-        deadline,
-        validate,
-        asset_class: asset_class.as_deref().map(rest_bridge::open_asset_class),
+    CommandOutput::own_table(&OrderReceipt {
+        core: ReceiptCore::requested(
+            TradeMode::Live,
+            status,
+            placed.txid.as_ref().map(ToString::to_string),
+            request,
+        ),
+        venue: Some(published_json(&placed.reply)?),
+        paper: None,
+        cost,
     })
 }
 
-const CLOSE_TYPES: &str = "limit, iceberg, stop-loss, take-profit, stop-loss-limit, \
-                           take-profit-limit, trailing-stop, trailing-stop-limit";
-const TWO_PRICE_TYPES: [Type; 3] = [
-    Type::StopLossLimit,
-    Type::TakeProfitLimit,
-    Type::TrailingStopLimit,
-];
-const TRIGGERED_TYPES: [Type; 6] = [
-    Type::StopLoss,
-    Type::StopLossLimit,
-    Type::TakeProfit,
-    Type::TakeProfitLimit,
-    Type::TrailingStop,
-    Type::TrailingStopLimit,
-];
-
-/// One order type and the prices it takes. The rules Kraken applies per type
-/// (a limit needs a price, only a stop has a trigger) decide which variant can
-/// be built, so a request that breaks one never reaches the exchange.
-fn order_kind(
-    order_type: &str,
-    limit: Option<String>,
-    price2: Option<String>,
-    displayvol: Option<String>,
-    trigger: Option<String>,
-) -> Result<OrderKind> {
-    let required = |value: Option<String>, what: &str| {
-        value.ok_or_else(|| {
-            KrakenError::Validation(format!("{what} is required for {order_type} orders"))
-        })
-    };
-    let kind: Type = rest_bridge::token("--type", order_type, &Type::iter().join(", "))?;
-    if price2.is_some() && !TWO_PRICE_TYPES.contains(&kind) {
-        return Err(KrakenError::Validation(format!(
-            "--price2 is only valid for {} orders",
-            TWO_PRICE_TYPES.iter().join(", ")
-        )));
-    }
-    let trigger = match trigger {
-        Some(_) if !TRIGGERED_TYPES.contains(&kind) => {
-            return Err(KrakenError::Validation(format!(
-                "--trigger is only valid for {} orders",
-                TRIGGERED_TYPES.iter().join(", ")
-            )));
+/// A refusal whose code names facts the caller fixes the order with gets
+/// them: the pair's limits, or the margin shortfall. A failed read keeps the
+/// code without them.
+async fn with_rejection_facts(
+    ctx: &AppContext,
+    mut err: KrakenError,
+    order: &ValidOrder,
+    asset_class: Option<AssetClass>,
+) -> KrakenError {
+    let request = order.request();
+    if let KrakenError::Coded { rejection, .. } = &mut err {
+        match rejection {
+            Rejection::OrderBelowMinimum { pair, limits } => {
+                *pair = Some(request.pair.clone());
+                *limits = fact_if_read(
+                    ctx.venues
+                        .spot()
+                        .market()
+                        .pair_limits(&request.pair, asset_class)
+                        .await,
+                    "pair limits",
+                );
+            }
+            Rejection::InsufficientMargin { shortfall } => {
+                *shortfall = fact_if_read(margin_shortfall(ctx, order).await, "margin shortfall");
+            }
+            _ => {}
         }
-        Some(t) => Some(rest_bridge::token::<Trigger>(
-            "--trigger",
-            &t,
-            "last, index",
-        )?),
-        None => None,
-    };
-    let first = move || required(limit, "--price").and_then(|p| price(&p));
-    let second = move || required(price2, "--price2").and_then(|p| price(&p));
-    Ok(match kind {
-        Type::Market => OrderKind::Market,
-        Type::Limit => OrderKind::Limit { price: first()? },
-        Type::Iceberg => OrderKind::Iceberg {
-            price: first()?,
-            display_volume: rest_bridge::amount(
-                "--displayvol",
-                &required(displayvol, "--displayvol")?,
-            )?,
-        },
-        Type::StopLoss => OrderKind::StopLoss {
-            trigger_price: first()?,
-            trigger,
-        },
-        Type::TakeProfit => OrderKind::TakeProfit {
-            trigger_price: first()?,
-            trigger,
-        },
-        Type::StopLossLimit => OrderKind::StopLossLimit {
-            trigger_price: first()?,
-            limit_price: second()?,
-            trigger,
-        },
-        Type::TakeProfitLimit => OrderKind::TakeProfitLimit {
-            trigger_price: first()?,
-            limit_price: second()?,
-            trigger,
-        },
-        Type::TrailingStop => OrderKind::TrailingStop {
-            offset: first()?,
-            trigger,
-        },
-        Type::TrailingStopLimit => OrderKind::TrailingStopLimit {
-            offset: first()?,
-            limit_offset: second()?,
-            trigger,
-        },
-        Type::SettlePosition => OrderKind::SettlePosition { price: first()? },
+    }
+    err
+}
+
+fn fact_if_read<T>(read: Result<Option<T>>, fact: &'static str) -> Option<T> {
+    read.unwrap_or_else(|err| {
+        tracing::warn!(error = %err, fact, "a refused order keeps its code without this fact");
+        None
     })
 }
 
-fn price(raw: &str) -> Result<OrderPrice> {
-    raw.parse()
-        .map_err(|e: rest::InvalidPrice| KrakenError::Validation(e.to_string()))
-}
-
-fn amend_target(txid: Option<String>, cl_ord_id: Option<String>) -> Result<OrderRef> {
-    match (txid, cl_ord_id) {
-        (Some(txid), None) => Ok(OrderRef::Txid(txid.into())),
-        (None, Some(id)) => Ok(OrderRef::ClientOrderId(id)),
-        (None, None) => Err(KrakenError::Validation(
-            "Either --txid or --cl-ord-id is required for amend".into(),
-        )),
-        (Some(_), Some(_)) => Err(KrakenError::Validation(
-            "Only one of --txid or --cl-ord-id should be provided".into(),
-        )),
+/// `None` for a cash order, and for one whose fill price or base volume is
+/// not known.
+async fn margin_shortfall(ctx: &AppContext, order: &ValidOrder) -> Result<Option<MarginShortfall>> {
+    let request = order.request();
+    let (Some(leverage), Some(fill)) = (request.leverage, order.fill_price()) else {
+        return Ok(None);
+    };
+    // A volume in the quote currency, or the 0 that closes a margin position,
+    // has no base volume to price.
+    if request.oflags.contains(&OFlag::Viqc) || request.volume.is_zero() {
+        return Ok(None);
     }
+    let pair: VenuePair = request.pair.parse()?;
+    let price = match fill {
+        FillPrice::Touch => ctx
+            .venues
+            .spot()
+            .market()
+            .top_of_book(pair.venue())
+            .await?
+            .touch(request.side),
+        FillPrice::Limit(limit) => limit,
+    };
+    let Some(cost) = request.volume.checked_mul(price) else {
+        tracing::warn!(pair = %request.pair, "the order cost overflows, so the margin facts are left out");
+        return Ok(None);
+    };
+    let asset = Symbol::from(pair).quote().to_owned();
+    let available = ctx.venues.spot().account().free_margin(&asset).await?;
+    Ok(MarginShortfall::new(cost, leverage, available, asset))
 }
 
-/// A batch file: Kraken's order objects, 2 to 15 of them.
-fn batch_orders(contents: &str) -> Result<Vec<rest::BatchOrder>> {
-    let orders: Vec<rest::BatchOrder> = serde_json::from_str(contents).map_err(|e| {
+/// Kraken's validate reply has no fee, so the CLI prices the order itself. A
+/// failed read keeps Kraken's verdict and names the read's error category.
+async fn validated_cost(
+    ctx: &AppContext,
+    order: &ValidOrder,
+    asset_class: Option<AssetClass>,
+) -> Option<CostOutcome> {
+    let cost = cost_request(order, asset_class)?;
+    let read = ctx
+        .venues
+        .spot()
+        .account()
+        .order_cost(order.request().pair.clone(), cost)
+        .await;
+    Some(match read {
+        Ok(cost) => CostOutcome::Estimated(cost),
+        Err(err) => {
+            tracing::warn!(error = %err, "order validated, but its cost could not be read");
+            CostOutcome::Unavailable(err.category())
+        }
+    })
+}
+
+/// The orders an estimate covers: spot market, and spot limit at an absolute
+/// price, sized in the base asset. A margin order debits no notional, so a
+/// cash total would mislead; the estimate reads the spot book and spot rates,
+/// so a forex order gets none.
+fn cost_request(order: &ValidOrder, asset_class: Option<AssetClass>) -> Option<CostRequest> {
+    let request = order.request();
+    if request.oflags.contains(&OFlag::Viqc)
+        || request.leverage.is_some()
+        || asset_class == Some(AssetClass::Forex)
+    {
+        return None;
+    }
+    let limit = match order.fill_price()? {
+        FillPrice::Touch => None,
+        FillPrice::Limit(limit) => Some(limit),
+    };
+    let fee_in = if request.oflags.contains(&OFlag::Fcib) {
+        FeePreference::Base
+    } else {
+        FeePreference::Quote
+    };
+    let execution = if request.oflags.contains(&OFlag::Post) {
+        Execution::PostOnly
+    } else if matches!(
+        request.time_in_force,
+        Some(TimeInForce::Ioc | TimeInForce::Fok)
+    ) {
+        Execution::Immediate
+    } else {
+        Execution::Any
+    };
+    Some(CostRequest {
+        side: request.side,
+        volume: request.volume,
+        limit,
+        fee_in,
+        execution,
+    })
+}
+
+/// A batch file: Kraken's AddOrderBatch order objects, without a pair.
+fn batch_entries(contents: &JsonInput) -> Result<Vec<BatchOrderEntry>> {
+    contents.decode().map_err(|e| {
         KrakenError::Validation(format!(
-            "Batch file must contain a JSON array of orders: {e}"
+            "Batch file must contain a JSON array of orders in Kraken's AddOrderBatch fields, \
+             without `pair` (--pair names it once for the batch): {e}"
         ))
-    })?;
-    if !(2..=15).contains(&orders.len()) {
-        return Err(KrakenError::Validation(
-            "Batch must contain 2-15 orders".into(),
-        ));
-    }
-    Ok(orders)
-}
-
-fn validate_cancel_batch(txids: &[String], cl_ord_ids: &[String]) -> Result<()> {
-    if txids.is_empty() && cl_ord_ids.is_empty() {
-        return Err(KrakenError::Validation(
-            "Provide txid(s) or --cl-ord-ids to cancel".into(),
-        ));
-    }
-    if txids.len() + cl_ord_ids.len() > 50 {
-        return Err(KrakenError::Validation(
-            "Cancel batch supports at most 50 orders total".into(),
-        ));
-    }
-    Ok(())
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use serde_json::Value;
+    use crate::commands::test_support::limit_order_args as order;
 
-    /// The banner is agent-facing copy quoted by skills — byte-stable.
-    #[test]
-    fn live_banner_copy_is_pinned() {
-        assert_eq!(LIVE_BANNER, "live: this goes to the real Kraken account");
+    /// The command the arguments make, converted the way `execute` converts it.
+    fn placed(side: OrderSide, order: OrderRequest) -> Placement {
+        let request = order.sized(side, "0.01".parse().unwrap()).unwrap();
+        Placement::new(request, order).unwrap()
     }
 
-    /// An over-allocated workspace must not hold a user in a position. The exit
-    /// is whichever side pays the allocated asset back in, which is the buy for
-    /// a BTC-denominated workspace and the sell for a USD one — so a rule keyed
-    /// on the side alone would trap one of them and wave the other through.
+    /// Only a cash market order, or a limit at an absolute price, gets an
+    /// estimate.
     #[test]
-    fn the_order_that_recovers_the_allocated_asset_is_the_one_exempted() {
-        // USD workspace holding BTC: selling BTC/USD is the way back to USD.
-        assert!(acquires(OrderSide::Sell, "BTC/USD", "USD").unwrap());
-        assert!(!acquires(OrderSide::Buy, "BTC/USD", "USD").unwrap());
-
-        // BTC workspace holding USD: the exit is the mirror image.
-        assert!(acquires(OrderSide::Buy, "BTC/USD", "BTC").unwrap());
-        assert!(!acquires(OrderSide::Sell, "BTC/USD", "BTC").unwrap());
-    }
-
-    /// A pair carrying the allocated asset on neither leg cannot reduce the
-    /// shortfall, so it is treated as spending rather than as an exit.
-    #[test]
-    fn a_pair_that_cannot_reduce_the_shortfall_is_not_an_exit() {
-        for side in [OrderSide::Buy, OrderSide::Sell] {
-            assert!(
-                !acquires(side, "ETH/BTC", "USD").unwrap(),
-                "{side} ETH/BTC does not pay USD back in"
-            );
-        }
-    }
-
-    /// The venue spells pairs several ways; the exemption cannot depend on
-    /// which.
-    #[test]
-    fn the_exemption_survives_the_venues_pair_spellings() {
-        for pair in ["BTC/USD", "XBTUSD", "XXBTZUSD", "btcusd"] {
-            assert!(
-                acquires(OrderSide::Sell, pair, "USD").unwrap(),
-                "selling {pair} recovers USD"
-            );
-        }
-    }
-
-    fn funded_state(balance: rust_decimal::Decimal, currency: &str) -> kraken_paper::PaperState {
-        kraken_paper::PaperState::with_config(kraken_paper::PaperConfig {
-            balance,
-            currency: currency.into(),
-            fee_rate: rust_decimal_macros::dec!(0.0026),
-            slippage_rate: rust_decimal_macros::dec!(0),
-        })
-    }
-
-    /// An absurd order must fail closed as a refusal, never a panic.
-    #[test]
-    fn an_overflowing_notional_is_a_refusal_not_a_panic() {
+    fn only_a_cash_order_at_one_known_price_is_estimated() {
+        use kraken_types::trade::{OrderRequest as Request, PriceUnit};
         use rust_decimal_macros::dec;
-        let state = funded_state(dec!(100), "USD");
-        let err = allocation_shortfall(
-            &state,
-            OrderSide::Buy,
-            "BTC/USD",
-            rust_decimal::Decimal::MAX,
-            dec!(2),
-        )
-        .expect_err("volume times price overflows Decimal");
-        assert!(err.to_string().contains("overflows"), "{err}");
-    }
-
-    /// `order buy` is the verb that survives promotion unchanged, so its
-    /// receipt is where a user finds out which kind of money moved. Paper
-    /// and live must render the same table shape, and the mode row must
-    /// lead it in both — the difference between them cannot be a lowercase
-    /// word further down.
-    #[test]
-    fn an_order_receipt_leads_with_the_mode_in_both_modes() {
-        use kraken_workspace::receipt::{OrderReceipt, ReceiptCore, ReceiptStatus, TradeMode};
-        let receipt = |mode| OrderReceipt {
-            core: ReceiptCore {
-                mode,
-                status: ReceiptStatus::Submitted,
-                order_id: Some("TX-1".into()),
-                pair: Some("BTC/USD".into()),
-                side: Some(OrderSide::Buy),
-                order_type: Some("limit".into()),
-                volume: "0.01".parse().ok(),
-                price: "60000".parse().ok(),
-            },
-            venue: None,
-            paper: None,
+        let market = || Request::new("BTC/USD", dec!(1), OrderSide::Buy);
+        let cost_request =
+            |request: Request, class| cost_request(&ValidOrder::try_from(request).unwrap(), class);
+        let limit = || market().order_type(Type::Limit).price(dec!(60000));
+        let relative = Price::Offset {
+            unit: PriceUnit::Percent,
+            value: dec!(-1),
         };
-
-        let paper = receipt_rows(&receipt(TradeMode::Paper));
-        let live = receipt_rows(&receipt(TradeMode::Live));
-        assert_eq!(paper[0].0, "Mode");
-        assert_eq!(live[0].0, "Mode");
-        assert!(paper[0].1.starts_with("[PAPER]"), "{}", paper[0].1);
-        assert!(live[0].1.starts_with("[LIVE]"), "{}", live[0].1);
+        for unpriced in [
+            market().leverage(2),
+            market().oflags(vec![OFlag::Viqc]),
+            market().order_type(Type::StopLoss).price(dec!(55000)),
+            limit().price(relative),
+        ] {
+            assert_eq!(cost_request(unpriced.clone(), None), None, "{unpriced:?}");
+        }
+        assert_eq!(cost_request(market(), Some(AssetClass::Forex)), None);
+        assert!(cost_request(market(), Some(AssetClass::TokenizedAsset)).is_some());
+        let execution = |request: Request| cost_request(request, None).map(|cost| cost.execution);
         assert_eq!(
-            paper.iter().map(|(k, _)| k).collect::<Vec<_>>(),
-            live.iter().map(|(k, _)| k).collect::<Vec<_>>(),
-            "one table shape across the promotion boundary"
+            execution(limit().oflags(vec![OFlag::Post])),
+            Some(Execution::PostOnly)
         );
-        assert_eq!(paper[1].1, "Limit buy order placed");
+        assert_eq!(
+            execution(limit().time_in_force(TimeInForce::Ioc)),
+            Some(Execution::Immediate)
+        );
+        assert_eq!(
+            cost_request(market().oflags(vec![OFlag::Fcib]), None).map(|cost| cost.fee_in),
+            Some(FeePreference::Base)
+        );
     }
 
-    /// `--validate` places nothing; the table has to say so rather than leave
-    /// the reader to infer it from an absent order id.
+    /// A workspace refuses each venue-only order flag naming it as typed.
     #[test]
-    fn a_validated_receipt_says_nothing_was_placed() {
-        use kraken_workspace::receipt::{OrderReceipt, ReceiptCore, ReceiptStatus, TradeMode};
-        let rows = receipt_rows(&OrderReceipt {
-            core: ReceiptCore {
-                mode: TradeMode::Live,
-                status: ReceiptStatus::Validated,
-                order_id: None,
-                pair: Some("BTC/USD".into()),
-                side: Some(OrderSide::Buy),
-                order_type: Some("market".into()),
-                volume: "0.01".parse().ok(),
-                price: None,
-            },
-            venue: None,
-            paper: None,
-        });
-        assert_eq!(rows[1].1, "Market buy validated, NOT placed");
-        assert!(
-            rows.iter()
-                .any(|(k, v)| k == "Placed" && v.starts_with("no"))
-        );
-    }
-
-    fn order() -> OrderRequest {
-        OrderRequest {
-            pair: "XBTUSD".into(),
-            volume: "0.01".into(),
-            r#type: "limit".into(),
-            price: Some("50000".into()),
-            reason: None,
-            price2: None,
-            displayvol: None,
-            trigger: None,
-            leverage: None,
-            reduce_only: false,
-            timeinforce: None,
-            start_time: None,
-            expire_time: None,
-            userref: None,
-            cl_ord_id: None,
-            oflags: None,
-            stptype: None,
-            close_ordertype: None,
-            close_price: None,
-            close_price2: None,
-            deadline: None,
-            validate: false,
-            asset_class: None,
+    fn an_unmappable_order_flag_is_refused_by_its_name() {
+        use crate::commands::test_support::parse;
+        use kraken_contract::command::Command;
+        let manifest = crate::commands::test_support::paper_manifest();
+        let cases: &[(&[&str], &str)] = &[
+            (
+                &["--type", "stop-loss-limit", "--price2", "49000"],
+                "order --price2",
+            ),
+            (
+                &["--type", "iceberg", "--displayvol", "0.001"],
+                "order --displayvol",
+            ),
+            (
+                &["--type", "stop-loss", "--trigger", "index"],
+                "order --trigger",
+            ),
+            (&["--leverage", "2"], "order --leverage"),
+            (&["--timeinforce", "IOC"], "order --timeinforce"),
+            (&["--start-time", "+5"], "order --start-time"),
+            (&["--expire-time", "+60"], "order --expire-time"),
+            (&["--userref", "7"], "order --userref"),
+            (&["--cl-ord-id", "grid-1"], "order --cl-ord-id"),
+            (&["--oflags", "post"], "order --oflags"),
+            (&["--stptype", "cancel-newest"], "order --stptype"),
+            (
+                &["--close-ordertype", "limit", "--close-price", "60000"],
+                "order --close-ordertype",
+            ),
+            (&["--deadline", "2030-01-01T00:00:00Z"], "order --deadline"),
+            (&["--asset-class", "tokenized_asset"], "order --asset-class"),
+            (&["--type", "stop-loss"], "order --type stop-loss"),
+        ];
+        for (flags, what) in cases {
+            let argv = [
+                &["order", "buy", "XBTUSD", "0.01", "--price", "50000"],
+                *flags,
+            ]
+            .concat();
+            let Command::Order(OrderCommand::Buy(buy)) = parse(&argv) else {
+                panic!("{argv:?} is an order buy");
+            };
+            let refused = ensure_paper_mappable(&placed(OrderSide::Buy, buy.order), &manifest)
+                .unwrap_err()
+                .to_string();
+            assert!(
+                refused.contains(&format!(": {what} has no paper equivalent")),
+                "{refused}"
+            );
         }
     }
 
-    fn body(a: OrderRequest) -> Value {
-        serde_json::to_value(add_order_request(OrderSide::Buy, a).unwrap()).unwrap()
-    }
-
-    fn expect_err(a: OrderRequest, substr: &str) {
-        let err = add_order_request(OrderSide::Buy, a)
-            .unwrap_err()
-            .to_string();
-        assert!(
-            err.contains(substr),
-            "expected error containing {substr:?}, got: {err}"
-        );
-    }
-
+    /// Live reads the pair's limits with no class for `--asset-class currency`,
+    /// so paper takes it too: currency is the class paper prices.
     #[test]
-    fn valid_limit_order() {
-        let a = order();
-        let params = body(a);
-        assert_eq!(params["ordertype"], "limit");
-        assert_eq!(params["price"], "50000");
+    fn a_paper_order_accepts_the_currency_class() {
+        use crate::commands::test_support::parse;
+        use kraken_contract::command::Command;
+        let Command::Order(OrderCommand::Buy(buy)) = parse(&[
+            "order",
+            "buy",
+            "XBTUSD",
+            "0.01",
+            "--price",
+            "50000",
+            "--asset-class",
+            "currency",
+        ]) else {
+            panic!("an order buy");
+        };
+        let manifest = crate::commands::test_support::paper_manifest();
+        ensure_paper_mappable(&placed(OrderSide::Buy, buy.order), &manifest).unwrap();
     }
 
-    #[test]
-    fn valid_market_order_no_price() {
-        let mut a = order();
-        a.r#type = "market".into();
-        a.price = None;
-        body(a);
+    /// A batch file the way `order batch` reads and checks it.
+    fn batch(file: &str) -> Result<AddOrderBatchRequest> {
+        let batch = AddOrderBatchRequest::new("XBTUSD", batch_entries(&JsonInput::file(file))?);
+        batch.validate()?;
+        Ok(batch)
     }
 
-    #[test]
-    fn invalid_order_type() {
-        let mut a = order();
-        a.r#type = "bogus".into();
-        expect_err(a, "--type \"bogus\" is not one of");
-    }
-
-    #[test]
-    fn an_order_type_is_matched_exactly() {
-        let mut a = order();
-        a.r#type = "LIMIT".into();
-        expect_err(a, "--type \"LIMIT\" is not one of");
-    }
-
-    #[test]
-    fn price_required_for_limit() {
-        let mut a = order();
-        a.price = None;
-        expect_err(a, "--price is required");
-    }
-
-    #[test]
-    fn iceberg_requires_displayvol() {
-        let mut a = order();
-        a.r#type = "iceberg".into();
-        expect_err(a, "--displayvol is required for iceberg");
-    }
-
-    #[test]
-    fn iceberg_with_displayvol_ok() {
-        let mut a = order();
-        a.r#type = "iceberg".into();
-        a.displayvol = Some("0.001".into());
-        let params = body(a);
-        assert_eq!(params["displayvol"], "0.001");
-    }
-
-    #[test]
-    fn price2_rejected_on_limit_order() {
-        let mut a = order();
-        a.price2 = Some("60000".into());
-        expect_err(a, "--price2 is only valid for");
-    }
-
-    #[test]
-    fn price2_accepted_on_stop_loss_limit() {
-        let mut a = order();
-        a.r#type = "stop-loss-limit".into();
-        a.price2 = Some("49000".into());
-        let params = body(a);
-        assert_eq!(params["price2"], "49000");
-    }
-
-    #[test]
-    fn price2_accepted_on_take_profit_limit() {
-        let mut a = order();
-        a.r#type = "take-profit-limit".into();
-        a.price2 = Some("55000".into());
-        body(a);
-    }
-
-    #[test]
-    fn price2_accepted_on_trailing_stop_limit() {
-        let mut a = order();
-        a.r#type = "trailing-stop-limit".into();
-        a.price2 = Some("100".into());
-        body(a);
-    }
-
-    #[test]
-    fn trigger_rejected_on_limit_order() {
-        let mut a = order();
-        a.trigger = Some("last".into());
-        expect_err(a, "--trigger is only valid for");
-    }
-
-    #[test]
-    fn trigger_accepted_on_stop_loss() {
-        let mut a = order();
-        a.r#type = "stop-loss".into();
-        a.trigger = Some("last".into());
-        let params = body(a);
-        assert_eq!(params["trigger"], "last");
-    }
-
-    #[test]
-    fn trigger_accepted_on_trailing_stop() {
-        let mut a = order();
-        a.r#type = "trailing-stop".into();
-        a.trigger = Some("index".into());
-        body(a);
-    }
-
-    #[test]
-    fn trigger_invalid_value() {
-        let mut a = order();
-        a.r#type = "stop-loss".into();
-        a.trigger = Some("las".into());
-        expect_err(a, "--trigger \"las\" is not one of");
-    }
-
-    #[test]
-    fn trigger_value_index_ok() {
-        let mut a = order();
-        a.r#type = "take-profit".into();
-        a.trigger = Some("index".into());
-        body(a);
-    }
-
-    #[test]
-    fn userref_and_cl_ord_id_mutually_exclusive() {
-        let mut a = order();
-        a.userref = Some(12345);
-        a.cl_ord_id = Some("my-order".into());
-        expect_err(a, "userref and cl_ord_id are mutually exclusive");
-    }
-
-    #[test]
-    fn userref_alone_ok() {
-        let mut a = order();
-        a.userref = Some(12345);
-        let params = body(a);
-        assert_eq!(params["userref"], 12345);
-        assert!(params.get("cl_ord_id").is_none());
-    }
-
-    #[test]
-    fn cl_ord_id_alone_ok() {
-        let mut a = order();
-        a.cl_ord_id = Some("my-order".into());
-        let params = body(a);
-        assert_eq!(params["cl_ord_id"], "my-order");
-        assert!(params.get("userref").is_none());
-    }
-
-    #[test]
-    fn close_price_without_close_ordertype() {
-        let mut a = order();
-        a.close_price = Some("55000".into());
-        expect_err(a, "close_ordertype is required");
-    }
-
-    #[test]
-    fn close_price2_without_close_ordertype() {
-        let mut a = order();
-        a.close_price2 = Some("60000".into());
-        expect_err(a, "close_ordertype is required");
-    }
-
-    #[test]
-    fn close_order_with_ordertype_ok() {
-        let mut a = order();
-        a.close_ordertype = Some("limit".into());
-        a.close_price = Some("55000".into());
-        let params = body(a);
-        assert_eq!(params["close"]["ordertype"], "limit");
-        assert_eq!(params["close"]["price"], "55000");
-    }
-
-    #[test]
-    fn all_optional_params_mapped() {
-        let mut a = order();
-        a.leverage = Some("2".into());
-        a.reduce_only = true;
-        a.timeinforce = Some("GTC".into());
-        a.start_time = Some("0".into());
-        a.expire_time = Some("+3600".into());
-        a.oflags = Some("post,fcib".into());
-        a.stptype = Some("cancel-newest".into());
-        a.deadline = Some("2026-03-01T18:00:00Z".into());
-        a.validate = true;
-        a.cl_ord_id = Some("test-123".into());
-        a.asset_class = Some("tokenized_asset".into());
-        let params = body(a);
-        assert_eq!(params["leverage"], "2");
-        assert_eq!(params["reduce_only"], true);
-        assert_eq!(params["timeinforce"], "GTC");
-        assert_eq!(params["starttm"], "0");
-        assert_eq!(params["expiretm"], "+3600");
-        assert_eq!(params["oflags"], "post,fcib");
-        assert_eq!(params["stptype"], "cancel-newest");
-        assert_eq!(params["deadline"], "2026-03-01T18:00:00Z");
-        assert_eq!(params["validate"], true);
-        assert_eq!(params["cl_ord_id"], "test-123");
-        assert_eq!(params["asset_class"], "tokenized_asset");
-    }
-
-    #[test]
-    fn amend_requires_at_least_one_id() {
-        let err = amend_target(None, None).unwrap_err().to_string();
-        assert!(err.contains("Either --txid or --cl-ord-id is required"));
-    }
-
-    #[test]
-    fn amend_rejects_both_ids() {
-        let err = amend_target(Some("OXXXXX".into()), Some("my-id".into()))
-            .unwrap_err()
-            .to_string();
-        assert!(err.contains("Only one of --txid or --cl-ord-id"));
-    }
-
-    #[test]
-    fn amend_txid_only_ok() {
-        amend_target(Some("OXXXXX".into()), None).unwrap();
-    }
-
-    #[test]
-    fn amend_cl_ord_id_only_ok() {
-        amend_target(None, Some("my-id".into())).unwrap();
-    }
-
-    fn batch_of(count: usize) -> String {
-        let order =
-            r#"{"pair":"BTCUSD","ordertype":"limit","type":"buy","volume":"0.01","price":"50000"}"#;
-        format!("[{}]", vec![order; count].join(","))
+    fn batch_refusal(file: &str) -> String {
+        batch(file).unwrap_err().to_string()
     }
 
     #[test]
     fn batch_rejects_non_array() {
-        let err = batch_orders(r#"{"not": "an array"}"#)
+        assert!(batch_refusal(r#"{"not": "an array"}"#).contains("JSON array"));
+    }
+
+    #[test]
+    fn a_batch_entry_with_a_minus_trailing_offset_keeps_its_code() {
+        let file = r#"[{"ordertype":"limit","type":"buy","volume":"0.01","price":"50000"},
+                       {"ordertype":"trailing-stop","type":"sell","volume":"0.01","price":"-5%"}]"#;
+        let envelope = batch(file).unwrap_err().to_json_envelope();
+        assert_eq!(envelope["code"], "trailing_offset_sign");
+    }
+
+    /// Regression: the ETHUSD sell went out on the XBTUSD batch.
+    #[test]
+    fn a_batch_order_naming_a_pair_is_refused() {
+        let file = r#"[{"ordertype":"limit","type":"buy","volume":"0.01","price":"50000"},
+                       {"pair":"ETHUSD","ordertype":"limit","type":"sell","volume":"1","price":"5000"}]"#;
+        let refused = batch_refusal(file);
+        assert!(refused.contains("unknown field `pair`"), "{refused}");
+        assert!(refused.contains("--pair names it once"), "{refused}");
+    }
+
+    /// Regression: every batch reached Kraken in a shape it refused.
+    #[tokio::test]
+    async fn a_cancel_batch_reaches_kraken_as_bare_ids() {
+        use crate::commands::test_support::{mount_private, parse, venue_ctx};
+        use kraken_contract::command::Command;
+        let server = wiremock::MockServer::start().await;
+        mount_private(&server, "CancelOrderBatch").await;
+        let argv = [
+            "order",
+            "cancel-batch",
+            "OAAA-1,-7",
+            "-42",
+            "OAAA-1",
+            "--cl-ord-ids",
+            "grid.1",
+        ];
+        let Command::Order(OrderCommand::CancelBatch(args)) = parse(&argv) else {
+            panic!("fixture is a cancel-batch");
+        };
+        let out = args
+            .execute(&venue_ctx(server.uri(), "test-api-key"))
+            .await
+            .unwrap();
+        assert_eq!(out.data["count"], 2);
+
+        let requests = server.received_requests().await.unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&requests[0].body).unwrap();
+        assert_eq!(body["orders"], serde_json::json!(["OAAA-1", -7, -42]));
+        assert_eq!(body["cl_ord_ids"], serde_json::json!(["grid.1"]));
+    }
+
+    /// A validate Kraken refuses with `kraken_error`, each request in `facts`
+    /// answering its reply; it opens no mirror log, so these tests run side by
+    /// side.
+    async fn refused_order(
+        argv: &[&str],
+        kraken_error: &str,
+        facts: Vec<(wiremock::MockBuilder, serde_json::Value)>,
+    ) -> serde_json::Value {
+        use crate::commands::test_support::{parse, venue_ctx};
+        use wiremock::{Mock, ResponseTemplate, matchers::path};
+        let server = wiremock::MockServer::start().await;
+        Mock::given(path("/0/private/AddOrder"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({ "error": [kraken_error] })),
+            )
+            .mount(&server)
+            .await;
+        for (request, reply) in facts {
+            request
+                .respond_with(ResponseTemplate::new(200).set_body_json(reply))
+                .mount(&server)
+                .await;
+        }
+        crate::commands::execute_command(&venue_ctx(server.uri(), "test-api-key"), parse(argv))
+            .await
             .unwrap_err()
-            .to_string();
-        assert!(err.contains("JSON array"));
+            .to_json_envelope()
     }
 
-    #[test]
-    fn batch_rejects_single_order() {
-        let err = batch_orders(&batch_of(1)).unwrap_err().to_string();
-        assert!(err.contains("2-15 orders"));
+    async fn order_under_the_minimum(pairs: serde_json::Value) -> serde_json::Value {
+        use wiremock::{
+            Mock,
+            matchers::{path, query_param},
+        };
+        let argv = [
+            "order",
+            "buy",
+            "BTCUSD",
+            "0.00001",
+            "--type",
+            "limit",
+            "--price",
+            "60000",
+            "--validate",
+        ];
+        refused_order(
+            &argv,
+            "EGeneral:Invalid arguments:volume minimum not met",
+            // Unfiltered, AssetPairs lists every pair, and the first would pose
+            // as BTCUSD's limits.
+            vec![(
+                Mock::given(path("/0/public/AssetPairs")).and(query_param("pair", "BTCUSD")),
+                pairs,
+            )],
+        )
+        .await
     }
 
-    #[test]
-    fn batch_rejects_sixteen_orders() {
-        let err = batch_orders(&batch_of(16)).unwrap_err().to_string();
-        assert!(err.contains("2-15 orders"));
-    }
-
-    #[test]
-    fn batch_accepts_two_orders() {
-        assert_eq!(batch_orders(&batch_of(2)).unwrap().len(), 2);
-    }
-
-    #[test]
-    fn batch_accepts_fifteen_orders() {
-        assert_eq!(batch_orders(&batch_of(15)).unwrap().len(), 15);
-    }
-
-    #[test]
-    fn a_misspelt_batch_field_names_itself() {
-        let file = r#"[{"ordertype":"limit","type":"buy","volume":"1","pirce":"5"},{"ordertype":"market","type":"buy","volume":"1"}]"#;
-        let err = batch_orders(file).unwrap_err().to_string();
-        assert!(err.contains("pirce"), "{err}");
-    }
-
-    #[test]
-    fn a_two_price_stop_needs_its_limit() {
-        let mut a = order();
-        a.r#type = "stop-loss-limit".into();
-        expect_err(a, "--price2 is required for stop-loss-limit orders");
-    }
-
-    #[test]
-    fn a_relative_price_is_sent_verbatim() {
-        let mut a = order();
-        a.r#type = "trailing-stop".into();
-        a.price = Some("+50".into());
-        assert_eq!(body(a)["price"], "+50");
-    }
-
-    #[test]
-    fn a_malformed_price_is_refused_before_the_venue() {
-        let mut a = order();
-        a.price = Some("50,000".into());
-        expect_err(a, "is not a price");
-    }
-
-    #[test]
-    fn cancel_batch_rejects_empty() {
-        let err = validate_cancel_batch(&[], &[]).unwrap_err().to_string();
-        assert!(err.contains("Provide txid(s) or --cl-ord-ids"));
-    }
-
-    #[test]
-    fn cancel_batch_rejects_over_fifty() {
-        let txids: Vec<String> = (0..30).map(|i| format!("TX{i}")).collect();
-        let cl_ids: Vec<String> = (0..21).map(|i| format!("CL{i}")).collect();
-        let err = validate_cancel_batch(&txids, &cl_ids)
+    /// Released 0.5 sent a `-5%` trailing offset to Kraken, which answered
+    /// only "Invalid price".
+    #[tokio::test]
+    async fn a_trailing_offset_without_plus_is_refused_with_a_code_before_sending() {
+        use crate::commands::test_support::{parse, venue_ctx};
+        let server = wiremock::MockServer::start().await;
+        let ctx = venue_ctx(server.uri(), "test-api-key");
+        let argv = [
+            "order",
+            "sell",
+            "BTCUSD",
+            "0.0001",
+            "--type",
+            "trailing-stop",
+            "--price=-5%",
+            "--validate",
+        ];
+        let envelope = crate::commands::execute_command(&ctx, parse(&argv))
+            .await
             .unwrap_err()
-            .to_string();
-        assert!(err.contains("at most 50"));
+            .to_json_envelope();
+        assert_eq!(envelope["error"], "validation");
+        assert_eq!(envelope["code"], "trailing_offset_sign");
+        let message = envelope["message"].as_str().unwrap();
+        assert!(message.starts_with("Validation error: "), "{message}");
+        assert!(message.contains("+5%"), "{message}");
+        assert!(server.received_requests().await.unwrap().is_empty());
     }
 
-    #[test]
-    fn cancel_batch_txids_only_ok() {
-        let txids = vec!["TX1".into(), "TX2".into()];
-        validate_cancel_batch(&txids, &[]).unwrap();
+    /// A 2x margin buy refused for exceeding the account's free margin.
+    /// The `TradeBalance` fixture returns `balance`.
+    async fn margin_order_refused(balance: serde_json::Value) -> serde_json::Value {
+        use wiremock::{
+            Mock,
+            matchers::{body_string_contains, path},
+        };
+        let argv = [
+            "order",
+            "buy",
+            "BTCUSD",
+            "50",
+            "--type",
+            "limit",
+            "--price",
+            "60000",
+            "--leverage",
+            "2",
+            "--validate",
+        ];
+        refused_order(
+            &argv,
+            "EOrder:Insufficient initial margin",
+            vec![(
+                // Kraken states the balance in USD unless the asset is sent.
+                Mock::given(path("/0/private/TradeBalance"))
+                    .and(body_string_contains(r#""asset":"USD""#)),
+                balance,
+            )],
+        )
+        .await
     }
 
-    #[test]
-    fn cancel_batch_cl_ord_ids_only_ok() {
-        let cl_ids = vec!["CL1".into()];
-        validate_cancel_batch(&[], &cl_ids).unwrap();
+    #[tokio::test]
+    async fn an_account_margin_shortfall_names_required_and_available() {
+        use crate::commands::test_support::fixture;
+        let envelope = margin_order_refused(fixture("TradeBalance.json")).await;
+        assert_eq!(envelope["code"], "insufficient_margin", "{envelope}");
+        // 50 × 60000 at 2x; the fixture has no `mfo`, so `mf` stands in.
+        assert_eq!(envelope["required"], "1500000");
+        assert_eq!(envelope["available"], "375.1678");
+        assert_eq!(envelope["asset"], "USD");
     }
 
-    #[test]
-    fn cancel_batch_mixed_within_limit() {
-        let txids: Vec<String> = (0..25).map(|i| format!("TX{i}")).collect();
-        let cl_ids: Vec<String> = (0..25).map(|i| format!("CL{i}")).collect();
-        validate_cancel_batch(&txids, &cl_ids).unwrap();
+    #[tokio::test]
+    async fn a_market_margin_sell_needs_its_margin_at_the_bid() {
+        use crate::commands::test_support::fixture;
+        use wiremock::{Mock, matchers::path};
+        let argv = [
+            "order",
+            "sell",
+            "BTCUSD",
+            "50",
+            "--type",
+            "market",
+            "--leverage",
+            "2",
+            "--validate",
+        ];
+        let envelope = refused_order(
+            &argv,
+            "EOrder:Insufficient initial margin",
+            vec![
+                (
+                    Mock::given(path("/0/public/Ticker")),
+                    fixture("Ticker-fee-key.json"),
+                ),
+                (
+                    Mock::given(path("/0/private/TradeBalance")),
+                    fixture("TradeBalance.json"),
+                ),
+            ],
+        )
+        .await;
+        // 50 × the 63203.5 bid at 2x.
+        assert_eq!(envelope["required"], "1580087.5", "{envelope}");
     }
 
-    /// Pins venue truth flowing through [`master_order_at`] into the
-    /// receipt envelope and the mirror journal against a mock venue.
+    #[tokio::test]
+    async fn kraken_s_free_margin_for_orders_wins_over_its_free_margin() {
+        use crate::commands::test_support::fixture;
+        let mut balance = fixture("TradeBalance.json");
+        balance["result"]["mfo"] = "300.25".into();
+        let envelope = margin_order_refused(balance).await;
+        assert_eq!(envelope["available"], "300.25", "{envelope}");
+    }
+
+    /// Bob !196: `required` is stated in the pair's quote asset, so the
+    /// balance has to be read in it, not in Kraken's default USD.
+    #[tokio::test]
+    async fn the_margin_balance_is_read_in_the_pairs_quote_asset() {
+        use crate::commands::test_support::fixture;
+        use wiremock::{
+            Mock,
+            matchers::{body_string_contains, path},
+        };
+        let argv = [
+            "order",
+            "buy",
+            "BTCEUR",
+            "1",
+            "--type",
+            "limit",
+            "--price",
+            "50000",
+            "--leverage",
+            "2",
+            "--validate",
+        ];
+        let envelope = refused_order(
+            &argv,
+            "EOrder:Insufficient initial margin",
+            vec![(
+                Mock::given(path("/0/private/TradeBalance"))
+                    .and(body_string_contains(r#""asset":"EUR""#)),
+                fixture("TradeBalance.json"),
+            )],
+        )
+        .await;
+        assert_eq!(envelope["asset"], "EUR", "{envelope}");
+        // 1 × 50000 at 2x, with `mf` standing in for the missing `mfo`.
+        assert_eq!(envelope["required"], "25000");
+        assert_eq!(envelope["available"], "375.1678");
+    }
+
+    /// Bob !196: volume 0 closes a margin position, so the CLI cannot say what
+    /// the order costs.
+    #[tokio::test]
+    async fn a_margin_close_with_volume_zero_gets_the_code_without_amounts() {
+        use crate::commands::test_support::fixture;
+        use wiremock::{Mock, matchers::path};
+        let argv = [
+            "order",
+            "sell",
+            "BTCUSD",
+            "0",
+            "--type",
+            "limit",
+            "--price",
+            "60000",
+            "--leverage",
+            "2",
+            "--validate",
+        ];
+        let envelope = refused_order(
+            &argv,
+            "EOrder:Margin level too low",
+            vec![(
+                Mock::given(path("/0/private/TradeBalance")),
+                fixture("TradeBalance.json"),
+            )],
+        )
+        .await;
+        assert_eq!(envelope["code"], "insufficient_margin", "{envelope}");
+        assert_eq!(envelope.get("required"), None, "{envelope}");
+        assert_eq!(envelope.get("available"), None, "{envelope}");
+    }
+
+    #[tokio::test]
+    async fn an_unread_trade_balance_leaves_the_margin_code_alone() {
+        let envelope =
+            margin_order_refused(serde_json::json!({ "error": ["EGeneral:Internal error"] })).await;
+        assert_eq!(envelope["code"], "insufficient_margin", "{envelope}");
+        assert_eq!(envelope.get("required"), None);
+    }
+
+    #[tokio::test]
+    async fn an_order_under_the_minimum_names_the_pair_limits() {
+        use crate::commands::test_support::fixture;
+        let entry = fixture("AssetPairs-fee-keys.json")["result"]["XXBTZUSD"].clone();
+        let pairs = serde_json::json!({ "error": [], "result": { "XXBTZUSD": entry } });
+        let envelope = order_under_the_minimum(pairs).await;
+        assert_eq!(envelope["error"], "api", "{envelope}");
+        assert_eq!(envelope["code"], "order_below_minimum");
+        assert_eq!(envelope["pair"], "BTCUSD");
+        assert_eq!(envelope["ordermin"], "0.00006");
+        assert_eq!(envelope["costmin"], "0.5");
+        assert_eq!(envelope["lot_decimals"], 8);
+    }
+
+    #[tokio::test]
+    async fn unread_pair_limits_leave_the_code_alone() {
+        let pairs = serde_json::json!({ "error": ["EGeneral:Internal error"] });
+        let envelope = order_under_the_minimum(pairs).await;
+        assert_eq!(envelope["code"], "order_below_minimum", "{envelope}");
+        assert_eq!(envelope["pair"], "BTCUSD");
+        assert_eq!(envelope.get("ordermin"), None);
+    }
+
+    /// Kraken's validate reply has no fee, so the receipt carries the CLI's
+    /// estimate, priced from the account's rates and the live book.
+    #[tokio::test]
+    async fn a_live_validate_prices_the_order() {
+        use crate::commands::test_support::{fixture, mount_private, parse, venue_ctx};
+        use wiremock::{Mock, ResponseTemplate, matchers::path};
+        let server = wiremock::MockServer::start().await;
+        mount_private(&server, "AddOrder").await;
+        for (route, file) in [
+            ("/0/private/TradeVolume", "TradeVolume-schedules.json"),
+            ("/0/public/Ticker", "Ticker-fee-key.json"),
+            ("/0/public/Assets", "Assets-ZUSD.json"),
+            ("/0/public/AssetPairs", "AssetPairs-fee-keys.json"),
+        ] {
+            Mock::given(path(route))
+                .respond_with(ResponseTemplate::new(200).set_body_json(fixture(file)))
+                .mount(&server)
+                .await;
+        }
+        let argv = [
+            "order",
+            "buy",
+            "BTCUSD",
+            "0.001",
+            "--type",
+            "limit",
+            "--price",
+            "60000",
+            "--validate",
+        ];
+        let out = crate::commands::execute_command(
+            &venue_ctx(server.uri(), "test-api-key"),
+            parse(&argv),
+        )
+        .await
+        .unwrap();
+        assert_eq!(out.data["status"], "validated");
+        assert_eq!(out.data["cost"]["fee_if_taker"], "0.1200");
+        assert_eq!(out.data["cost"]["total_if_taker"], "60.1200");
+        assert!(out.data.get("cost_unavailable").is_none());
+        let placed = server.received_requests().await.unwrap();
+        let add_order = placed
+            .iter()
+            .find(|request| request.url.path() == "/0/private/AddOrder")
+            .unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&add_order.body).unwrap();
+        assert_eq!(body["validate"], true);
+    }
+
+    /// Pins venue truth flowing through [`master_order`] and [`master_cancel`]
+    /// into the receipt envelope and the mirror journal against a mock venue.
     mod mirror_wiring {
         use super::{
-            super::{cancel_at, master_order_at},
-            order,
+            super::{CancelTarget, master_cancel, master_order},
+            order, placed,
         };
         pub(super) use crate::commands::test_support::venue_ctx;
-        use kraken_core::OrderSide;
-        use kraken_paper::{
-            AccountEvent,
-            account::{Origin, PaperAccount},
+        use crate::commands::{
+            Execute as _,
+            test_support::{admitted_at, mount_balance, parse},
         };
-        use rust_decimal_macros::dec;
+        use kraken_core::OrderSide;
+        use kraken_workspace::Ledger;
         use serde_json::json;
         use wiremock::{
             Mock, MockServer, ResponseTemplate,
-            matchers::{header, method, path},
+            matchers::{method, path},
         };
+
+        /// The real account's ledger at `root`, as admission resolves it.
+        fn account_at(root: &std::path::Path) -> Ledger {
+            Ledger::resolve(root, None).unwrap()
+        }
 
         #[tokio::test]
         async fn master_order_mirrors_the_venue_txid_and_returns_a_live_receipt() {
             let server = MockServer::start().await;
-            Mock::given(method("POST"))
-                .and(path("/0/private/Balance"))
-                .respond_with(ResponseTemplate::new(200).set_body_json(json!({
-                    "error": [],
-                    "result": { "ZUSD": "1000.00" }
-                })))
-                .mount(&server)
-                .await;
+            mount_balance(&server, "1000.00").await;
             Mock::given(method("POST"))
                 .and(path("/0/private/AddOrder"))
                 .respond_with(ResponseTemplate::new(200).set_body_json(json!({
@@ -2015,9 +1534,10 @@ mod tests {
                 .await;
 
             let dir = tempfile::tempdir().unwrap();
-            let journal = dir.path().join("journal.jsonl");
+            let account = account_at(dir.path());
+            let journal = account.journal();
             let ctx = venue_ctx(server.uri(), "test-api-key");
-            let out = master_order_at(journal.clone(), OrderSide::Buy, order(), &ctx)
+            let out = master_order(placed(OrderSide::Buy, order()), &account, &ctx)
                 .await
                 .unwrap();
 
@@ -2046,81 +1566,11 @@ mod tests {
             assert_eq!(submitted["order"]["reserved_asset"], "USD");
         }
 
+        /// Without a workspace there is no ownership check, so an unrecognised
+        /// transaction ID is a typo and must keep failing rather than report a
+        /// successful flatten.
         #[tokio::test]
-        async fn caller_chosen_journal_isolates_attribution_on_the_same_account() {
-            let server = MockServer::start().await;
-            Mock::given(method("POST"))
-                .and(path("/0/private/Balance"))
-                .and(header("API-Key", "shared-account-key"))
-                .respond_with(ResponseTemplate::new(200).set_body_json(json!({
-                    "error": [],
-                    "result": { "ZUSD": "1000.00" }
-                })))
-                .expect(1)
-                .mount(&server)
-                .await;
-            Mock::given(method("POST"))
-                .and(path("/0/private/AddOrder"))
-                .and(header("API-Key", "shared-account-key"))
-                .respond_with(ResponseTemplate::new(200).set_body_json(json!({
-                    "error": [],
-                    "result": { "descr": { "order": "buy 0.001 BTCUSD @ limit 50000" }, "txid": ["OWORKA-00001"] }
-                })))
-                .expect(1)
-                .mount(&server)
-                .await;
-
-            let dir = tempfile::tempdir().unwrap();
-            let journal_a = dir.path().join("workspace-a.jsonl");
-            let journal_b = dir.path().join("workspace-b.jsonl");
-            let ctx = venue_ctx(server.uri(), "shared-account-key");
-
-            master_order_at(journal_a.clone(), OrderSide::Buy, order(), &ctx)
-                .await
-                .expect("workspace A order");
-
-            server.reset().await;
-            Mock::given(method("POST"))
-                .and(path("/0/private/Balance"))
-                .and(header("API-Key", "shared-account-key"))
-                .respond_with(ResponseTemplate::new(200).set_body_json(json!({
-                    "error": [],
-                    "result": { "ZUSD": "1000.00" }
-                })))
-                .expect(1)
-                .mount(&server)
-                .await;
-            Mock::given(method("POST"))
-                .and(path("/0/private/AddOrder"))
-                .and(header("API-Key", "shared-account-key"))
-                .respond_with(ResponseTemplate::new(200).set_body_json(json!({
-                    "error": [],
-                    "result": { "descr": { "order": "buy 0.001 BTCUSD @ limit 50000" }, "txid": ["OWORKB-00001"] }
-                })))
-                .expect(1)
-                .mount(&server)
-                .await;
-            master_order_at(journal_b.clone(), OrderSide::Buy, order(), &ctx)
-                .await
-                .expect("workspace B order");
-
-            let a = std::fs::read_to_string(journal_a).unwrap();
-            let b = std::fs::read_to_string(journal_b).unwrap();
-            assert!(a.contains("OWORKA-00001"));
-            assert!(!a.contains("OWORKB-00001"));
-            assert!(b.contains("OWORKB-00001"));
-            assert!(!b.contains("OWORKA-00001"));
-        }
-
-        /// The venue answering "no such order" means there is nothing left to
-        /// cancel there, so a flatten must stop failing — but it is NOT proof
-        /// the order never filled (Kraken answers the same for one that
-        /// closed a moment ago). The row therefore stays in the ledger,
-        /// where `QueryOrders` keeps being asked about it. Retiring it
-        /// here would drop a real execution, which is the whole reason
-        /// this is not a cancel.
-        #[tokio::test]
-        async fn a_cancel_the_venue_has_no_record_of_stops_failing_but_keeps_the_row() {
+        async fn an_unknown_order_still_fails_the_sweep_without_a_workspace() {
             let server = MockServer::start().await;
             Mock::given(method("POST"))
                 .and(path("/0/private/CancelOrder"))
@@ -2131,47 +1581,479 @@ mod tests {
                 .await;
 
             let dir = tempfile::tempdir().unwrap();
-            let journal = dir.path().join("journal.jsonl");
-            let mut account = PaperAccount::open_at(journal.clone(), Origin::Cli).unwrap();
-            let records =
-                account.stamp(vec![AccountEvent::Initialized(kraken_paper::PaperConfig {
-                    balance: dec!(10000),
-                    currency: "USD".into(),
-                    fee_rate: dec!(0.0026),
-                    slippage_rate: dec!(0),
-                })]);
-            account.append(&records).unwrap();
-            crate::commands::journal_mirror::mirror_submitted(
-                &mut account,
+            let ctx = venue_ctx(server.uri(), "shared-account-key");
+            let target = CancelTarget::Txids(
+                kraken_types::trade::TxIds::try_from(vec!["OTYPO-00000-XXXXXX".to_owned()])
+                    .unwrap(),
+            );
+            let err = master_cancel(target, None, &account_at(dir.path()), &ctx)
+                .await
+                .expect_err("a typo must not read as a completed flatten");
+
+            assert!(err.to_string().contains("1 failed"), "{err}");
+        }
+
+        /// Regression: `--cl-ord-id` returned before the decision log, so the
+        /// `--reason` the contract promises to record was dropped.
+        #[tokio::test]
+        async fn a_client_order_id_cancel_records_its_reason_only_when_confirmed() {
+            for (ack, confirmed) in [
+                (json!({"count": 1}), true),
+                (json!({"count": 0}), false),
+                (json!({"count": 1, "pending": true}), false),
+            ] {
+                let server = MockServer::start().await;
+                mount_balance(&server, "1000").await;
+                Mock::given(method("POST"))
+                    .and(path("/0/private/CancelOrder"))
+                    .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                        "error": [], "result": ack
+                    })))
+                    .expect(1)
+                    .mount(&server)
+                    .await;
+                let root = tempfile::tempdir().unwrap();
+                let ctx = admitted_at(&venue_ctx(server.uri(), "test-api-key"), root.path(), None);
+
+                let out = parse(&[
+                    "order",
+                    "cancel",
+                    "--cl-ord-id",
+                    "grid-1",
+                    "--reason",
+                    "flatten before the print",
+                ])
+                .execute(&ctx)
+                .await
+                .unwrap();
+
+                let mut expected = ack;
+                expected["mode"] = json!("live");
+                assert_eq!(out.data, expected);
+                let decisions = root.path().join(kraken_workspace::DECISIONS_FILE);
+                if !confirmed {
+                    assert!(
+                        !decisions.exists()
+                            || std::fs::read_to_string(&decisions).unwrap().is_empty()
+                    );
+                    continue;
+                }
+                let log = std::fs::read_to_string(decisions)
+                    .expect("the reason reached the decision log");
+                let decision: serde_json::Value =
+                    serde_json::from_str(log.lines().next().unwrap()).unwrap();
+                assert_eq!(decision["kind"], "cancel");
+                assert_eq!(decision["reason"], "flatten before the print");
+                assert_eq!(decision["order_id"], "grid-1");
+            }
+        }
+
+        #[tokio::test]
+        async fn mixed_cancel_acknowledgements_book_only_named_confirmations() {
+            use kraken_paper::spot::account::{Origin, PaperAccount};
+            use std::collections::BTreeSet;
+            use wiremock::matchers::body_partial_json;
+
+            let server = MockServer::start().await;
+            mount_balance(&server, "1000.00").await;
+            for (target, ack) in [
+                ("OYES", json!({"count": 1})),
+                ("OZERO", json!({"count": 0})),
+                ("OPENDING", json!({"count": 1, "pending": true})),
+                ("42", json!({"count": 3})),
+            ] {
+                Mock::given(method("POST"))
+                    .and(path("/0/private/CancelOrder"))
+                    .and(body_partial_json(json!({"txid": target})))
+                    .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                        "error": [], "result": ack
+                    })))
+                    .expect(1)
+                    .mount(&server)
+                    .await;
+            }
+            let root = tempfile::tempdir().unwrap();
+            let ctx = admitted_at(&venue_ctx(server.uri(), "test-api-key"), root.path(), None);
+            let account = account_at(root.path());
+            for txid in ["OYES", "OZERO", "OPENDING"] {
+                Mock::given(method("POST"))
+                    .and(path("/0/private/AddOrder"))
+                    .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                        "error": [], "result": {"txid": [txid], "descr": {"order": "buy limit"}}
+                    })))
+                    .up_to_n_times(1)
+                    .expect(1)
+                    .mount(&server)
+                    .await;
+                let order = master_order(placed(OrderSide::Buy, order()), &account, &ctx)
+                    .await
+                    .unwrap();
+                assert_eq!(order.data["order_id"], txid);
+            }
+            let out = parse(&[
+                "order", "cancel", "OYES", "OZERO", "OPENDING", "42", "--reason", "flatten",
+            ])
+            .execute(&ctx)
+            .await
+            .unwrap();
+            assert_eq!(out.data["count"], 5);
+            assert_eq!(out.data["pending"], true);
+            assert_eq!(out.data["cancelled"], json!(["OYES"]));
+            assert!(out.data.get("order_id").is_none());
+            let log = std::fs::read_to_string(root.path().join(kraken_workspace::DECISIONS_FILE))
+                .unwrap();
+            let entries: Vec<serde_json::Value> = log
+                .lines()
+                .map(|line| serde_json::from_str(line).unwrap())
+                .collect();
+            assert_eq!(entries.len(), 1);
+            assert_eq!(entries[0]["order_id"], "OYES");
+
+            let state = PaperAccount::open_at(account.journal(), Origin::Cli)
+                .unwrap()
+                .into_state()
+                .unwrap();
+            let open: BTreeSet<_> = state
+                .open_orders()
+                .iter()
+                .map(|order| order.id.as_str())
+                .collect();
+            assert_eq!(open, BTreeSet::from(["OZERO", "OPENDING"]));
+            let cancelled: Vec<_> = state
+                .cancelled_orders()
+                .iter()
+                .map(|order| order.id.as_str())
+                .collect();
+            assert_eq!(cancelled, ["OYES"]);
+        }
+
+        #[tokio::test]
+        async fn account_cancel_all_leaves_executions_to_trade_history() {
+            use crate::commands::{
+                journal_mirror,
+                test_support::{mount_query_orders, order_row},
+            };
+            use kraken_paper::spot::{PaperState, VenueSnapshot};
+            use kraken_workspace::session::{FillWindow, VenueFill, heal_window};
+            use rust_decimal_macros::dec;
+
+            for (status, volume, count) in [
+                ("closed", dec!(0.01), 1),
+                ("canceled", dec!(0.004), 1),
+                ("canceled", dec!(0.004), 0),
+            ] {
+                let server = MockServer::start().await;
+                mount_balance(&server, "3000.00").await;
+                Mock::given(method("POST"))
+                    .and(path("/0/private/CancelAll"))
+                    .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                        "error": [], "result": {"count": count}
+                    })))
+                    .expect(1)
+                    .mount(&server)
+                    .await;
+                mount_query_orders(&server, json!({
+                    "OKNOWN": order_row(json!({"status":status, "vol":"0.01", "vol_exec":volume.to_string(),
+                        "cost":(dec!(50000)*volume).to_string(),"fee":"1","price":"50000","closetm":1754550200})),
+                    "OCANCELLED": order_row(json!({"status":"canceled","vol_exec":"0","closetm":1754550200})),
+                    "OOPEN": order_row(json!({"status":"open","vol_exec":"0"}))
+                })).await;
+                let root = tempfile::tempdir().unwrap();
+                let account = account_at(root.path());
+                let ctx = admitted_at(&venue_ctx(server.uri(), "test-api-key"), root.path(), None);
+                let mut mirror = journal_mirror::open_mirror(&account, &ctx).await.unwrap();
+                let placement = placed(OrderSide::Buy, order());
+                for id in ["OKNOWN", "OCANCELLED", "OOPEN", "OUNKNOWN"] {
+                    journal_mirror::mirror_submitted(
+                        &mut mirror,
+                        &kraken_types::TxId::new(id),
+                        placement.request(),
+                        Some(dec!(50000)),
+                    );
+                }
+                drop(mirror);
+                let out = parse(&["order", "cancel-all", "--yes"])
+                    .execute(&ctx)
+                    .await
+                    .unwrap();
+                assert_eq!(out.data, json!({"count": count, "mode": "live"}));
+                let mut mirror = journal_mirror::open_mirror(&account, &ctx).await.unwrap();
+                let assert_orders = |state: &PaperState| {
+                    let open: Vec<_> = state.open_orders().iter().map(|o| o.id.as_str()).collect();
+                    assert_eq!(open, ["OOPEN", "OUNKNOWN"], "{status}");
+                    let cancelled: Vec<_> = state
+                        .cancelled_orders()
+                        .iter()
+                        .map(|o| o.id.as_str())
+                        .collect();
+                    assert_eq!(cancelled, ["OCANCELLED"], "{status}");
+                    assert_eq!(state.reserved("USD"), dec!(1000), "{status}");
+                };
+                let state = mirror.state().unwrap();
+                assert_orders(state);
+                assert!(state.filled_trades().is_empty(), "{status}");
+                let at = chrono::DateTime::from_timestamp(1754550200, 0).unwrap();
+                let fill = VenueFill {
+                    txid: "TREAL".into(),
+                    order_txid: "OKNOWN".into(),
+                    pair: "BTC/USD".into(),
+                    side: OrderSide::Buy,
+                    volume,
+                    price: dec!(50000),
+                    fee: dec!(0.137),
+                    cost: dec!(50000) * volume,
+                    time: at,
+                };
+                for _ in 0..2 {
+                    heal_window(
+                        &mut mirror,
+                        std::slice::from_ref(&fill),
+                        VenueSnapshot::unread(),
+                        FillWindow { from: at, to: at },
+                    )
+                    .unwrap();
+                }
+                let state = mirror.state().unwrap();
+                let trades: Vec<_> = state
+                    .filled_trades()
+                    .iter()
+                    .map(|t| (t.id.as_str(), t.order_id.as_str(), t.volume, t.fee))
+                    .collect();
+                assert_eq!(
+                    trades,
+                    vec![("TREAL", "OKNOWN", volume, dec!(0.137))],
+                    "{status}"
+                );
+                assert_orders(state);
+            }
+        }
+
+        /// A journal the sweep cannot read fails the command before Kraken is
+        /// asked to cancel anything, rather than closing nothing locally.
+        #[tokio::test]
+        async fn an_unreadable_journal_fails_cancel_all_before_the_sweep() {
+            let server = MockServer::start().await;
+            Mock::given(method("POST"))
+                .and(path("/0/private/CancelAll"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                    "error": [], "result": { "count": 3 }
+                })))
+                .expect(0)
+                .mount(&server)
+                .await;
+            let root = tempfile::tempdir().unwrap();
+            std::fs::write(
+                root.path().join(kraken_workspace::JOURNAL_FILE),
+                "not a record\n",
+            )
+            .unwrap();
+            let ctx = admitted_at(&venue_ctx(server.uri(), "test-api-key"), root.path(), None);
+
+            let err = parse(&["order", "cancel-all"])
+                .execute(&ctx)
+                .await
+                .expect_err("an unreadable journal must surface");
+
+            assert_eq!(err.to_json_envelope()["error"], "parse", "{err}");
+        }
+    }
+
+    /// Cancels on a live workspace's slice, through the venue: only the orders
+    /// it recorded, each venue verdict folded once after the sweep.
+    mod live_cancel {
+        use super::{
+            allocation_gate::{live_workspace, resting},
+            mirror_wiring::venue_ctx,
+        };
+        use crate::commands::{
+            Execute as _,
+            test_support::{admitted_at, mount_balance, mount_query_orders, order_row, parse},
+        };
+        use kraken_core::OrderSide;
+        use kraken_paper::spot::account::{Origin, PaperAccount};
+        use rust_decimal_macros::dec;
+        use serde_json::json;
+        use wiremock::{
+            Mock, MockServer, ResponseTemplate,
+            matchers::{method, path},
+        };
+
+        async fn mount_cancel(server: &MockServer, reply: serde_json::Value, expected: u64) {
+            Mock::given(method("POST"))
+                .and(path("/0/private/CancelOrder"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(reply))
+                .expect(expected)
+                .mount(server)
+                .await;
+        }
+
+        fn accepted() -> serde_json::Value {
+            json!({ "error": [], "result": { "count": 1 } })
+        }
+
+        /// Workspace "prod" under `base`, admitted with keys against `server`.
+        fn admitted(server: &MockServer, base: &std::path::Path) -> crate::cli::AppContext {
+            admitted_at(&venue_ctx(server.uri(), "test-api-key"), base, Some("prod"))
+        }
+
+        fn open_orders(base: &std::path::Path) -> usize {
+            let journal =
+                kraken_workspace::Workspaces::new(base).journal_path(&"prod".parse().unwrap());
+            PaperAccount::open_at(journal, Origin::Cli)
+                .unwrap()
+                .state()
+                .unwrap()
+                .open_orders()
+                .len()
+        }
+
+        #[tokio::test]
+        async fn a_partial_cancel_folds_only_after_a_possible_venue_change() {
+            use wiremock::matchers::body_partial_json;
+            const FIRST: &str = "OCOUNT-00001-AAAAAA";
+            const FAILED: &str = "OERROR-00002-BBBBBB";
+
+            for (ack, post_cancel_queries) in [
+                (json!({"count": 1, "pending": true}), 1),
+                (json!({"count": 0, "pending": true}), 1),
+                (json!({"count": 0}), 0),
+            ] {
+                let server = MockServer::start().await;
+                mount_balance(&server, "1000").await;
+                mount_query_orders(
+                    &server,
+                    json!({
+                        (FIRST): order_row(json!({})), (FAILED): order_row(json!({}))
+                    }),
+                )
+                .await;
+                for (id, response) in [
+                    (FIRST, json!({"error": [], "result": ack})),
+                    (FAILED, json!({"error": ["EAPI:Permission denied"]})),
+                ] {
+                    Mock::given(method("POST"))
+                        .and(path("/0/private/CancelOrder"))
+                        .and(body_partial_json(json!({"txid": id})))
+                        .respond_with(ResponseTemplate::new(200).set_body_json(response))
+                        .expect(1)
+                        .mount(&server)
+                        .await;
+                }
+                let base = tempfile::tempdir().unwrap();
+                live_workspace(base.path(), dec!(1000));
+                for id in [FIRST, FAILED] {
+                    resting(base.path(), id, OrderSide::Buy, dec!(0.001));
+                }
+                let error = parse(&["order", "cancel", FIRST, FAILED])
+                    .execute(&admitted(&server, base.path()))
+                    .await
+                    .expect_err("the second request was refused");
+                let envelope = error.to_json_envelope();
+                assert_eq!(envelope["count"], ack["count"]);
+                assert_eq!(envelope.get("pending"), ack.get("pending"));
+                assert_eq!(envelope.get("verify_first"), ack.get("pending"));
+                assert_eq!(envelope["failed"][0]["txid"], FAILED);
+                assert!(envelope["failed"][0].get("verify_first").is_none());
+                assert_eq!(open_orders(base.path()), 2);
+
+                let calls = server.received_requests().await.unwrap();
+                let first_cancel = calls
+                    .iter()
+                    .position(|r| r.url.path() == "/0/private/CancelOrder")
+                    .unwrap();
+                let queries = |requests: &[wiremock::Request]| {
+                    requests
+                        .iter()
+                        .filter(|r| r.url.path() == "/0/private/QueryOrders")
+                        .count()
+                };
+                assert_eq!(
+                    queries(&calls[..first_cancel]),
+                    1,
+                    "workspace ownership preflight"
+                );
+                assert_eq!(
+                    queries(&calls[first_cancel..]),
+                    post_cancel_queries,
+                    "after ack {ack}"
+                );
+            }
+        }
+
+        /// One fold before the sweep, so a venue-closed order is refused as
+        /// closed, and one after it.
+        #[tokio::test]
+        async fn a_live_cancel_folds_once_after_the_sweep_and_reads_the_account_once() {
+            let server = MockServer::start().await;
+            mount_cancel(&server, accepted(), 1).await;
+            Mock::given(method("POST"))
+                .and(path("/0/private/QueryOrders"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                    "error": [],
+                    "result": { "OLIVE0-00001-AAAAAA": order_row(json!({
+                        "status": "open", "vol": "0.001", "price": "0"
+                    })) }
+                })))
+                .expect(2)
+                .mount(&server)
+                .await;
+            Mock::given(method("POST"))
+                .and(path("/0/private/Balance"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                    "error": [], "result": { "ZUSD": "50000.00" }
+                })))
+                .expect(1)
+                .mount(&server)
+                .await;
+            let base = tempfile::tempdir().unwrap();
+            live_workspace(base.path(), dec!(100));
+            resting(
+                base.path(),
+                "OLIVE0-00001-AAAAAA",
+                OrderSide::Buy,
+                dec!(0.001),
+            );
+
+            let out = parse(&["order", "cancel", "OLIVE0-00001-AAAAAA"])
+                .execute(&admitted(&server, base.path()))
+                .await
+                .unwrap();
+
+            assert_eq!(out.data["count"], 1);
+            assert_eq!(out.data["reconciled"], true);
+            assert_eq!(out.data["backing"]["status"], "backed");
+        }
+
+        /// Kraken also answers "no such order" for one that just filled, so the
+        /// row stays for `QueryOrders` to fold.
+        #[tokio::test]
+        async fn a_cancel_the_venue_has_no_record_of_stops_failing_but_keeps_the_row() {
+            let server = MockServer::start().await;
+            mount_balance(&server, "50000.00").await;
+            mount_cancel(
+                &server,
+                json!({ "error": ["EOrder:Unknown order"], "result": null }),
+                1,
+            )
+            .await;
+            let base = tempfile::tempdir().unwrap();
+            live_workspace(base.path(), dec!(10000));
+            resting(
+                base.path(),
                 "OGHOST-00001-AAAAAA",
                 OrderSide::Buy,
-                "BTC/USD",
-                kraken_paper::PaperOrderType::Limit,
                 dec!(0.001),
-                Some(dec!(30000)),
             );
-            drop(account);
 
-            let ctx = venue_ctx(server.uri(), "shared-account-key");
-            let out = cancel_at(
-                journal.clone(),
-                dir.path(),
-                vec!["OGHOST-00001-AAAAAA".into()],
-                None,
-                None,
-                &ctx,
-                Some("prod"),
-            )
-            .await
-            .expect("a sweep the venue cannot act on is not a failure");
+            let out = parse(&["order", "cancel", "OGHOST-00001-AAAAAA"])
+                .execute(&admitted(&server, base.path()))
+                .await
+                .expect("a sweep the venue cannot act on is not a failure");
 
             assert_eq!(out.data["count"], 0, "nothing was cancelled");
             assert_eq!(out.data["already_gone_at_venue"][0], "OGHOST-00001-AAAAAA");
-
-            let reopened = PaperAccount::open_at(journal, Origin::Cli).unwrap();
-            let open = &reopened.state().unwrap().open_orders;
             assert_eq!(
-                open.len(),
+                open_orders(base.path()),
                 1,
                 "the order must stay queryable so a fill it may have taken is not lost"
             );
@@ -2185,70 +2067,48 @@ mod tests {
         #[tokio::test]
         async fn a_cancel_that_partly_filled_folds_the_execution_not_a_plain_cancel() {
             let server = MockServer::start().await;
-            Mock::given(method("POST"))
-                .and(path("/0/private/CancelOrder"))
-                .respond_with(ResponseTemplate::new(200).set_body_json(json!({
-                    "error": [], "result": { "count": 1 }
-                })))
-                .expect(1)
-                .mount(&server)
-                .await;
+            mount_balance(&server, "50000.00").await;
+            mount_cancel(&server, accepted(), 1).await;
             Mock::given(method("POST"))
                 .and(path("/0/private/QueryOrders"))
                 .respond_with(ResponseTemplate::new(200).set_body_json(json!({
                     "error": [],
-                    "result": {
-                        "OPART-00001-AAAAAA": crate::commands::test_support::order_row(json!({
-                            "status": "canceled", "vol": "0.15", "vol_exec": "0.10",
-                            "cost": "5000.0", "fee": "13.00", "price": "50000"
-                        }))
-                    }
+                    "result": { "OPART0-00001-AAAAAA": order_row(json!({
+                        "status": "open", "vol": "0.15", "vol_exec": "0.10",
+                        "cost": "5000.0", "fee": "13.00", "price": "50000"
+                    })) }
                 })))
-                .expect(1)
+                .up_to_n_times(1)
+                .with_priority(1)
                 .mount(&server)
                 .await;
-
-            let dir = tempfile::tempdir().unwrap();
-            let journal = dir.path().join("journal.jsonl");
-            let mut account = PaperAccount::open_at(journal.clone(), Origin::Cli).unwrap();
-            let records =
-                account.stamp(vec![AccountEvent::Initialized(kraken_paper::PaperConfig {
-                    balance: dec!(10000),
-                    currency: "USD".into(),
-                    fee_rate: dec!(0.0026),
-                    slippage_rate: dec!(0),
-                })]);
-            account.append(&records).unwrap();
-            crate::commands::journal_mirror::mirror_submitted(
-                &mut account,
-                "OPART-00001-AAAAAA",
-                OrderSide::Buy,
-                "BTC/USD",
-                kraken_paper::PaperOrderType::Limit,
-                dec!(0.15),
-                Some(dec!(50000)),
-            );
-            drop(account);
-
-            let ctx = venue_ctx(server.uri(), "test-api-key");
-            let out = cancel_at(
-                journal.clone(),
-                dir.path(),
-                vec!["OPART-00001-AAAAAA".into()],
-                None,
-                None,
-                &ctx,
-                Some("prod"),
+            mount_query_orders(
+                &server,
+                json!({ "OPART0-00001-AAAAAA": order_row(json!({
+                    "status": "canceled", "vol": "0.15", "vol_exec": "0.10",
+                    "cost": "5000.0", "fee": "13.00", "price": "50000"
+                })) }),
             )
-            .await
-            .expect("the venue accepted the cancel");
-            assert_eq!(out.data["count"], 1);
+            .await;
+            let base = tempfile::tempdir().unwrap();
+            live_workspace(base.path(), dec!(10000));
+            resting(
+                base.path(),
+                "OPART0-00001-AAAAAA",
+                OrderSide::Buy,
+                dec!(0.15),
+            );
 
-            let reopened = PaperAccount::open_at(journal.clone(), Origin::Cli).unwrap();
-            let state = reopened.state().unwrap();
-            assert!(state.open_orders.is_empty(), "the row is terminal");
-            drop(reopened);
-            let events: Vec<serde_json::Value> = std::fs::read_to_string(&journal)
+            let out = parse(&["order", "cancel", "OPART0-00001-AAAAAA"])
+                .execute(&admitted(&server, base.path()))
+                .await
+                .expect("the venue accepted the cancel");
+
+            assert_eq!(out.data["count"], 1);
+            assert_eq!(open_orders(base.path()), 0, "the row is terminal");
+            let journal = kraken_workspace::Workspaces::new(base.path())
+                .journal_path(&"prod".parse().unwrap());
+            let events: Vec<serde_json::Value> = std::fs::read_to_string(journal)
                 .unwrap()
                 .lines()
                 .map(|l| serde_json::from_str(l).unwrap())
@@ -2272,156 +2132,187 @@ mod tests {
         #[tokio::test]
         async fn a_cancel_the_venue_still_reports_open_leaves_the_row_open() {
             let server = MockServer::start().await;
-            Mock::given(method("POST"))
-                .and(path("/0/private/CancelOrder"))
-                .respond_with(ResponseTemplate::new(200).set_body_json(json!({
-                    "error": [], "result": { "count": 1 }
-                })))
-                .mount(&server)
-                .await;
-            Mock::given(method("POST"))
-                .and(path("/0/private/QueryOrders"))
-                .respond_with(ResponseTemplate::new(200).set_body_json(json!({
-                    "error": [],
-                    "result": {
-                        "OSLOW0-00001-AAAAAA": crate::commands::test_support::order_row(json!({
-                            "status": "open", "vol": "0.01", "vol_exec": "0",
-                            "cost": "0", "fee": "0", "price": "30000"
-                        }))
-                    }
-                })))
-                .mount(&server)
-                .await;
-
-            let dir = tempfile::tempdir().unwrap();
-            let journal = dir.path().join("journal.jsonl");
-            let mut account = PaperAccount::open_at(journal.clone(), Origin::Cli).unwrap();
-            let records =
-                account.stamp(vec![AccountEvent::Initialized(kraken_paper::PaperConfig {
-                    balance: dec!(10000),
-                    currency: "USD".into(),
-                    fee_rate: dec!(0.0026),
-                    slippage_rate: dec!(0),
-                })]);
-            account.append(&records).unwrap();
-            crate::commands::journal_mirror::mirror_submitted(
-                &mut account,
+            mount_balance(&server, "50000.00").await;
+            mount_cancel(&server, accepted(), 1).await;
+            mount_query_orders(
+                &server,
+                json!({ "OSLOW0-00001-AAAAAA": order_row(json!({
+                    "status": "open", "vol": "0.01", "price": "30000"
+                })) }),
+            )
+            .await;
+            let base = tempfile::tempdir().unwrap();
+            live_workspace(base.path(), dec!(10000));
+            resting(
+                base.path(),
                 "OSLOW0-00001-AAAAAA",
                 OrderSide::Buy,
-                "BTC/USD",
-                kraken_paper::PaperOrderType::Limit,
                 dec!(0.01),
-                Some(dec!(30000)),
             );
-            drop(account);
 
-            let ctx = venue_ctx(server.uri(), "test-api-key");
-            let out = cancel_at(
-                journal.clone(),
-                dir.path(),
-                vec!["OSLOW0-00001-AAAAAA".into()],
-                None,
-                None,
-                &ctx,
-                Some("prod"),
-            )
-            .await
-            .expect("the venue accepted the cancel");
+            let out = parse(&["order", "cancel", "OSLOW0-00001-AAAAAA"])
+                .execute(&admitted(&server, base.path()))
+                .await
+                .expect("the venue accepted the cancel");
+
             assert_eq!(out.data["count"], 1);
-
-            let reopened = PaperAccount::open_at(journal, Origin::Cli).unwrap();
-            let state = reopened.state().unwrap();
             assert_eq!(
-                state.open_orders.len(),
+                open_orders(base.path()),
                 1,
                 "still working at the venue, so still open (and reserved) here"
             );
         }
 
-        /// Without a workspace there is no ownership check, so an unrecognised
-        /// transaction ID is a typo and must keep failing rather than report a
-        /// successful flatten.
         #[tokio::test]
-        async fn an_unknown_order_still_fails_the_sweep_without_a_workspace() {
+        async fn a_cancel_of_an_order_the_workspace_never_placed_never_reaches_the_venue() {
             let server = MockServer::start().await;
+            mount_balance(&server, "50000.00").await;
+            mount_cancel(&server, accepted(), 0).await;
+            let base = tempfile::tempdir().unwrap();
+            live_workspace(base.path(), dec!(1000));
+
+            let err = parse(&["order", "cancel", "ORDER-FROM-WORKSPACE-A"])
+                .execute(&admitted(&server, base.path()))
+                .await
+                .expect_err("cross-workspace cancellation must refuse locally");
+
+            assert!(err.to_string().contains("not an open order recorded"));
+            assert!(err.to_string().contains("'prod'"));
+        }
+
+        /// The cancels are real, so a venue that cannot confirm them afterwards
+        /// leaves the receipt unreconciled rather than failing the command.
+        #[tokio::test]
+        async fn a_fold_the_venue_cannot_answer_leaves_the_receipt_unreconciled() {
+            let server = MockServer::start().await;
+            mount_balance(&server, "50000.00").await;
+            mount_cancel(&server, accepted(), 1).await;
+            // An error Kraken names, not a 5xx: a read retries a 5xx for seconds.
             Mock::given(method("POST"))
-                .and(path("/0/private/CancelOrder"))
+                .and(path("/0/private/QueryOrders"))
                 .respond_with(ResponseTemplate::new(200).set_body_json(json!({
-                    "error": ["EOrder:Unknown order"], "result": null
+                    "error": ["EGeneral:Internal error"]
                 })))
                 .mount(&server)
                 .await;
+            let base = tempfile::tempdir().unwrap();
+            live_workspace(base.path(), dec!(100));
+            resting(
+                base.path(),
+                "OLIVE0-00001-AAAAAA",
+                OrderSide::Buy,
+                dec!(0.001),
+            );
 
-            let dir = tempfile::tempdir().unwrap();
-            let ctx = venue_ctx(server.uri(), "shared-account-key");
-            let err = cancel_at(
-                dir.path().join("journal.jsonl"),
-                dir.path(),
-                vec!["OTYPO-00000-XXXXXX".into()],
-                None,
-                None,
-                &ctx,
-                None,
-            )
-            .await
-            .expect_err("a typo must not read as a completed flatten");
+            let out = parse(&["order", "cancel", "OLIVE0-00001-AAAAAA"])
+                .execute(&admitted(&server, base.path()))
+                .await
+                .expect("the venue accepted the cancel");
 
-            assert!(err.to_string().contains("1 failed"), "{err}");
+            assert_eq!(out.data["count"], 1);
+            assert_eq!(out.data["reconciled"], false);
         }
 
         #[tokio::test]
-        async fn a_cancel_rejects_an_order_owned_by_another_workspace_before_io() {
-            let dir = tempfile::tempdir().unwrap();
-            let journal = dir.path().join("workspace-b.jsonl");
-            let mut account = PaperAccount::open_at(journal.clone(), Origin::Cli).unwrap();
-            let records =
-                account.stamp(vec![AccountEvent::Initialized(kraken_paper::PaperConfig {
-                    balance: dec!(1000),
-                    currency: "USD".into(),
-                    fee_rate: dec!(0.0026),
-                    slippage_rate: dec!(0),
-                })]);
-            account.append(&records).unwrap();
-            drop(account);
+        async fn a_live_cancel_all_sweeps_every_recorded_order_through_the_venue() {
+            let server = MockServer::start().await;
+            mount_cancel(&server, accepted(), 2).await;
+            Mock::given(method("POST"))
+                .and(path("/0/private/QueryOrders"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                    "error": [],
+                    "result": {
+                        "OLIVE0-00001-AAAAAA": order_row(json!({ "status": "open" })),
+                        "OLIVE0-00002-AAAAAA": order_row(json!({ "status": "open" }))
+                    }
+                })))
+                .expect(2)
+                .mount(&server)
+                .await;
+            Mock::given(method("POST"))
+                .and(path("/0/private/Balance"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                    "error": [], "result": { "ZUSD": "50000.00" }
+                })))
+                .expect(1)
+                .mount(&server)
+                .await;
+            let base = tempfile::tempdir().unwrap();
+            live_workspace(base.path(), dec!(1000));
+            resting(
+                base.path(),
+                "OLIVE0-00001-AAAAAA",
+                OrderSide::Buy,
+                dec!(0.001),
+            );
+            resting(
+                base.path(),
+                "OLIVE0-00002-AAAAAA",
+                OrderSide::Buy,
+                dec!(0.002),
+            );
 
-            let ctx = venue_ctx("http://127.0.0.1:9".into(), "same-account-key");
-            let err = cancel_at(
-                journal,
-                dir.path(),
-                vec!["ORDER-FROM-WORKSPACE-A".into()],
-                None,
-                None,
-                &ctx,
-                Some("workspace-b"),
-            )
-            .await
-            .expect_err("cross-workspace cancellation must refuse locally");
+            let out = parse(&["order", "cancel-all"])
+                .execute(&admitted(&server, base.path()))
+                .await
+                .unwrap();
 
-            assert!(err.to_string().contains("not an open order recorded"));
-            assert!(err.to_string().contains("workspace-b"));
+            assert_eq!(out.data["count"], 2);
+            assert_eq!(out.data["workspace"], "prod");
+            assert_eq!(out.data["reconciled"], true);
+        }
+
+        /// The sync only warns without a key, so the key check must come before
+        /// the prompt; a prompt reached first fails `validation` with no TTY.
+        #[tokio::test]
+        async fn a_live_cancel_all_without_a_key_fails_auth_before_it_asks() {
+            let server = MockServer::start().await;
+            mount_cancel(&server, accepted(), 0).await;
+            let base = tempfile::tempdir().unwrap();
+            live_workspace(base.path(), dec!(1000));
+            resting(
+                base.path(),
+                "OLIVE0-00001-AAAAAA",
+                OrderSide::Buy,
+                dec!(0.001),
+            );
+            let keyless = crate::commands::test_support::offline_ctx(Some(server.uri()), None);
+
+            let err = parse(&["order", "cancel-all"])
+                .execute(&admitted_at(&keyless, base.path(), Some("prod")))
+                .await
+                .unwrap_err();
+
+            assert_eq!(err.category(), kraken_core::ErrorCategory::Auth, "{err}");
         }
     }
 
-    /// The live allocation gate end to end over [`live_order_at`]: an order
-    /// the workspace's own ledger cannot fund never reaches the venue —
-    /// `expect(0)` on `AddOrder` is the proof — and the exit order is never
-    /// refused. Drives the same wiring the CLI and MCP paths route through.
+    /// The live allocation gate end to end over [`live_order`]: `expect(0)` on
+    /// `AddOrder` proves an unfunded order never reaches the venue.
     mod allocation_gate {
-        use super::{super::live_order_at, mirror_wiring::venue_ctx, order};
+        use super::{
+            super::{OrderRequest, Placement, live_order},
+            mirror_wiring::venue_ctx,
+            order,
+        };
+        use crate::commands::{
+            Execute as _,
+            test_support::{admitted_at, mount_balance, mount_query_orders, parse},
+        };
         use kraken_core::OrderSide;
-        use kraken_paper::account::Origin;
+        use kraken_paper::spot::account::Origin;
         use rust_decimal::Decimal;
         use rust_decimal_macros::dec;
         use serde_json::json;
         use wiremock::{
             Mock, MockServer, ResponseTemplate,
-            matchers::{method, path},
+            matchers::{method, path, query_param},
         };
 
-        fn live_workspace(
+        pub(super) fn live_workspace(
             base: &std::path::Path,
             capital: Decimal,
-        ) -> kraken_workspace::WorkspaceManifest {
+        ) -> kraken_workspace::ledger::WorkspaceLedger {
             live_workspace_in(base, capital, "USD")
         }
 
@@ -2429,32 +2320,31 @@ mod tests {
             base: &std::path::Path,
             capital: Decimal,
             currency: &str,
-        ) -> kraken_workspace::WorkspaceManifest {
-            kraken_workspace::Workspaces::new(base)
+        ) -> kraken_workspace::ledger::WorkspaceLedger {
+            live_workspace_named(base, "prod", capital, currency)
+        }
+
+        fn live_workspace_named(
+            base: &std::path::Path,
+            name: &str,
+            capital: Decimal,
+            currency: &str,
+        ) -> kraken_workspace::ledger::WorkspaceLedger {
+            let manifest = kraken_workspace::Workspaces::new(base)
                 .create(
                     kraken_workspace::CreateSpec {
-                        name: "prod".parse().unwrap(),
+                        name: name.parse().unwrap(),
                         capital,
                         currency: currency.into(),
                         mode: kraken_workspace::WorkspaceMode::Live,
-                        fee_rate: dec!(0.0026),
+                        fees: kraken_paper::spot::FeeRates::DEFAULT,
                         slippage_rate: dec!(0),
                         allowed_pairs: None,
                     },
                     Origin::Cli,
                 )
-                .unwrap()
-        }
-
-        async fn mount_balance(server: &MockServer, usd: &str) {
-            Mock::given(method("POST"))
-                .and(path("/0/private/Balance"))
-                .respond_with(ResponseTemplate::new(200).set_body_json(json!({
-                    "error": [],
-                    "result": { "ZUSD": usd }
-                })))
-                .mount(server)
-                .await;
+                .unwrap();
+            kraken_workspace::ledger::WorkspaceLedger::new(base, manifest).unwrap()
         }
 
         async fn mount_add_order(server: &MockServer, txid: &str, expected_calls: u64) {
@@ -2468,18 +2358,25 @@ mod tests {
                 .await;
         }
 
-        fn sized(volume: &str, price: Option<&str>) -> kraken_contract::order::OrderRequest {
+        fn placed(side: OrderSide, (args, volume): (OrderRequest, Decimal)) -> Placement {
+            let request = args.sized(side, volume).unwrap();
+            Placement::new(request, args).unwrap()
+        }
+
+        fn sized(
+            volume: &str,
+            price: Option<&str>,
+        ) -> (kraken_contract::order::OrderRequest, Decimal) {
             let mut req = order();
             req.pair = "BTC/USD".into();
-            req.volume = volume.into();
             match price {
-                Some(price) => req.price = Some(price.into()),
+                Some(price) => req.price = Some(price.parse().unwrap()),
                 None => {
                     req.r#type = "market".into();
                     req.price = None;
                 }
             }
-            req
+            (req, volume.parse().unwrap())
         }
 
         /// The demonstrated hole, closed: a 100 USD allocation on a 50,000 USD
@@ -2493,10 +2390,8 @@ mod tests {
             let manifest = live_workspace(base.path(), dec!(100));
             let ctx = venue_ctx(server.uri(), "test-api-key");
 
-            let err = live_order_at(
-                base.path(),
-                OrderSide::Buy,
-                sized("5", Some("60000")),
+            let err = live_order(
+                placed(OrderSide::Buy, sized("5", Some("60000"))),
                 &manifest,
                 &ctx,
             )
@@ -2524,6 +2419,45 @@ mod tests {
             assert_eq!(envelope["reconciled"], true);
         }
 
+        /// Two live workspaces on one account each record only the orders
+        /// placed through them.
+        #[tokio::test]
+        async fn each_live_workspace_records_only_its_own_orders() {
+            let server = MockServer::start().await;
+            mount_balance(&server, "50000.00").await;
+            let base = tempfile::tempdir().unwrap();
+            let ctx = venue_ctx(server.uri(), "shared-account-key");
+            let journal = |name: &str| {
+                let journal = kraken_workspace::Workspaces::new(base.path())
+                    .journal_path(&name.parse().unwrap());
+                std::fs::read_to_string(journal).unwrap()
+            };
+
+            for (name, txid) in [("a", "OWORKA-00001-AAAAAA"), ("b", "OWORKB-00001-AAAAAA")] {
+                live_workspace_named(base.path(), name, dec!(100), "USD");
+                let _add = Mock::given(method("POST"))
+                    .and(path("/0/private/AddOrder"))
+                    .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                        "error": [], "result": { "descr": { "order": "buy BTCUSD" }, "txid": [txid] }
+                    })))
+                    .expect(1)
+                    .mount_as_scoped(&server)
+                    .await;
+                parse(&[
+                    "order", "buy", "BTC/USD", "0.001", "--type", "limit", "--price", "50000",
+                ])
+                .execute(&admitted_at(&ctx, base.path(), Some(name)))
+                .await
+                .unwrap();
+            }
+
+            let (a, b) = (journal("a"), journal("b"));
+            assert!(a.contains("OWORKA-00001-AAAAAA"), "{a}");
+            assert!(!a.contains("OWORKB-00001-AAAAAA"), "{a}");
+            assert!(b.contains("OWORKB-00001-AAAAAA"), "{b}");
+            assert!(!b.contains("OWORKA-00001-AAAAAA"), "{b}");
+        }
+
         /// The gate bounds the workspace; it does not disable it.
         #[tokio::test]
         async fn an_order_the_allocation_funds_is_submitted() {
@@ -2534,10 +2468,8 @@ mod tests {
             let manifest = live_workspace(base.path(), dec!(100));
             let ctx = venue_ctx(server.uri(), "test-api-key");
 
-            let out = live_order_at(
-                base.path(),
-                OrderSide::Buy,
-                sized("0.002", Some("50000")),
+            let out = live_order(
+                placed(OrderSide::Buy, sized("0.002", Some("50000"))),
                 &manifest,
                 &ctx,
             )
@@ -2551,30 +2483,425 @@ mod tests {
             assert_eq!(out.data["backing"]["spendable"], "0");
         }
 
-        /// The exit doctrine carries over from `ensure_backed`: the order that
-        /// pays the allocated asset back in is never refused, even when the
-        /// ledger shows none of the asset being sold — a partial fill the
-        /// ledger has not folded yet must stay exitable. The venue is the
-        /// authority on whether the account can actually deliver it.
+        /// Workspace "prod"'s ledger after a reconciled venue fill of `volume`
+        /// BTC at 50000.
+        fn filled(base: &std::path::Path, side: OrderSide, volume: Decimal) {
+            let journal =
+                kraken_workspace::Workspaces::new(base).journal_path(&"prod".parse().unwrap());
+            let mut account =
+                kraken_paper::spot::account::PaperAccount::open_at(journal, Origin::Cli).unwrap();
+            let trade = kraken_paper::spot::PaperTrade {
+                id: "OHELD0-00001-AAAAAA:fill".into(),
+                order_id: "OHELD0-00001-AAAAAA".into(),
+                pair: "XBTUSD".into(),
+                base: "BTC".into(),
+                quote: "USD".into(),
+                side,
+                volume,
+                price: dec!(50000),
+                fee: Decimal::ZERO,
+                cost: volume * dec!(50000),
+                filled_at: chrono::Utc::now(),
+                reference_quote: None,
+                order_type: None,
+            };
+            let records = account.stamp(vec![kraken_paper::spot::AccountEvent::OrderFilled {
+                trade,
+            }]);
+            account.append(&records).unwrap();
+        }
+
+        /// Workspace "prod"'s ledger with a resting limit order for `volume`
+        /// BTC at 50000, as the order path mirrors one.
+        pub(super) fn resting(
+            base: &std::path::Path,
+            txid: &str,
+            side: OrderSide,
+            volume: Decimal,
+        ) {
+            let journal =
+                kraken_workspace::Workspaces::new(base).journal_path(&"prod".parse().unwrap());
+            let mut account =
+                kraken_paper::spot::account::PaperAccount::open_at(journal, Origin::Cli).unwrap();
+            crate::commands::journal_mirror::mirror_submitted(
+                &mut account,
+                &kraken_types::TxId::new(txid),
+                &kraken_types::trade::OrderRequest::new("BTC/USD", volume, side)
+                    .order_type(kraken_types::trade::OrderType::Limit),
+                Some(dec!(50000)),
+            );
+        }
+
+        /// Regression: the exit was refused while `QueryOrders` was down, so
+        /// an outage held the user in the position.
         #[tokio::test]
-        async fn the_recovering_sell_is_exempt_even_with_an_empty_ledger() {
+        async fn an_exit_sell_after_a_failed_query_orders_is_not_refused() {
+            let server = MockServer::start().await;
+            mount_balance(&server, "50000.00").await;
+            mount_add_order(&server, "OEXIT2-00001-AAAAAA", 1).await;
+            Mock::given(method("POST"))
+                .and(path("/0/private/QueryOrders"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                    "error": ["EGeneral:Internal error"]
+                })))
+                .mount(&server)
+                .await;
+            let base = tempfile::tempdir().unwrap();
+            let manifest = live_workspace(base.path(), dec!(100));
+            resting(
+                base.path(),
+                "OBUY00-00001-AAAAAA",
+                OrderSide::Buy,
+                dec!(0.001),
+            );
+            let ctx = venue_ctx(server.uri(), "test-api-key");
+
+            let out = live_order(
+                placed(OrderSide::Sell, sized("0.001", Some("60000"))),
+                &manifest,
+                &ctx,
+            )
+            .await
+            .expect("an unconfirmed ledger never blocks an exit the open buy can cover");
+            assert_eq!(out.data["order_id"], "OEXIT2-00001-AAAAAA");
+        }
+
+        /// Regression: with `QueryOrders` down, a workspace holding no BTC and
+        /// one open buy of 0.001 sold 1 BTC of the account's.
+        #[tokio::test]
+        async fn an_unreconciled_exit_is_bounded_by_what_open_orders_can_acquire() {
+            let server = MockServer::start().await;
+            mount_balance(&server, "50000.00").await;
+            mount_add_order(&server, "ONEVER-00000-000000", 0).await;
+            Mock::given(method("POST"))
+                .and(path("/0/private/QueryOrders"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                    "error": ["EGeneral:Internal error"]
+                })))
+                .mount(&server)
+                .await;
+            let base = tempfile::tempdir().unwrap();
+            let manifest = live_workspace(base.path(), dec!(100));
+            resting(
+                base.path(),
+                "OBUY00-00001-AAAAAA",
+                OrderSide::Buy,
+                dec!(0.001),
+            );
+            let ctx = venue_ctx(server.uri(), "test-api-key");
+
+            let err = live_order(
+                placed(OrderSide::Sell, sized("1", Some("60000"))),
+                &manifest,
+                &ctx,
+            )
+            .await
+            .expect_err("the open buy can bring in 0.001 BTC at most");
+            let msg = err.to_string();
+            assert!(msg.contains("Insufficient BTC"), "{msg}");
+            assert!(msg.contains("available 0.001"), "{msg}");
+            assert!(
+                msg.ends_with(
+                    " This order is an exit, so available includes what open orders have filled \
+                     or can still acquire."
+                ),
+                "an exit's figure is a bound, not a stale balance: {msg}"
+            );
+            assert_eq!(err.to_json_envelope()["reconciled"], false);
+        }
+
+        /// Regression: `QueryOrders` answered a 10 BTC buy with nothing
+        /// filled and omitted a 0.001 BTC buy, and an exit sold 10 BTC of the
+        /// account's. Each order counts by its own answer.
+        #[tokio::test]
+        async fn a_partly_answered_exit_is_bounded_by_the_unanswered_orders() {
+            let server = MockServer::start().await;
+            mount_balance(&server, "50000.00").await;
+            mount_add_order(&server, "OEXIT6-00001-AAAAAA", 1).await;
+            mount_query_orders(
+                &server,
+                json!({
+                    "OBUY00-00001-AAAAAA": crate::commands::test_support::order_row(json!({
+                        "status": "open", "vol": "10", "vol_exec": "0",
+                        "cost": "0", "fee": "0", "price": "0"
+                    }))
+                }),
+            )
+            .await;
+            let base = tempfile::tempdir().unwrap();
+            let manifest = live_workspace(base.path(), dec!(100));
+            resting(base.path(), "OBUY00-00001-AAAAAA", OrderSide::Buy, dec!(10));
+            resting(
+                base.path(),
+                "OBUY00-00002-AAAAAA",
+                OrderSide::Buy,
+                dec!(0.001),
+            );
+            let ctx = venue_ctx(server.uri(), "test-api-key");
+
+            let err = live_order(
+                placed(OrderSide::Sell, sized("10", Some("70000"))),
+                &manifest,
+                &ctx,
+            )
+            .await
+            .expect_err("the answered buy filled nothing");
+            let msg = err.to_string();
+            assert!(msg.contains("Insufficient BTC"), "{msg}");
+            assert!(msg.contains("available 0.001,"), "{msg}");
+
+            let out = live_order(
+                placed(OrderSide::Sell, sized("0.001", Some("70000"))),
+                &manifest,
+                &ctx,
+            )
+            .await
+            .expect("the unanswered buy may have filled all 0.001 BTC");
+            assert_eq!(out.data["order_id"], "OEXIT6-00001-AAAAAA");
+        }
+
+        /// Answers `QueryOrders` with these rows, in `test_support::order_row`
+        /// form.
+        /// Regression: each exit sell of the same 0.6 BTC fill passed, because
+        /// the free balance clamped at zero before the fill was added.
+        #[tokio::test]
+        async fn a_second_exit_cannot_spend_the_same_unfolded_fill() {
+            let server = MockServer::start().await;
+            mount_balance(&server, "50000.00").await;
+            mount_add_order(&server, "OEXIT4-00001-AAAAAA", 1).await;
+            mount_query_orders(
+                &server,
+                json!({
+                    "OBUY00-00001-AAAAAA": crate::commands::test_support::order_row(json!({
+                        "status": "open", "vol": "1", "vol_exec": "0.6",
+                        "cost": "30000", "fee": "0", "price": "50000"
+                    })),
+                    "OEXIT4-00001-AAAAAA": crate::commands::test_support::order_row(json!({
+                        "status": "open", "vol": "0.6"
+                    }))
+                }),
+            )
+            .await;
+            let base = tempfile::tempdir().unwrap();
+            let manifest = live_workspace(base.path(), dec!(50000));
+            resting(base.path(), "OBUY00-00001-AAAAAA", OrderSide::Buy, dec!(1));
+            let ctx = venue_ctx(server.uri(), "test-api-key");
+            let exit = || placed(OrderSide::Sell, sized("0.6", Some("70000")));
+
+            live_order(exit(), &manifest, &ctx)
+                .await
+                .expect("the first exit sells the filled 0.6 BTC");
+            let err = live_order(exit(), &manifest, &ctx)
+                .await
+                .expect_err("the resting exit already reserves that fill");
+            let msg = err.to_string();
+            assert!(msg.contains("Insufficient BTC"), "{msg}");
+            assert!(msg.contains("available 0,"), "{msg}");
+        }
+
+        /// Books the open buy's whole fill into workspace "prod"'s ledger when
+        /// the sync reads the balance: another process folding it between this
+        /// order's sync and its mirror lock.
+        struct FoldOnBalance {
+            journal: std::path::PathBuf,
+        }
+
+        impl wiremock::Respond for FoldOnBalance {
+            fn respond(&self, _: &wiremock::Request) -> ResponseTemplate {
+                let mut account = kraken_paper::spot::account::PaperAccount::open_at(
+                    self.journal.clone(),
+                    Origin::Cli,
+                )
+                .unwrap();
+                let trade = kraken_paper::spot::PaperTrade {
+                    id: "OBUY00-00001-AAAAAA:fill".into(),
+                    order_id: "OBUY00-00001-AAAAAA".into(),
+                    pair: "XBTUSD".into(),
+                    base: "BTC".into(),
+                    quote: "USD".into(),
+                    side: OrderSide::Buy,
+                    volume: dec!(0.002),
+                    price: dec!(50000),
+                    fee: Decimal::ZERO,
+                    cost: dec!(100),
+                    filled_at: chrono::Utc::now(),
+                    reference_quote: None,
+                    order_type: None,
+                };
+                let records = account.stamp(vec![kraken_paper::spot::AccountEvent::OrderFilled {
+                    trade,
+                }]);
+                account.append(&records).unwrap();
+                ResponseTemplate::new(200).set_body_json(json!({
+                    "error": [], "result": { "ZUSD": "50000.00" }
+                }))
+            }
+        }
+
+        /// Regression: a fill folded after the sync counted once in the ledger
+        /// and again as unfolded.
+        #[tokio::test]
+        async fn a_fill_folded_after_the_sync_counts_once() {
+            let server = MockServer::start().await;
+            let base = tempfile::tempdir().unwrap();
+            let manifest = live_workspace(base.path(), dec!(100));
+            resting(
+                base.path(),
+                "OBUY00-00001-AAAAAA",
+                OrderSide::Buy,
+                dec!(0.002),
+            );
+            Mock::given(method("POST"))
+                .and(path("/0/private/Balance"))
+                .respond_with(FoldOnBalance {
+                    journal: kraken_workspace::Workspaces::new(base.path())
+                        .journal_path(&"prod".parse().unwrap()),
+                })
+                .mount(&server)
+                .await;
+            mount_add_order(&server, "ONEVER-00000-000000", 0).await;
+            mount_query_orders(
+                &server,
+                json!({
+                    "OBUY00-00001-AAAAAA": crate::commands::test_support::order_row(json!({
+                        "status": "open", "vol": "0.002", "vol_exec": "0.0012",
+                        "cost": "60", "fee": "0", "price": "50000"
+                    }))
+                }),
+            )
+            .await;
+            let ctx = venue_ctx(server.uri(), "test-api-key");
+
+            let err = live_order(
+                placed(OrderSide::Sell, sized("0.0032", Some("60000"))),
+                &manifest,
+                &ctx,
+            )
+            .await
+            .expect_err("the ledger holds the whole 0.002 fill, and nothing more");
+            let msg = err.to_string();
+            assert!(msg.contains("available 0.002,"), "{msg}");
+        }
+
+        /// Regression: 0.6 of an open 1 BTC buy had filled, and the ledger,
+        /// which books it only when the buy closes, refused to sell it.
+        #[tokio::test]
+        async fn an_exit_sell_may_spend_what_an_open_buy_has_filled() {
+            let server = MockServer::start().await;
+            mount_balance(&server, "50000.00").await;
+            mount_add_order(&server, "OEXIT3-00001-AAAAAA", 1).await;
+            Mock::given(method("POST"))
+                .and(path("/0/private/QueryOrders"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                    "error": [],
+                    "result": {
+                        "OBUY00-00001-AAAAAA": crate::commands::test_support::order_row(json!({
+                            "status": "open", "vol": "0.002", "vol_exec": "0.0012",
+                            "cost": "60", "fee": "0", "price": "50000"
+                        }))
+                    }
+                })))
+                .mount(&server)
+                .await;
+            let base = tempfile::tempdir().unwrap();
+            let manifest = live_workspace(base.path(), dec!(100));
+            resting(
+                base.path(),
+                "OBUY00-00001-AAAAAA",
+                OrderSide::Buy,
+                dec!(0.002),
+            );
+            let ctx = venue_ctx(server.uri(), "test-api-key");
+
+            let err = live_order(
+                placed(OrderSide::Sell, sized("0.0013", Some("60000"))),
+                &manifest,
+                &ctx,
+            )
+            .await
+            .expect_err("only 0.0012 of the buy has filled");
+            let msg = err.to_string();
+            assert!(msg.contains("available 0.0012"), "{msg}");
+
+            let out = live_order(
+                placed(OrderSide::Sell, sized("0.0012", Some("60000"))),
+                &manifest,
+                &ctx,
+            )
+            .await
+            .expect("the filled part of the open buy is the workspace's to sell");
+            assert_eq!(out.data["order_id"], "OEXIT3-00001-AAAAAA");
+        }
+
+        /// Regression: a 100 USD workspace holding no BTC sold 1 BTC of the
+        /// account's, and the gate said `backed`. The exit is exempt from
+        /// `ensure_backed`, not from the ledger.
+        #[tokio::test]
+        async fn a_sell_of_what_the_ledger_does_not_hold_never_reaches_the_venue() {
+            let server = MockServer::start().await;
+            mount_balance(&server, "50000.00").await;
+            mount_add_order(&server, "ONEVER-00000-000000", 0).await;
+            let base = tempfile::tempdir().unwrap();
+            let manifest = live_workspace(base.path(), dec!(100));
+            let ctx = venue_ctx(server.uri(), "test-api-key");
+
+            let err = live_order(
+                placed(OrderSide::Sell, sized("1", Some("50000"))),
+                &manifest,
+                &ctx,
+            )
+            .await
+            .expect_err("the workspace holds no BTC to sell");
+            let msg = err.to_string();
+            assert!(
+                msg.contains("Insufficient BTC in live workspace 'prod'"),
+                "{msg}"
+            );
+            assert!(msg.contains("available 0"), "{msg}");
+        }
+
+        #[tokio::test]
+        async fn a_sell_of_what_the_ledger_holds_is_submitted() {
             let server = MockServer::start().await;
             mount_balance(&server, "50000.00").await;
             mount_add_order(&server, "OEXIT0-00001-AAAAAA", 1).await;
             let base = tempfile::tempdir().unwrap();
             let manifest = live_workspace(base.path(), dec!(100));
+            filled(base.path(), OrderSide::Buy, dec!(0.001));
             let ctx = venue_ctx(server.uri(), "test-api-key");
 
-            let out = live_order_at(
-                base.path(),
-                OrderSide::Sell,
-                sized("0.5", Some("60000")),
+            let out = live_order(
+                placed(OrderSide::Sell, sized("0.001", Some("60000"))),
                 &manifest,
                 &ctx,
             )
             .await
-            .expect("selling BTC pays the USD allocation back in; never refused");
+            .expect("selling the BTC it bought pays the USD allocation back in");
             assert_eq!(out.data["order_id"], "OEXIT0-00001-AAAAAA");
+        }
+
+        /// Kraken prices `+10` off the last trade: read as 10, one BTC passed
+        /// a 100 USD allocation.
+        #[tokio::test]
+        async fn a_relative_price_never_reaches_the_venue() {
+            let server = MockServer::start().await;
+            mount_balance(&server, "50000.00").await;
+            mount_add_order(&server, "ONEVER-00000-000000", 0).await;
+            let base = tempfile::tempdir().unwrap();
+            let manifest = live_workspace(base.path(), dec!(100));
+            let ctx = venue_ctx(server.uri(), "test-api-key");
+
+            for relative in ["+10", "-10", "+2%"] {
+                let err = live_order(
+                    placed(OrderSide::Buy, sized("1", Some(relative))),
+                    &manifest,
+                    &ctx,
+                )
+                .await
+                .expect_err("a live workspace cannot cost a relative price");
+                assert_eq!(err.to_json_envelope()["error"], "validation", "{relative}");
+                assert!(err.to_string().contains("relative"), "{relative}: {err}");
+            }
         }
 
         /// An unpriceable market buy fails closed: it must not become the one
@@ -2589,10 +2916,8 @@ mod tests {
             let manifest = live_workspace(base.path(), dec!(100));
             let ctx = venue_ctx(server.uri(), "test-api-key");
 
-            live_order_at(
-                base.path(),
-                OrderSide::Buy,
-                sized("0.001", None),
+            live_order(
+                placed(OrderSide::Buy, sized("0.001", None)),
                 &manifest,
                 &ctx,
             )
@@ -2610,28 +2935,23 @@ mod tests {
             mount_add_order(&server, "OREST0-00001-AAAAAA", 1).await;
             // The second order's sync asks the venue about the resting order;
             // still working, so its reservation stands.
-            Mock::given(method("POST"))
-                .and(path("/0/private/QueryOrders"))
-                .respond_with(ResponseTemplate::new(200).set_body_json(json!({
-                    "error": [],
-                    "result": {
-                        "OREST0-00001-AAAAAA": crate::commands::test_support::order_row(json!({
-                            "status": "open", "vol": "0.0012", "vol_exec": "0",
-                            "cost": "0", "fee": "0", "price": "0"
-                        }))
-                    }
-                })))
-                .mount(&server)
-                .await;
+            mount_query_orders(
+                &server,
+                json!({
+                    "OREST0-00001-AAAAAA": crate::commands::test_support::order_row(json!({
+                        "status": "open", "vol": "0.0012", "vol_exec": "0",
+                        "cost": "0", "fee": "0", "price": "0"
+                    }))
+                }),
+            )
+            .await;
             let base = tempfile::tempdir().unwrap();
             let manifest = live_workspace(base.path(), dec!(100));
             let ctx = venue_ctx(server.uri(), "test-api-key");
 
             // 0.0012 × 50000 = 60 of the 100 rests.
-            live_order_at(
-                base.path(),
-                OrderSide::Buy,
-                sized("0.0012", Some("50000")),
+            live_order(
+                placed(OrderSide::Buy, sized("0.0012", Some("50000"))),
                 &manifest,
                 &ctx,
             )
@@ -2639,10 +2959,8 @@ mod tests {
             .expect("60 USD fits the fresh allocation");
 
             // 0.001 × 50000 = 50 does not fit the 40 left.
-            let err = live_order_at(
-                base.path(),
-                OrderSide::Buy,
-                sized("0.001", Some("50000")),
+            let err = live_order(
+                placed(OrderSide::Buy, sized("0.001", Some("50000"))),
                 &manifest,
                 &ctx,
             )
@@ -2661,30 +2979,29 @@ mod tests {
             let server = MockServer::start().await;
             mount_balance(&server, "50000.00").await;
             mount_add_order(&server, "OSTALE-00001-AAAAAA", 1).await;
-            // QueryOrders is unreachable for the second command's sync.
+            // QueryOrders fails the second command's sync: an error Kraken
+            // names, not a 5xx, which a read retries for seconds.
             Mock::given(method("POST"))
                 .and(path("/0/private/QueryOrders"))
-                .respond_with(ResponseTemplate::new(500))
+                .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                    "error": ["EGeneral:Internal error"]
+                })))
                 .mount(&server)
                 .await;
             let base = tempfile::tempdir().unwrap();
             let manifest = live_workspace(base.path(), dec!(100));
             let ctx = venue_ctx(server.uri(), "test-api-key");
 
-            live_order_at(
-                base.path(),
-                OrderSide::Buy,
-                sized("0.0012", Some("50000")),
+            live_order(
+                placed(OrderSide::Buy, sized("0.0012", Some("50000"))),
                 &manifest,
                 &ctx,
             )
             .await
             .expect("the first order fits");
 
-            let err = live_order_at(
-                base.path(),
-                OrderSide::Buy,
-                sized("0.001", Some("50000")),
+            let err = live_order(
+                placed(OrderSide::Buy, sized("0.001", Some("50000"))),
                 &manifest,
                 &ctx,
             )
@@ -2710,8 +3027,8 @@ mod tests {
             let ctx = venue_ctx(server.uri(), "test-api-key");
 
             let mut req = sized("5", Some("60000"));
-            req.validate = true;
-            let err = live_order_at(base.path(), OrderSide::Buy, req, &manifest, &ctx)
+            req.0.validate = true;
+            let err = live_order(placed(OrderSide::Buy, req), &manifest, &ctx)
                 .await
                 .expect_err("a dry run reports what the real submission would hit");
             assert!(
@@ -2721,20 +3038,46 @@ mod tests {
             );
         }
 
-        /// A market buy is priced at the ask even when a `--price` came
-        /// along: the venue ignores that price, so gating at it would let
-        /// `--price 0.01` walk an arbitrarily large market order through.
+        /// The venue ignores a market order's price, so gating at one would let
+        /// `--price 0.01` walk an arbitrarily large market buy through: it is
+        /// refused before any read or venue call.
         #[tokio::test]
-        async fn a_market_buy_with_a_price_is_still_priced_at_the_ask() {
+        async fn a_market_buy_with_a_price_never_reaches_the_venue() {
+            let server = MockServer::start().await;
+            mount_add_order(&server, "ONEVER-00000-000000", 0).await;
+            let base = tempfile::tempdir().unwrap();
+            live_workspace(base.path(), dec!(100));
+            let ctx = admitted_at(
+                &venue_ctx(server.uri(), "test-api-key"),
+                base.path(),
+                Some("prod"),
+            );
+
+            let err = parse(&[
+                "order", "buy", "BTC/USD", "5", "--type", "market", "--price", "0.01",
+            ])
+            .execute(&ctx)
+            .await
+            .expect_err("a market order takes no price");
+
+            assert_eq!(err.to_json_envelope()["error"], "validation", "{err}");
+            assert!(server.received_requests().await.unwrap().is_empty());
+        }
+
+        /// Regression: an XTZ/USD market buy was priced at the Threshold
+        /// market (`TUSD`), so 1000 XTZ passed a 99 USD allocation.
+        #[tokio::test]
+        async fn a_tezos_market_buy_is_priced_at_the_tezos_market() {
             let server = MockServer::start().await;
             mount_balance(&server, "50000.00").await;
             mount_add_order(&server, "ONEVER-00000-000000", 0).await;
             Mock::given(method("GET"))
                 .and(path("/0/public/Ticker"))
+                .and(query_param("pair", "XTZUSD"))
                 .respond_with(ResponseTemplate::new(200).set_body_json(json!({
                     "error": [],
                     "result": {
-                        "XXBTZUSD": crate::commands::test_support::ticker_row("60000.0", "59999.0")
+                        "XTZUSD": crate::commands::test_support::ticker_row("0.60", "0.59")
                     }
                 })))
                 .expect(1)
@@ -2744,12 +3087,12 @@ mod tests {
             let manifest = live_workspace(base.path(), dec!(100));
             let ctx = venue_ctx(server.uri(), "test-api-key");
 
-            let mut req = sized("5", Some("0.01"));
-            req.r#type = "market".into();
-            let err = live_order_at(base.path(), OrderSide::Buy, req, &manifest, &ctx)
+            let mut req = sized("1000", None);
+            req.0.pair = "XTZ/USD".into();
+            let err = live_order(placed(OrderSide::Buy, req), &manifest, &ctx)
                 .await
-                .expect_err("5 BTC at the 60000 ask is 300000 USD, whatever --price says");
-            assert!(err.to_string().contains("required 300000"), "{err}");
+                .expect_err("1000 XTZ at the 0.60 ask is 600 USD");
+            assert!(err.to_string().contains("required 600"), "{err}");
         }
 
         /// A limit buy without a price is refused before anything is opened
@@ -2757,26 +3100,28 @@ mod tests {
         #[tokio::test]
         async fn a_limit_buy_without_a_price_is_refused() {
             let server = MockServer::start().await;
-            mount_balance(&server, "50000.00").await;
             mount_add_order(&server, "ONEVER-00000-000000", 0).await;
             let base = tempfile::tempdir().unwrap();
-            let manifest = live_workspace(base.path(), dec!(100));
-            let ctx = venue_ctx(server.uri(), "test-api-key");
+            live_workspace(base.path(), dec!(100));
+            let ctx = admitted_at(
+                &venue_ctx(server.uri(), "test-api-key"),
+                base.path(),
+                Some("prod"),
+            );
 
-            let mut req = sized("1", None);
-            req.r#type = "limit".into();
-            let err = live_order_at(base.path(), OrderSide::Buy, req, &manifest, &ctx)
+            let err = parse(&["order", "buy", "BTC/USD", "1", "--type", "limit"])
+                .execute(&ctx)
                 .await
                 .expect_err("a limit order names its price");
-            assert!(err.to_string().contains("requires --price"), "{err}");
+
+            assert!(err.to_string().contains("require a `price`"), "{err}");
+            assert!(server.received_requests().await.unwrap().is_empty());
         }
 
-        /// In a base-denominated workspace the SELL is the spend: the
-        /// exemption is keyed on which leg the allocated asset sits on, and
-        /// only a test in a non-USD workspace can tell that apart from a
-        /// side-based rule.
+        /// In a base-denominated workspace the sell spends the allocation
+        /// itself.
         #[tokio::test]
-        async fn a_base_denominated_workspace_gates_the_sell_and_exempts_the_buy() {
+        async fn a_base_denominated_workspace_gates_the_sell() {
             let server = MockServer::start().await;
             // The account genuinely holds the BTC claim: the refusal below
             // must come from the allocation gate, not from ensure_backed.
@@ -2788,15 +3133,13 @@ mod tests {
                 })))
                 .mount(&server)
                 .await;
-            mount_add_order(&server, "OBASE0-00001-AAAAAA", 1).await;
+            mount_add_order(&server, "ONEVER-00000-000000", 0).await;
             let base = tempfile::tempdir().unwrap();
             let manifest = live_workspace_in(base.path(), dec!(2), "BTC");
             let ctx = venue_ctx(server.uri(), "test-api-key");
 
-            let err = live_order_at(
-                base.path(),
-                OrderSide::Sell,
-                sized("5", Some("60000")),
+            let err = live_order(
+                placed(OrderSide::Sell, sized("5", Some("60000"))),
                 &manifest,
                 &ctx,
             )
@@ -2807,16 +3150,68 @@ mod tests {
             assert!(msg.contains("available 2"), "{msg}");
             assert!(msg.contains("required 5"), "{msg}");
 
-            // The exit is the buy here, exempt even with an empty USD ledger.
-            live_order_at(
-                base.path(),
-                OrderSide::Buy,
-                sized("5", Some("60000")),
+            // The exit is the buy here: exempt from ensure_backed, not from the
+            // ledger, which holds no USD to pay for it.
+            let err = live_order(
+                placed(OrderSide::Buy, sized("5", Some("60000"))),
                 &manifest,
                 &ctx,
             )
             .await
-            .expect("buying BTC pays the allocation back in; never refused");
+            .expect_err("the ledger holds no USD to buy BTC back with");
+            let msg = err.to_string();
+            assert!(msg.contains("Insufficient USD"), "{msg}");
+            assert!(msg.contains("available 0"), "{msg}");
+        }
+
+        /// Regression: an exit buy could spend the fee on a partly filled
+        /// open sell, which the ledger never books.
+        #[tokio::test]
+        async fn an_unfolded_sell_pays_in_its_cost_less_the_fee() {
+            let server = MockServer::start().await;
+            Mock::given(method("POST"))
+                .and(path("/0/private/Balance"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                    "error": [],
+                    "result": { "ZUSD": "50000.00", "XXBT": "10.0" }
+                })))
+                .mount(&server)
+                .await;
+            mount_add_order(&server, "OEXIT5-00001-AAAAAA", 1).await;
+            mount_query_orders(
+                &server,
+                json!({
+                    "OSELL0-00001-AAAAAA": crate::commands::test_support::order_row(json!({
+                        "status": "open", "vol": "1", "vol_exec": "0.5",
+                        "cost": "30000", "fee": "78", "price": "60000"
+                    }))
+                }),
+            )
+            .await;
+            let base = tempfile::tempdir().unwrap();
+            let manifest = live_workspace_in(base.path(), dec!(2), "BTC");
+            resting(base.path(), "OSELL0-00001-AAAAAA", OrderSide::Sell, dec!(1));
+            let ctx = venue_ctx(server.uri(), "test-api-key");
+
+            let err = live_order(
+                placed(OrderSide::Buy, sized("0.5", Some("60000"))),
+                &manifest,
+                &ctx,
+            )
+            .await
+            .expect_err("the gross 30000 USD includes the 78 USD fee");
+            let msg = err.to_string();
+            assert!(msg.contains("Insufficient USD"), "{msg}");
+            assert!(msg.contains("available 29922,"), "{msg}");
+
+            let out = live_order(
+                placed(OrderSide::Buy, sized("0.4987", Some("60000"))),
+                &manifest,
+                &ctx,
+            )
+            .await
+            .expect("29922 USD is what the filled half of the sell pays in");
+            assert_eq!(out.data["order_id"], "OEXIT5-00001-AAAAAA");
         }
 
         /// A market order's reservation is booked at the ask estimate the
@@ -2843,10 +3238,8 @@ mod tests {
             let ctx = venue_ctx(server.uri(), "test-api-key");
 
             // 0.0005 × 60000 ask = 30 USD of the 100.
-            let out = live_order_at(
-                base.path(),
-                OrderSide::Buy,
-                sized("0.0005", None),
+            let out = live_order(
+                placed(OrderSide::Buy, sized("0.0005", None)),
                 &manifest,
                 &ctx,
             )
@@ -2875,28 +3268,23 @@ mod tests {
                 .await;
             // The second order's sync asks about the pending market order;
             // nothing terminal has folded, so the reservation stands.
-            Mock::given(method("POST"))
-                .and(path("/0/private/QueryOrders"))
-                .respond_with(ResponseTemplate::new(200).set_body_json(json!({
-                    "error": [],
-                    "result": {
-                        "OMKTP0-00001-AAAAAA": crate::commands::test_support::order_row(json!({
-                            "status": "pending", "vol": "0.001", "vol_exec": "0",
-                            "cost": "0", "fee": "0", "price": "0"
-                        }))
-                    }
-                })))
-                .mount(&server)
-                .await;
+            mount_query_orders(
+                &server,
+                json!({
+                    "OMKTP0-00001-AAAAAA": crate::commands::test_support::order_row(json!({
+                        "status": "pending", "vol": "0.001", "vol_exec": "0",
+                        "cost": "0", "fee": "0", "price": "0"
+                    }))
+                }),
+            )
+            .await;
             let base = tempfile::tempdir().unwrap();
             let manifest = live_workspace(base.path(), dec!(100));
             let ctx = venue_ctx(server.uri(), "test-api-key");
 
             // 0.001 × 60000 ask = 60 of the 100.
-            live_order_at(
-                base.path(),
-                OrderSide::Buy,
-                sized("0.001", None),
+            live_order(
+                placed(OrderSide::Buy, sized("0.001", None)),
                 &manifest,
                 &ctx,
             )
@@ -2904,10 +3292,8 @@ mod tests {
             .expect("60 USD at the ask fits the fresh allocation");
 
             // Another 60 does not fit the 40 left free of the reservation.
-            let err = live_order_at(
-                base.path(),
-                OrderSide::Buy,
-                sized("0.001", None),
+            let err = live_order(
+                placed(OrderSide::Buy, sized("0.001", None)),
                 &manifest,
                 &ctx,
             )
@@ -2933,42 +3319,27 @@ mod tests {
                 .mount(&server)
                 .await;
             mount_add_order(&server, "OMKTS0-00001-AAAAAA", 1).await;
-            Mock::given(method("POST"))
-                .and(path("/0/private/QueryOrders"))
-                .respond_with(ResponseTemplate::new(200).set_body_json(json!({
-                    "error": [],
-                    "result": {
-                        "OMKTS0-00001-AAAAAA": crate::commands::test_support::order_row(json!({
-                            "status": "open", "vol": "1.5", "vol_exec": "0",
-                            "cost": "0", "fee": "0", "price": "0"
-                        }))
-                    }
-                })))
-                .mount(&server)
-                .await;
+            mount_query_orders(
+                &server,
+                json!({
+                    "OMKTS0-00001-AAAAAA": crate::commands::test_support::order_row(json!({
+                        "status": "open", "vol": "1.5", "vol_exec": "0",
+                        "cost": "0", "fee": "0", "price": "0"
+                    }))
+                }),
+            )
+            .await;
             let base = tempfile::tempdir().unwrap();
             let manifest = live_workspace_in(base.path(), dec!(2), "BTC");
             let ctx = venue_ctx(server.uri(), "test-api-key");
 
-            live_order_at(
-                base.path(),
-                OrderSide::Sell,
-                sized("1.5", None),
-                &manifest,
-                &ctx,
-            )
-            .await
-            .expect("1.5 BTC fits the fresh 2 BTC allocation");
+            live_order(placed(OrderSide::Sell, sized("1.5", None)), &manifest, &ctx)
+                .await
+                .expect("1.5 BTC fits the fresh 2 BTC allocation");
 
-            let err = live_order_at(
-                base.path(),
-                OrderSide::Sell,
-                sized("1", None),
-                &manifest,
-                &ctx,
-            )
-            .await
-            .expect_err("1 BTC does not fit the 0.5 left free of the pending sell");
+            let err = live_order(placed(OrderSide::Sell, sized("1", None)), &manifest, &ctx)
+                .await
+                .expect_err("1 BTC does not fit the 0.5 left free of the pending sell");
             let msg = err.to_string();
             assert!(msg.contains("available 0.5"), "{msg}");
             assert!(msg.contains("required 1"), "{msg}");
@@ -3010,20 +3381,19 @@ mod tests {
             // No Ticker mock: the exit sell must not need one.
             let base = tempfile::tempdir().unwrap();
             let manifest = live_workspace(base.path(), dec!(100));
+            filled(base.path(), OrderSide::Buy, dec!(0.001));
             let ctx = venue_ctx(server.uri(), "test-api-key");
 
-            live_order_at(
-                base.path(),
-                OrderSide::Sell,
-                sized("0.5", None),
+            live_order(
+                placed(OrderSide::Sell, sized("0.001", None)),
                 &manifest,
                 &ctx,
             )
             .await
-            .expect("selling BTC pays the USD allocation back in; never refused");
+            .expect("selling the BTC it holds pays the USD allocation back in");
             assert_eq!(
                 mirrored_reservation(base.path()),
-                ("BTC".to_string(), dec!(0.5))
+                ("BTC".to_string(), dec!(0.001))
             );
         }
 
@@ -3054,17 +3424,16 @@ mod tests {
                 .await;
             let base = tempfile::tempdir().unwrap();
             let manifest = live_workspace_in(base.path(), dec!(2), "BTC");
+            filled(base.path(), OrderSide::Sell, dec!(0.01));
             let ctx = venue_ctx(server.uri(), "test-api-key");
 
-            live_order_at(
-                base.path(),
-                OrderSide::Buy,
-                sized("0.001", None),
+            live_order(
+                placed(OrderSide::Buy, sized("0.001", None)),
                 &manifest,
                 &ctx,
             )
             .await
-            .expect("buying BTC pays the allocation back in; never refused");
+            .expect("buying BTC with the USD it holds pays the allocation back in");
             assert_eq!(
                 mirrored_reservation(base.path()),
                 ("USD".to_string(), dec!(60))
@@ -3092,10 +3461,8 @@ mod tests {
             let manifest = live_workspace_in(base.path(), dec!(2), "BTC");
             let ctx = venue_ctx(server.uri(), "test-api-key");
 
-            live_order_at(
-                base.path(),
-                OrderSide::Buy,
-                sized("0.001", None),
+            live_order(
+                placed(OrderSide::Buy, sized("0.001", None)),
                 &manifest,
                 &ctx,
             )
@@ -3123,38 +3490,26 @@ mod tests {
                 .up_to_n_times(1)
                 .mount(&server)
                 .await;
-            Mock::given(method("POST"))
-                .and(path("/0/private/Balance"))
-                .respond_with(ResponseTemplate::new(200).set_body_json(json!({
-                    "error": [],
-                    "result": { "ZUSD": "40.00" }
-                })))
-                .mount(&server)
-                .await;
+            mount_balance(&server, "40.00").await;
             mount_add_order(&server, "OINV00-00001-AAAAAA", 2).await;
             // The second order's sync folds the first order's fill: 60 USD
             // became BTC and left the account.
-            Mock::given(method("POST"))
-                .and(path("/0/private/QueryOrders"))
-                .respond_with(ResponseTemplate::new(200).set_body_json(json!({
-                    "error": [],
-                    "result": {
-                        "OINV00-00001-AAAAAA": crate::commands::test_support::order_row(json!({
-                            "status": "closed", "vol": "0.0012", "vol_exec": "0.0012",
-                            "cost": "60.0", "fee": "0", "price": "50000"
-                        }))
-                    }
-                })))
-                .mount(&server)
-                .await;
+            mount_query_orders(
+                &server,
+                json!({
+                    "OINV00-00001-AAAAAA": crate::commands::test_support::order_row(json!({
+                        "status": "closed", "vol": "0.0012", "vol_exec": "0.0012",
+                        "cost": "60.0", "fee": "0", "price": "50000"
+                    }))
+                }),
+            )
+            .await;
             let base = tempfile::tempdir().unwrap();
             let manifest = live_workspace(base.path(), dec!(100));
             let ctx = venue_ctx(server.uri(), "test-api-key");
 
-            live_order_at(
-                base.path(),
-                OrderSide::Buy,
-                sized("0.0012", Some("50000")),
+            live_order(
+                placed(OrderSide::Buy, sized("0.0012", Some("50000"))),
                 &manifest,
                 &ctx,
             )
@@ -3163,10 +3518,8 @@ mod tests {
 
             // 30 of the 40 still in USD; charging the nominal 100 against
             // the account would refuse this as over-allocated.
-            let out = live_order_at(
-                base.path(),
-                OrderSide::Buy,
-                sized("0.0006", Some("50000")),
+            let out = live_order(
+                placed(OrderSide::Buy, sized("0.0006", Some("50000"))),
                 &manifest,
                 &ctx,
             )
@@ -3188,10 +3541,8 @@ mod tests {
             let manifest = live_workspace(base.path(), dec!(100));
             let ctx = venue_ctx(server.uri(), "test-api-key");
 
-            let err = live_order_at(
-                base.path(),
-                OrderSide::Buy,
-                sized("0.0001", Some("50000")),
+            let err = live_order(
+                placed(OrderSide::Buy, sized("0.0001", Some("50000"))),
                 &manifest,
                 &ctx,
             )
@@ -3215,12 +3566,11 @@ mod tests {
             mount_add_order(&server, "OEXIT1-00001-AAAAAA", 1).await;
             let base = tempfile::tempdir().unwrap();
             let manifest = live_workspace(base.path(), dec!(100));
+            filled(base.path(), OrderSide::Buy, dec!(0.001));
             let ctx = venue_ctx(server.uri(), "test-api-key");
 
-            let err = live_order_at(
-                base.path(),
-                OrderSide::Buy,
-                sized("0.001", Some("50000")),
+            let err = live_order(
+                placed(OrderSide::Buy, sized("0.001", Some("50000"))),
                 &manifest,
                 &ctx,
             )
@@ -3238,10 +3588,8 @@ mod tests {
                 "the backing object rides the refusal: {envelope}"
             );
 
-            live_order_at(
-                base.path(),
-                OrderSide::Sell,
-                sized("0.001", Some("50000")),
+            live_order(
+                placed(OrderSide::Sell, sized("0.001", Some("50000"))),
                 &manifest,
                 &ctx,
             )
@@ -3262,8 +3610,8 @@ mod tests {
             let ctx = venue_ctx(server.uri(), "test-api-key");
 
             let mut req = sized("1", Some("0.05"));
-            req.pair = "ETH/BTC".into();
-            let err = live_order_at(base.path(), OrderSide::Buy, req, &manifest, &ctx)
+            req.0.pair = "ETH/BTC".into();
+            let err = live_order(placed(OrderSide::Buy, req), &manifest, &ctx)
                 .await
                 .expect_err("a USD ledger holds no BTC to fund an ETH/BTC buy");
             let msg = err.to_string();

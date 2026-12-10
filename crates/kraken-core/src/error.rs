@@ -3,7 +3,7 @@
 //! Every layer up to the application boundary speaks [`Error`]; the binary maps
 //! it into its own edge taxonomy (envelope categories, exit codes) there.
 
-use crate::endpoint::Endpoint;
+use crate::{SpotRejection, endpoint::Endpoint};
 
 /// A protocol-layer result.
 pub type Result<T> = std::result::Result<T, Error>;
@@ -54,14 +54,21 @@ pub enum Error {
     #[error("token fetch failed: {0}")]
     TokenRejected(String),
 
-    /// Minting an auth token failed for a non-credentials reason (rate limit,
-    /// network, IO, parse). Carries the application's original error
+    /// Minting an auth token failed for a non-credentials reason (network, IO,
+    /// parse, an outage). Carries the application's original error
     /// opaquely — this crate is a pipe for it, not a classifier — so the
     /// failure keeps its full class through to the caller's envelope: a
     /// retryable network blip during a mint must not surface
     /// as a non-retryable `{"error":"auth"}` telling the user to re-key.
     #[error("token mint failed")]
     MintFailed(#[source] Box<dyn std::error::Error + Send + Sync>),
+
+    /// Kraken throttled the token mint. Carries the application's error whole,
+    /// like [`MintFailed`](Self::MintFailed), so its rate-limit guidance
+    /// survives; its own variant so a reconnect give-up can rank it above
+    /// other mint failures.
+    #[error("token mint failed")]
+    MintThrottled(#[source] Box<dyn std::error::Error + Send + Sync>),
 
     /// The token mint outlived its budget — a wedged REST endpoint, not a
     /// credentials problem; surfaced as a timeout so the operator isn't
@@ -70,9 +77,9 @@ pub enum Error {
     MintTimeout(std::time::Duration),
 
     /// The engine rejected a method (`success: false`); carries the server's
-    /// error code so the host can classify it.
+    /// reasons and the request's typed recovery decision.
     #[error("{0}")]
-    ServerRejected(String),
+    ServerRejected(SpotRejection),
 
     /// The engine rejected the request frame as a whole: one id-less `success:
     /// false` reply, no `req_id` echo. Distinct from
@@ -80,7 +87,7 @@ pub enum Error {
     /// that failed" from "the only reply there will ever be" — the per-id
     /// replies a whole-frame rejection leaves unanswered were never owed.
     #[error("{0}")]
-    FrameRejected(String),
+    FrameRejected(SpotRejection),
 
     /// A value failed validation against its allow-list (book depth, OHLC
     /// interval, …).
@@ -121,14 +128,22 @@ pub enum Error {
 
 impl Error {
     /// Whether the request may have reached the exchange: a blind retry risks a
-    /// double submit, so order state must be verified first. The typed form of
-    /// the "verify its state before retrying" prose these variants'
-    /// `Display` carries.
+    /// double submit, so order state must be verified first.
     pub fn is_verify_first(&self) -> bool {
         matches!(
             self,
-            Self::Unacknowledged | Self::SendTimeout(_) | Self::ReplyLost(_)
+            Self::Unacknowledged
+                | Self::SendTimeout(_)
+                | Self::ReplyLost(_)
+                | Self::ServerRejected(SpotRejection::Unconfirmed(_))
+                | Self::FrameRejected(SpotRejection::Unconfirmed(_))
         )
+    }
+
+    /// Whether minting the token failed on the credentials themselves (rejected
+    /// or missing): a retry cannot fix it.
+    pub fn is_credentials_failure(&self) -> bool {
+        matches!(self, Self::TokenRejected(_) | Self::NoTokenSource(_))
     }
 
     /// Whether the venue rejected the session token itself (`EAPI:Invalid
@@ -139,8 +154,8 @@ impl Error {
     pub fn is_token_rejection(&self) -> bool {
         matches!(
             self,
-            Self::ServerRejected(message) | Self::FrameRejected(message)
-                if message.contains("EAPI:Invalid token")
+            Self::ServerRejected(rejection) | Self::FrameRejected(rejection)
+                if rejection.message().contains("EAPI:Invalid token")
         )
     }
 
@@ -177,10 +192,19 @@ mod tests {
 
     #[test]
     fn only_the_venues_invalid_token_reply_is_a_token_rejection() {
-        assert!(Error::FrameRejected("EAPI:Invalid token".into()).is_token_rejection());
-        assert!(Error::ServerRejected("EAPI:Invalid token".into()).is_token_rejection());
+        assert!(
+            Error::FrameRejected(SpotRejection::Reported("EAPI:Invalid token".into()))
+                .is_token_rejection()
+        );
+        assert!(
+            Error::ServerRejected(SpotRejection::Reported("EAPI:Invalid token".into()))
+                .is_token_rejection()
+        );
         // An order rejection keeps the token; a mint failure never had a live one.
-        assert!(!Error::ServerRejected("EOrder:Unknown order".into()).is_token_rejection());
+        assert!(
+            !Error::ServerRejected(SpotRejection::Reported("EOrder:Unknown order".into()))
+                .is_token_rejection()
+        );
         assert!(!Error::TokenRejected("EAPI:Invalid key".into()).is_token_rejection());
     }
 }

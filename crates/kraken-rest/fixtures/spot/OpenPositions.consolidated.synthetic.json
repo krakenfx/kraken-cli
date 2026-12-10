@@ -1,0 +1,31 @@
+{
+  "error": [],
+  "result": [
+    {
+      "pair": "XXBTZUSD",
+      "class": "margin",
+      "positions": "2",
+      "type": "buy",
+      "leverage": "5.00000",
+      "cost": "104610.52842",
+      "fee": "289.06565",
+      "vol": "8.82412861",
+      "vol_closed": "0.20200000",
+      "margin": "20922.10568",
+      "value": "258797.5",
+      "net": "+154186.9728"
+    },
+    {
+      "pair": "XETHZUSD",
+      "class": "margin",
+      "positions": "1",
+      "type": "sell",
+      "leverage": "2.00000",
+      "cost": "3500.00000",
+      "fee": "9.10000",
+      "vol": "1.50000000",
+      "vol_closed": "0.00000000",
+      "margin": "1750.00000"
+    }
+  ]
+}

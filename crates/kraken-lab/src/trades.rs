@@ -3,7 +3,7 @@
 //! Fees are allocated pro rata and open lots are excluded. Sign-flip
 //! heuristics misgrade scaled entries, so sells close the oldest buy lots.
 
-use kraken_paper::{OrderSide, PaperTrade};
+use kraken_paper::{OrderSide, spot::PaperTrade};
 use rust_decimal::Decimal;
 use std::collections::{HashMap, VecDeque};
 
@@ -83,6 +83,7 @@ mod tests {
             cost: volume * price,
             filled_at: Utc::now(),
             reference_quote: None,
+            order_type: None,
         }
     }
 

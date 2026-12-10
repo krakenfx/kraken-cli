@@ -8,11 +8,25 @@ use serde::Serialize;
 use serde_with::skip_serializing_none;
 use std::num::NonZeroUsize;
 
+/// The Spot deadline rejection after which an order "may have been placed".
+/// <https://docs.kraken.com/api/docs/guides/spot-errors>
+pub const MAY_HAVE_EXECUTED: &str = "EService:Deadline elapsed";
+
 pub trait Request: Serialize {
     type Response: Serialize;
 
     /// The wire `method` name for a request carrying these params.
     const METHOD: &'static str;
+
+    /// Whether the method places, amends or cancels orders: a reply lost or
+    /// answered `Deadline elapsed` then leaves the account's state unknown.
+    /// Declared by every request, so a new method cannot default either way.
+    const WRITES_ORDERS: bool;
+
+    /// The effect this request can have, including validation-only orders.
+    fn effect(&self) -> crate::RequestEffect {
+        crate::RequestEffect::from_writes(Self::WRITES_ORDERS)
+    }
 
     /// This request's typed result, or `None` when the reply answers a
     /// different method or omits a required body — the caller turns that

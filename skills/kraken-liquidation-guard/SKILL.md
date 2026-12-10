@@ -3,6 +3,7 @@ name: kraken-liquidation-guard
 version: 1.0.0
 description: "Prevent futures liquidation through margin monitoring and emergency procedures."
 metadata:
+  kraken_cli_version: "0.6.0"
   openclaw:
     category: "finance"
   requires:
@@ -11,6 +12,8 @@ metadata:
 ---
 
 # kraken-liquidation-guard
+
+Once per session for each distinct `metadata.kraken_cli_version`, pass this skill's stamp to `kraken whats-new --skill-cli-version <version>` or to `kraken_whats_new` as `skill_cli_version`. If the option is unavailable, compare the stamp with `kraken --version` or MCP `serverInfo.version`.
 
 Use this skill for:
 - monitoring margin ratio to detect liquidation risk
@@ -92,7 +95,7 @@ kraken futures transfer 5000 USD -o json 2>/dev/null
 Or from main account:
 
 ```bash
-kraken wallet-transfer USD 5000 --from <SPOT_IIBAN> --to <FUTURES_IIBAN> -o json 2>/dev/null
+kraken wallet-transfer USD 5000 --from "Spot Wallet" --to "Futures Wallet" -o json 2>/dev/null
 ```
 
 ## Leverage Reduction

@@ -36,6 +36,7 @@ pub struct AmendOrderParams {
 
 impl Request for AmendOrderParams {
     const METHOD: &'static str = "amend_order";
+    const WRITES_ORDERS: bool = true;
     type Response = AmendOrderResult;
 
     fn extract(reply: MethodReply) -> Option<AmendOrderResult> {

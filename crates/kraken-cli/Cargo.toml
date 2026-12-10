@@ -47,22 +47,24 @@ record-duckdb = ["kraken-app/record-duckdb"]
 # `kraken` binary names neither, so it links neither rmcp nor rustyline, and
 # `the_kraken_binary_links_neither_rmcp_nor_rustyline` checks the built files.
 [dependencies]
-clap         = { workspace = true, features = ["env"] }
-kraken-app   = { workspace = true }
-kraken-mcp   = { workspace = true }
-kraken-shell = { workspace = true }
-tokio        = { workspace = true, features = ["macros", "rt-multi-thread", "signal"] }
+clap       = { workspace = true, features = ["env"] }
+kraken-app = { workspace = true }
+# The star line matches the typed command tree, not command names.
+kraken-contract = { workspace = true }
+kraken-mcp      = { workspace = true }
+kraken-shell    = { workspace = true }
+tokio           = { workspace = true, features = ["macros", "rt-multi-thread", "signal"] }
+tracing         = { workspace = true }
 
 [dev-dependencies]
 assert_cmd = "2.2.2"
 base64     = { workspace = true }
+chrono     = { workspace = true }
 # Surface snapshots for the MCP tool contract (tests/mcp_surface.rs).
 insta = { workspace = true }
 # The integration tests drive the shipped binary, but a few reach the engine and
 # the domain crates directly to build fixtures and assert on typed results.
-kraken-app = { workspace = true }
-# The tool surface the MCP pins assert on is the command tree's own.
-kraken-contract  = { workspace = true }
+kraken-app       = { workspace = true }
 kraken-paper     = { workspace = true }
 kraken-recording = { workspace = true }
 # Journal-accurate fixture sessions for the timeline consumers' tests;
@@ -78,7 +80,7 @@ serde_json          = { workspace = true }
 tempfile            = { workspace = true }
 # test-util's paused clock keeps time-based tests (WS read-idle timeout)
 # instant and deterministic.
-tokio    = { version = "1.53.3", features = ["test-util"] }
+tokio    = { version = "1.54.1", features = ["test-util"] }
 wiremock = { workspace = true }
 
 [lints]

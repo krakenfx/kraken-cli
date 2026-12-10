@@ -1,6 +1,6 @@
 ---
 source: crates/kraken-app/src/commands/rest_contract.rs
-expression: "json!({\n    \"data\": output.data, \"headers\": output.headers, \"rows\": output.rows,\n    \"footer\": output.footer,\n})"
+expression: json_text(&published)
 ---
 {
   "data": {
@@ -12,11 +12,11 @@ expression: "json!({\n    \"data\": output.data, \"headers\": output.headers, \"
         "time": "1688667796.8802",
         "side": "buy",
         "ordertype": "limit",
-        "price": 30010.0,
-        "cost": 600.2,
-        "fee": 0.0,
-        "vol": 0.02,
-        "margin": 0.0,
+        "price": 30010.00000,
+        "cost": 600.20000,
+        "fee": 0.00000,
+        "vol": 0.02000000,
+        "margin": 0.00000,
         "misc": "",
         "trade_id": 40274859,
         "maker": true
@@ -28,11 +28,11 @@ expression: "json!({\n    \"data\": output.data, \"headers\": output.headers, \"
         "time": "1688667769.6396",
         "side": "buy",
         "ordertype": "limit",
-        "price": 30010.0,
-        "cost": 300.1,
-        "fee": 0.0,
-        "vol": 0.01,
-        "margin": 0.0,
+        "price": 30010.00000,
+        "cost": 300.10000,
+        "fee": 0.00000,
+        "vol": 0.01000000,
+        "margin": 0.00000,
         "misc": "",
         "trade_id": 39482674,
         "maker": true
@@ -52,17 +52,17 @@ expression: "json!({\n    \"data\": output.data, \"headers\": output.headers, \"
       "THVRQM-33VKH-UCI7BS",
       "XXBTZUSD",
       "buy",
-      "30010.0",
-      "0.02",
-      "600.2"
+      "30010.00000",
+      "0.02000000",
+      "600.20000"
     ],
     [
       "TCWJEG-FL4SZ-3FKGH6",
       "XXBTZUSD",
       "buy",
-      "30010.0",
-      "0.01",
-      "300.1"
+      "30010.00000",
+      "0.01000000",
+      "300.10000"
     ]
   ],
   "footer": []

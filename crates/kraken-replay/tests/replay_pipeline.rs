@@ -2,7 +2,7 @@
 //! the lab crate above: a fixture session explains and replays without
 //! reaching past `pub` items.
 
-use kraken_paper::{OrderSide, account::Origin};
+use kraken_paper::{OrderSide, spot::account::Origin};
 use kraken_replay::{MAX_SPEED, PlaybackClock, explain_pnl, replay_events};
 use kraken_session::timeline::{self, fixtures};
 use rust_decimal::Decimal;
@@ -40,6 +40,7 @@ fn components_sum_to_total_pnl() {
         ended_at: "2026-01-01T00:00:04Z".parse().unwrap(),
         final_value,
         pnl: final_value - dec!(10_000),
+        reconciled: None,
     });
     let session = builder.session(None, manifest);
 

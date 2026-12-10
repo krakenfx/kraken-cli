@@ -48,8 +48,9 @@ export KRAKEN_FUTURES_API_KEY="your-futures-key"
 export KRAKEN_FUTURES_API_SECRET="your-futures-secret"
 ```
 
-Public market data, spot paper trading (`kraken paper`), and futures paper
-trading (`kraken futures paper`) do not require credentials.
+Public market data and Futures paper trading need no credentials. Spot paper
+trading uses local fees unless you choose `--fee-rates-from PAIR` at setup or
+reset. That option requires a Spot key with Query Funds.
 
 ## Asset Classes
 
@@ -68,6 +69,10 @@ The CLI trades six asset classes through the same command interface. Pass
 xStocks use the `x` suffix on the ticker symbol (AAPL becomes `AAPLx`, TSLA
 becomes `TSLAx`). The `--asset-class tokenized_asset` flag is required on trade,
 market data, and funding commands. xStocks are not available in the USA.
+
+In Spot order reads, Kraken can return `descr.aclass: "forex"` for a regular
+crypto pair such as BTC/USD. Use `descr.pair` to identify the pair; it holds
+Kraken's pair name, such as `XBTUSD`.
 
 Futures include 200+ perpetuals: crypto, 3 forex perps (PF_EURUSD, PF_GBPUSD,
 PF_CHFUSD), xStocks perps (PF_AAPLXUSD, PF_NVDAXUSD, PF_TSLAXUSD, PF_SPYXUSD,
@@ -120,12 +125,22 @@ Route on `error`, not on `message`.
 
 Common categories:
 
+- `verify_first: true` on any category wins over `retryable`: an order or
+  transfer may have executed, so check its state before any retry
 - `auth`: re-authenticate
 - `rate_limit`: read `suggestion` and `docs_url` fields, adapt strategy
 - `network`: retry with exponential backoff, unless `verify_first` is `true`:
   then the order or transfer may have executed, so check its state first
 - `validation`: fix inputs, do not retry unchanged request
-- `api`: inspect request and parameters
+- `api`: if `verify_first` is true, check the write’s state before any retry.
+  For a read with `retryable: true`, follow its backoff suggestion. Otherwise
+  follow the matching code-specific instructions in `kraken-error-recovery`
+  using the returned facts. For an unclassified refusal, correct the request and
+  do not resend it unchanged.
+- `code`, on an order rejection: a stable code to route on. `code_fields` in
+  `agents/error-catalog.json` lists each one. For `non_ecp`, stop and show the
+  message to the user. Do not retry the order or change its pair. For
+  `margin_pool_unavailable`, wait before sending the same order again.
 
 For full envelopes and retry guidance: `agents/error-catalog.json`.
 
@@ -170,26 +185,34 @@ kraken order buy BTCUSD 0.001 --type limit --price 50000 -o json
 Spot paper trading loop:
 
 ```bash
-kraken workspace create sandbox --capital 10000 --mode paper --slippage-rate 0.001 -o json
-export KRAKEN_WORKSPACE=sandbox
-kraken paper buy BTCUSD 0.01 -o json
-kraken workspace status -o json
+kraken workspace create sandbox --capital 10000 --mode paper --fee-rate "$PAPER_FEE_RATE" --slippage-rate 0.001 -o json && {
+  export KRAKEN_WORKSPACE=sandbox
+  kraken paper buy BTCUSD 0.01 -o json
+  kraken workspace status -o json
+}
 ```
 
-Capital, fee rate (default 0.26%) and slippage rate (default 0.0) are set at
-`workspace create`; a confirmed `workspace reset` can change them with
-`--capital`, `--currency`, `--fee-rate` and `--slippage-rate`.
-`paper init/reset/status/balance` are aliases of the workspace commands.
+Capital, fee rates and slippage rate (default 0.0) are set at
+`workspace create`. A resting limit order pays the maker rate. A market or
+crossing limit order pays the taker rate. Choose both rates at creation, set a
+flat `--fee-rate`, or copy one Spot pair’s account rates with
+`--fee-rates-from PAIR`. On create or reset, this signs a `TradeVolume` read and
+stores both rates until you change them. A confirmed `workspace reset` can
+change them with `--capital`, `--currency`, `--maker-fee-rate`,
+`--taker-fee-rate` and `--slippage-rate`. `paper init/reset/status/balance` are
+aliases of the workspace commands.
 
 Futures paper trading loop (it runs outside a workspace and refuses everything
-but its reads while `KRAKEN_WORKSPACE` is set):
+but its reads while `KRAKEN_WORKSPACE` is set). Set `FUTURES_PAPER_FEE_RATE` to
+the Futures fee fraction to simulate.
 
 ```bash
 unset KRAKEN_WORKSPACE
-kraken futures paper init --balance 10000 -o json
-kraken futures paper buy PF_XBTUSD 1 --leverage 10 --type market -o json
-kraken futures paper positions -o json
-kraken futures paper status -o json
+kraken futures paper init --fee-rate "$FUTURES_PAPER_FEE_RATE" --balance 10000 -o json && {
+  kraken futures paper buy PF_XBTUSD 1 --leverage 10 --type market -o json
+  kraken futures paper positions -o json
+  kraken futures paper status -o json
+}
 ```
 
 Market memory capture (no auth):
@@ -208,15 +231,22 @@ tape into a paper session with
 staleness), routable by `type`. On a mid-stream reconnect, streaming stdout
 carries one `{"endpoint":"public","snapshot_follows":true,"type":"reconnected"}`
 marker line — discard accumulated state for that endpoint; the next frames are
-full snapshots. Markers never land in recorded tapes. Spot streams reconnect
-until interrupted; `futures ws` stops after 12 consecutive failed reconnects and
-emits no marker.
+full snapshots. Markers never land in recorded tapes. Spot streams reconnect up
+to 12 times in a row without a stable 60s session, then stop with an error;
+`futures ws` stops after 12 consecutive failed reconnects and emits no marker.
 
 Recipe loop (no auth):
 
 ```bash
-kraken recipe create btc-levels --from-session latest -o json  # package a stopped paper session
-kraken recipe run btc-levels --for 15m                          # provision its workspace + rerun; streams like session start
+# Package a stopped paper session and start the first run.
+kraken recipe create btc-levels --from-session latest -o json &&
+  kraken paper init btc-levels --fee-rate "$PAPER_FEE_RATE" &&
+  kraken recipe run btc-levels --for 15m
+```
+
+For later runs, call `kraken recipe run btc-levels --for 15m` directly.
+
+```bash
 kraken recipe list -o json                                      # global library; ships with a built-in 'playground'
 ```
 
@@ -259,6 +289,6 @@ tool; opening a session takes a shell.
 
 Use these machine-readable files:
 
-- `agents/tool-catalog.json`: full command catalog (188 commands with generated
+- `agents/tool-catalog.json`: full command catalog (191 commands with generated
   argument schemas and `dangerous` flags)
 - `agents/error-catalog.json`: error categories and retry policy

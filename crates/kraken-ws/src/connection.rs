@@ -5,7 +5,9 @@
 //! minting through [`TokenCache`], data exchange over one events channel,
 //! drop-triggered shutdown via [`CancellationToken`]. What differs is the
 //! session intent, carried by the [`Mode`] value: [`Stream`] replays a fixed
-//! subscription set and reconnects forever; [`OneShot`] sends one request and
+//! subscription set and reconnects until shutdown, until every subscription is
+//! rejected, or until it spends [`ReconnectPolicy::max_attempts`] without a
+//! stable session; [`OneShot`] sends one request and
 //! ends at the server's close — never re-sending, since a redelivered order is
 //! a double-submit. A mode says what to put on the wire at session start; what
 //! the replies *mean* stays with each client (the stream types its frames only
@@ -14,7 +16,7 @@
 use super::{
     backoff::{Backoff, ReconnectPolicy},
     token::TokenCache,
-    transport::{ConnEvent, ConnReader, ConnWriter, Transport},
+    transport::{ConnEvent, ConnReader, ConnWriter, Transport, close_quietly},
 };
 use kraken_core::{
     ChannelMessage, Inbound, Method, MethodReply, MethodResponse, PingParams, Request, Wire,
@@ -66,6 +68,28 @@ impl<P: Request + Send + Sync + 'static> Mode for OneShot<P> {
 pub(crate) type StreamConnection<T> = Connection<T, Stream>;
 pub(crate) type OneShotConnection<T, P> = Connection<T, OneShot<P>>;
 
+/// A failed send after shutdown is the drained fan-out; mid-session it means
+/// every consumer vanished, so the connection cancels as on a handle drop.
+pub(crate) fn publish<E>(
+    events_tx: &mpsc::UnboundedSender<E>,
+    shutdown: &CancellationToken,
+    endpoint: &dyn std::fmt::Display,
+    event: E,
+) {
+    if events_tx.send(event).is_ok() {
+        return;
+    }
+    if shutdown.is_cancelled() {
+        tracing::trace!(%endpoint, "event dropped after shutdown; channel closed");
+    } else {
+        tracing::warn!(
+            %endpoint,
+            "event channel dropped mid-session; shutting the connection down"
+        );
+        shutdown.cancel();
+    }
+}
+
 /// One session machine over a [`Transport`], generic in its [`Mode`]. The
 /// shared fields are the shared mechanism; each mode's `run` drives them to
 /// completion.
@@ -88,32 +112,8 @@ pub(crate) struct Connection<T: Transport, M: Mode> {
 }
 
 impl<T: Transport, M: Mode> Connection<T, M> {
-    /// Close the socket on teardown. A failed close is traced and the writer
-    /// dropped — an abrupt TCP close — never propagated: the session is
-    /// ending either way.
-    async fn close_quietly(&self, writer: &mut T::Writer) {
-        if let Err(error) = writer.close().await {
-            tracing::debug!(endpoint = %self.endpoint, %error, "close failed during teardown");
-        }
-    }
-
-    /// Publish an event. A failed send after shutdown is the drained fan-out
-    /// (traced); mid-session it means every consumer vanished — a socket
-    /// feeding nobody has no reason to stay open, so it cancels this
-    /// connection like a handle drop.
     fn emit(&self, event: M::Event) {
-        if self.events_tx.send(event).is_ok() {
-            return;
-        }
-        if self.shutdown.is_cancelled() {
-            tracing::trace!(endpoint = %self.endpoint, "event dropped after shutdown; channel closed");
-        } else {
-            tracing::warn!(
-                endpoint = %self.endpoint,
-                "event channel dropped mid-session; shutting the connection down"
-            );
-            self.shutdown.cancel();
-        }
+        publish(&self.events_tx, &self.shutdown, &self.endpoint, event);
     }
 
     /// This session's token, or `None` for an unauthenticated session — the
@@ -133,14 +133,6 @@ impl<T: Transport, M: Mode> Connection<T, M> {
             Some(cache) => cache.refresh().await.map(Some),
             None => Ok(None),
         }
-    }
-
-    /// Wait out the next backoff delay; `true` if shutdown fired while waiting.
-    async fn backoff_or_stop(&self, backoff: &mut Backoff) -> bool {
-        self.shutdown
-            .run_until_cancelled(tokio::time::sleep(backoff.next_delay()))
-            .await
-            .is_none()
     }
 }
 
@@ -256,22 +248,22 @@ pub enum Event {
 /// Why a connection gave up. A new terminal give-up must name itself here — the
 /// cause travels on [`Event::Aborted`] rather than living in a consumer's
 /// string.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 pub enum AbortCause {
     /// Every subscription was rejected on a fresh token. Carries the server's
     /// last rejection string (when the ack had one) so the binary edge
     /// classifies the abort — auth, rate limit — instead of flattening it
     /// to a generic category.
     AllSubscriptionsRejected { reason: Option<String> },
-}
-
-impl AbortCause {
-    /// The server's error string behind the give-up, when one was sent.
-    pub fn reason(&self) -> Option<&str> {
-        match self {
-            Self::AllSubscriptionsRejected { reason } => reason.as_deref(),
-        }
-    }
+    /// The reconnect budget ran out without a stable session. Carries the
+    /// setup failure that explains it, typed so the binary edge classifies it
+    /// (a rejected key, a throttled mint, a dead host). A mint failure outranks
+    /// a later dial failure until a mint passes. `None` when the last attempt
+    /// passed setup and dropped.
+    RetriesExhausted {
+        attempts: u32,
+        last_error: Option<Arc<Error>>,
+    },
 }
 
 impl std::fmt::Display for AbortCause {
@@ -281,6 +273,20 @@ impl std::fmt::Display for AbortCause {
                 f.write_str("every subscription was rejected on a fresh token")?;
                 if let Some(reason) = reason {
                     write!(f, ": {reason}")?;
+                }
+                Ok(())
+            }
+            Self::RetriesExhausted {
+                attempts,
+                last_error,
+            } => {
+                write!(f, "no stable session after {attempts} reconnect attempts")?;
+                if let Some(error) = last_error {
+                    write!(f, ": {error}")?;
+                    // A mint failure names only the phase; its source says why.
+                    if let Some(source) = std::error::Error::source(&**error) {
+                        write!(f, ": {source}")?;
+                    }
                 }
                 Ok(())
             }
@@ -347,16 +353,100 @@ enum ServeOutcome {
     /// The dial, token mint, or subscribe write failed before the event loop
     /// started. Retried on backoff, so the consumer never sees a
     /// `Connected` flap.
-    SetupFailed,
+    SetupFailed { error: Arc<Error>, step: SetupStep },
+}
+
+/// The session setup step that failed, in the order they run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SetupStep {
+    Dial,
+    Token,
+    Subscribe,
+}
+
+/// How much a setup failure tells a supervisor, weakest first.
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+enum FailureWeight {
+    Connection,
+    Mint,
+    Throttle,
+    Credentials,
+}
+
+impl From<&Error> for FailureWeight {
+    fn from(error: &Error) -> Self {
+        match error {
+            error if error.is_credentials_failure() => Self::Credentials,
+            Error::MintThrottled(_) => Self::Throttle,
+            Error::MintFailed(_) | Error::MintTimeout(_) => Self::Mint,
+            _ => Self::Connection,
+        }
+    }
+}
+
+/// The setup failure a give-up reports: the heaviest since the key last minted
+/// or a session last passed setup.
+#[derive(Default)]
+struct GiveUpError(Option<Arc<Error>>);
+
+impl GiveUpError {
+    fn record(&mut self, error: Arc<Error>, step: SetupStep) {
+        // A later dial blip must not hide a revoked key or a throttled mint, but a
+        // mint that passed makes them stale.
+        let minted = step == SetupStep::Subscribe;
+        if minted
+            || self
+                .0
+                .as_deref()
+                .is_none_or(|kept| FailureWeight::from(&*error) >= FailureWeight::from(kept))
+        {
+            self.0 = Some(error);
+        }
+    }
+
+    fn clear(&mut self) {
+        self.0 = None;
+    }
+
+    fn error(&self) -> Option<&Arc<Error>> {
+        self.0.as_ref()
+    }
 }
 
 impl<T: Transport> Connection<T, Stream> {
+    /// Wait out the next backoff delay, or give up once the attempt budget is
+    /// spent: a key that Kraken keeps rejecting must not be retried forever.
+    /// `Break` ends the loop, on a give-up or on shutdown.
+    async fn pace_retry(
+        &self,
+        backoff: &mut Backoff,
+        last_error: Option<&Arc<Error>>,
+    ) -> std::ops::ControlFlow<()> {
+        if backoff.is_exhausted() {
+            let cause = AbortCause::RetriesExhausted {
+                attempts: backoff.attempts(),
+                last_error: last_error.cloned(),
+            };
+            tracing::error!(endpoint = %self.endpoint, %cause, "giving up the connection");
+            self.emit(Event::Aborted {
+                endpoint: self.endpoint,
+                cause,
+            });
+            return std::ops::ControlFlow::Break(());
+        }
+        if !backoff.wait(&self.shutdown).await {
+            return std::ops::ControlFlow::Break(());
+        }
+        std::ops::ControlFlow::Continue(())
+    }
+
     /// Drive the connection until shutdown is signalled.
     pub(crate) async fn run(self) {
         let mut backoff = Backoff::new(self.mode.policy);
         let mut attempt = Attempt::First;
         let mut incidents = RejectionIncidents::default();
         let mut evicted: Vec<String> = Vec::new();
+        let mut give_up_error = GiveUpError::default();
         loop {
             let outcome = match self
                 .shutdown
@@ -367,7 +457,10 @@ impl<T: Transport> Connection<T, Stream> {
                 // A failed dial is a failed setup: same recovery, one policy point.
                 Some(Err(error)) => {
                     tracing::warn!(endpoint = %self.endpoint, %error, "connect failed");
-                    ServeOutcome::SetupFailed
+                    ServeOutcome::SetupFailed {
+                        error: Arc::new(error),
+                        step: SetupStep::Dial,
+                    }
                 }
                 Some(Ok((writer, reader))) => {
                     // `tokio::time::Instant`, so the stability threshold is
@@ -382,7 +475,9 @@ impl<T: Transport> Connection<T, Stream> {
                     // before the outcome records its own strike, so the rejection that
                     // ended this session always survives into the retry it pays for.
                     let session = session_start.elapsed();
-                    if !matches!(outcome, ServeOutcome::SetupFailed) {
+                    if !matches!(outcome, ServeOutcome::SetupFailed { .. }) {
+                        // Setup passed, so an earlier failure no longer explains a give-up.
+                        give_up_error.clear();
                         if self.mode.policy.is_stable(session) {
                             incidents.clear();
                         }
@@ -411,7 +506,11 @@ impl<T: Transport> Connection<T, Stream> {
                     incidents.record(symbol.as_deref());
                     attempt = Attempt::Replay;
                     self.emit(Event::Disconnected(self.endpoint));
-                    if self.backoff_or_stop(&mut backoff).await {
+                    if self
+                        .pace_retry(&mut backoff, give_up_error.error())
+                        .await
+                        .is_break()
+                    {
                         break;
                     }
                 }
@@ -419,18 +518,27 @@ impl<T: Transport> Connection<T, Stream> {
                     // A session that reached the wire escalates to Replay.
                     attempt = Attempt::Replay;
                     self.emit(Event::Disconnected(self.endpoint));
-                    if self.backoff_or_stop(&mut backoff).await {
+                    if self
+                        .pace_retry(&mut backoff, give_up_error.error())
+                        .await
+                        .is_break()
+                    {
                         break;
                     }
                 }
-                ServeOutcome::SetupFailed => {
+                ServeOutcome::SetupFailed { error, step } => {
                     // Retries as a first send (Redial re-mints) without downgrading
                     // a Replay.
                     if matches!(attempt, Attempt::First) {
                         attempt = Attempt::Redial;
                     }
+                    give_up_error.record(error, step);
                     self.emit(Event::ConnectFailed(self.endpoint));
-                    if self.backoff_or_stop(&mut backoff).await {
+                    if self
+                        .pace_retry(&mut backoff, give_up_error.error())
+                        .await
+                        .is_break()
+                    {
                         break;
                     }
                 }
@@ -469,29 +577,35 @@ impl<T: Transport> Connection<T, Stream> {
             // A stale cached token can't serve this new socket, so a mint failure
             // tears down and backs off; the next attempt re-mints.
             let token = if attempt.must_remint() {
-                self.fresh_session_token().await?
+                self.fresh_session_token().await
             } else {
-                self.session_token().await?
-            };
+                self.session_token().await
+            }
+            .map_err(|error| (SetupStep::Token, error))?;
             self.send_subscriptions(&mut *writer, attempt, token.as_deref(), evicted)
                 .await
+                .map_err(|error| (SetupStep::Subscribe, error))
         };
         // Bound before matching: the raced future borrows the writer, and a match
         // scrutinee's temporary would hold that borrow across the close arm.
         let outcome = self.shutdown.run_until_cancelled(setup).await;
         match outcome {
             None => {
-                self.close_quietly(writer).await;
+                close_quietly(writer, self.endpoint).await;
                 Some(ServeOutcome::Stop)
             }
             Some(Ok(())) => None,
-            Some(Err(error)) => {
+            Some(Err((step, error))) => {
                 tracing::warn!(
                     endpoint = %self.endpoint,
+                    ?step,
                     %error,
                     "session setup failed; backing off to retry"
                 );
-                Some(ServeOutcome::SetupFailed)
+                Some(ServeOutcome::SetupFailed {
+                    error: Arc::new(error),
+                    step,
+                })
             }
         }
     }
@@ -528,7 +642,7 @@ impl<T: Transport> Connection<T, Stream> {
                 biased;
 
                 () = self.shutdown.cancelled() => {
-                    self.close_quietly(writer).await;
+                    close_quietly(writer, self.endpoint).await;
                     return ServeOutcome::Stop;
                 }
 
@@ -782,6 +896,70 @@ mod tests {
             r#"{"method":"ping"}"#
         );
     }
+
+    fn give_up_after(failures: impl IntoIterator<Item = (Error, SetupStep)>) -> Option<Arc<Error>> {
+        let mut give_up_error = GiveUpError::default();
+        for (error, step) in failures {
+            give_up_error.record(Arc::new(error), step);
+        }
+        give_up_error.error().cloned()
+    }
+
+    /// A hung mint says nothing about the key, so the give-up stays `auth`.
+    #[test]
+    fn a_rejected_key_outranks_a_later_mint_failure() {
+        let kept = give_up_after([
+            (
+                Error::TokenRejected("EAPI:Invalid key".into()),
+                SetupStep::Token,
+            ),
+            (
+                Error::MintTimeout(Duration::from_secs(10)),
+                SetupStep::Token,
+            ),
+        ]);
+        assert!(
+            matches!(kept.as_deref(), Some(Error::TokenRejected(_))),
+            "{kept:?}"
+        );
+    }
+
+    /// A later hung or failed mint must not turn a throttle into `websocket`.
+    #[test]
+    fn a_throttle_outranks_a_later_mint_failure() {
+        let kept = give_up_after([
+            (
+                Error::MintThrottled("EAPI:Rate limit exceeded".into()),
+                SetupStep::Token,
+            ),
+            (
+                Error::MintTimeout(Duration::from_secs(10)),
+                SetupStep::Token,
+            ),
+        ]);
+        assert!(
+            matches!(kept.as_deref(), Some(Error::MintThrottled(_))),
+            "{kept:?}"
+        );
+    }
+
+    #[test]
+    fn a_passed_mint_makes_an_earlier_throttle_stale() {
+        let kept = give_up_after([
+            (
+                Error::MintThrottled("EAPI:Rate limit exceeded".into()),
+                SetupStep::Token,
+            ),
+            (
+                Error::Transport("connection reset".into()),
+                SetupStep::Subscribe,
+            ),
+        ]);
+        assert!(
+            matches!(kept.as_deref(), Some(Error::Transport(_))),
+            "{kept:?}"
+        );
+    }
 }
 
 // ── One-shot connections ────────────────────────────────────────────────────
@@ -797,12 +975,14 @@ const DIAL_RETRY: ReconnectPolicy = ReconnectPolicy {
     jitter_max: Duration::ZERO,
     // Never consulted: the dial loop notes no sessions.
     stable_after: Duration::ZERO,
+    // Never consulted: the dial loop counts its own attempts.
+    max_attempts: DIAL_MAX_ATTEMPTS,
 };
 
 /// Dial attempts before giving up. Bounds the retry *count* independently of
 /// the dial budget — a fast-failing host would otherwise burst through the
-/// window — and is what makes the dial surface the concrete last error instead
-/// of retrying forever like the streaming flavour deliberately does.
+/// window — and is what makes the dial surface the concrete last error after a
+/// few seconds, not the streaming flavour's minutes.
 const DIAL_MAX_ATTEMPTS: u32 = 5;
 
 /// Overall dial budget across every retry. A miss is the retry-safe
@@ -850,7 +1030,7 @@ impl<T: Transport, P: Request + Send + Sync + 'static> Connection<T, OneShot<P>>
             .run_until_cancelled(self.establish(&mut writer))
             .await;
         let Some(established) = established else {
-            self.close_quietly(&mut writer).await;
+            close_quietly(&mut writer, self.endpoint).await;
             return;
         };
         match established {
@@ -859,7 +1039,7 @@ impl<T: Transport, P: Request + Send + Sync + 'static> Connection<T, OneShot<P>>
                 // Close only now, after the batch ended (client done, server close,
                 // or the reply budget): a Close sent before the reply licenses the
                 // server to drop it — RFC 6455 forbids data frames after its echo.
-                self.close_quietly(&mut writer).await;
+                close_quietly(&mut writer, self.endpoint).await;
             }
             Err(error) => self.emit(ConnEvent::Error(error)),
         }
@@ -883,7 +1063,7 @@ impl<T: Transport, P: Request + Send + Sync + 'static> Connection<T, OneShot<P>>
                             return Some(Err(error));
                         }
                         tracing::warn!(%error, attempt, max = DIAL_MAX_ATTEMPTS, "dial failed; retrying");
-                        if self.backoff_or_stop(&mut backoff).await {
+                        if !backoff.wait(&self.shutdown).await {
                             return None;
                         }
                         attempt += 1;

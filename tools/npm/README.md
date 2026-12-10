@@ -12,18 +12,24 @@ CI executes.
 
 | Package            | Version | Licence | Released     | Transitive | Audit                  |
 | ------------------ | ------- | ------- | ------------ | ---------- | ---------------------- |
-| `markdownlint-cli` | 0.49.1  | MIT     | 2026-07-14   | 73         | clean at 2026-09-23    |
-| `prettier`         | 3.9.10  | MIT     | 2026-10-10   | 0          | clean at 2026-10-27    |
+| `markdownlint-cli` | 0.50.0  | MIT     | 2026-10-24   | 75         | 5 advisories at 2026-11-09, none high |
+| `prettier`         | 3.10.1  | MIT     | 2026-11-12   | 0          | clean at 2026-11-24    |
 
 Both are actively maintained, MIT (compatible), and standard tooling with broad
-adoption. `markdownlint-cli` brings 73 transitive packages, which is the whole
+adoption. `markdownlint-cli` brings 75 transitive packages, which is the whole
 supply-chain cost of this directory; `prettier` vendors its dependencies and
 brings none.
 
-`markdownlint-cli` is pinned at 0.49.1 rather than 0.49.0 deliberately: 0.49.0
-resolves `js-yaml` and `smol-toml` versions carrying four high-severity
-denial-of-service advisories (GHSA-52cp-r559-cp3m, GHSA-5p4m-2wfm-xmqj,
-GHSA-2883-xcg3-v3hh, GHSA-7w5x-hrqm-74c2). The patch release clears all four.
+`markdownlint-cli` is pinned at 0.50.0 because it audits better than the pin it
+replaced: 0.49.1 now reports 8 advisories, one of them high, and 0.50.0 reports
+5, none high. The five are two advisories and the packages that depend on them.
+`minimatch` has a denial of service through glob amplification
+(GHSA-g3hv-75wg-m249, moderate). `katex` has a prototype-pollution trust bypass
+(GHSA-238p-pmpm-9mq7, low), reached through `markdownlint` and
+`micromark-extension-math`. No release clears either: npm's only offered fix is
+a downgrade to 0.33.0. The tool only lints this repository's Markdown, so
+neither advisory takes untrusted input here. Re-audit on the next pin move and
+drop this paragraph once a release clears them.
 
 ## Re-auditing
 
@@ -36,7 +42,8 @@ npm audit --package-lock-only --registry https://registry.npmjs.org/
 If your npm registry is a mirror, keep the flag: a mirror that cannot audit
 packages it does not host reports one "Component not found [low]" per package
 instead. That is not a vulnerability count, and reading it as one hides real
-findings: the four advisories above were invisible until this flag was added.
+findings: four high-severity `js-yaml` and `smol-toml` advisories in
+`markdownlint-cli` 0.49.0 were invisible until this flag was added.
 
 ## Changing a pin
 

@@ -16,6 +16,7 @@ pub use asset_pairs::{AssetPair, AssetPairs, AssetPairsQuery, FeeTier, PairInfo,
 pub use assets::{AssetInfo, AssetStatus, Assets, AssetsQuery};
 pub use depth::{Depth, DepthQuery, Level};
 pub use grouped_book::{GroupedBook, GroupedBookQuery, GroupedLevel};
+pub use kraken_core::PairVenue;
 pub use ohlc::{Candle, Ohlc, OhlcQuery};
 pub use spread::{Spread, Spreads, SpreadsQuery};
 pub use status::{

@@ -1,0 +1,33 @@
+---
+source: crates/kraken-app/src/commands/rest_contract.rs
+expression: json_text(published)
+---
+{
+  "data": {
+    "orders": [
+      {
+        "order_id": "O5OR23-ADFAD-Y2G61C",
+        "txid": "O5OR23-ADFAD-Y2G61C",
+        "descr": {
+          "order": "buy 0.80300000 XBTUSD @ limit 28300.0",
+          "close": "close position @ stop loss 27000.0 -> limit 26000.0"
+        }
+      },
+      {
+        "order_id": null,
+        "error": "EOrder:Insufficient funds"
+      }
+    ]
+  },
+  "headers": [
+    "Field",
+    "Value"
+  ],
+  "rows": [
+    [
+      "orders",
+      "[{\"order_id\":\"O5OR23-ADFAD-Y2G61C\",\"txid\":\"O5OR23-ADFAD-Y2G61C\",\"descr\":{\"order\":\"buy 0.80300000 XBTUSD @ limit 28300.0\",\"close\":\"close position @ stop loss 27000.0 -> limit 26000.0\"}},{\"order_id\":null,\"error\":\"EOrder:Insufficient funds\"}]"
+    ]
+  ],
+  "footer": []
+}

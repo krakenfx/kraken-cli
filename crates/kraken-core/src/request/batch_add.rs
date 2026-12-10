@@ -9,7 +9,7 @@
 use super::{
     add_order::{AddOrderResult, ConditionalClose, Triggers},
     decimal_wire,
-    value::{FeePreference, PriceType, StpType, TimeInForce},
+    value::{FeePreference, OrderUserref, PriceType, StpType, TimeInForce},
 };
 use crate::{MethodReply, OrderSide, OrderType, Request};
 use rust_decimal::Decimal;
@@ -57,7 +57,7 @@ pub struct BatchOrderParams {
     pub effective_time: Option<String>,
     pub expire_time: Option<String>,
     pub cl_ord_id: Option<String>,
-    pub order_userref: Option<i32>,
+    pub order_userref: Option<OrderUserref>,
     #[serde(
         default,
         serialize_with = "decimal_wire::opt",
@@ -81,7 +81,12 @@ pub struct BatchAddParams {
 
 impl Request for BatchAddParams {
     const METHOD: &'static str = "batch_add";
+    const WRITES_ORDERS: bool = true;
     type Response = Vec<AddOrderResult>;
+
+    fn effect(&self) -> crate::RequestEffect {
+        crate::RequestEffect::from_writes(self.validate != Some(true))
+    }
 
     fn extract(reply: MethodReply) -> Option<Vec<AddOrderResult>> {
         reply.try_as_batch_add().flatten()
@@ -93,12 +98,47 @@ mod tests {
     use super::*;
 
     #[test]
+    fn only_a_validated_batch_leaves_orders_untouched() {
+        let batch = BatchAddParams {
+            symbol: "BTC/USD".into(),
+            orders: Vec::new(),
+            validate: None,
+            deadline: None,
+        };
+        assert_eq!(batch.effect(), crate::RequestEffect::MayWrite);
+        assert_eq!(
+            BatchAddParams {
+                validate: Some(true),
+                ..batch
+            }
+            .effect(),
+            crate::RequestEffect::ReadOnly
+        );
+    }
+
+    #[test]
     fn a_typo_in_a_batch_order_key_fails_loud() {
         let err = serde_json::from_str::<BatchOrderParams>(
             r#"{"order_type":"limit","side":"buy","order_qty":1,"limit_pricee":50000}"#,
         )
         .unwrap_err();
         assert!(err.to_string().contains("limit_pricee"), "got: {err}");
+    }
+
+    /// Regression: a negative userref, or one past `i32::MAX`, passed the
+    /// decode and Kraken refused the whole batch.
+    #[test]
+    fn an_order_userref_out_of_range_fails_the_decode() {
+        for userref in ["-11", "2147483648"] {
+            let err = serde_json::from_str::<BatchOrderParams>(&format!(
+                r#"{{"order_type":"limit","side":"buy","order_qty":1,"limit_price":1,"order_userref":{userref}}}"#
+            ))
+            .unwrap_err();
+            assert!(
+                err.to_string().contains("from 0 to 2147483647"),
+                "{userref}: {err}"
+            );
+        }
     }
 
     #[test]
@@ -157,11 +197,11 @@ mod tests {
         let order: BatchOrderParams = serde_json::from_str(
             r#"{"order_type":"limit","side":"buy","order_qty":0.5,"limit_price":50000.1,
                 "time_in_force":"gtc","post_only":true,"triggers":{"price":49000.5},
-                "order_userref":-7}"#,
+                "order_userref":7}"#,
         )
         .expect("every documented field decodes typed");
         assert_eq!(order.time_in_force, Some(TimeInForce::Gtc));
-        assert_eq!(order.order_userref, Some(-7));
+        assert_eq!(order.order_userref.map(u32::from), Some(7));
         assert_eq!(
             order.triggers.map(|t| t.price),
             Some("49000.5".parse().unwrap())

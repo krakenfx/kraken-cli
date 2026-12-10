@@ -1,0 +1,21 @@
+[package]
+description            = "Request attribution for kraken-cli: the command, invocation, front-end, product and account mode a request was sent for"
+edition.workspace      = true
+license.workspace      = true
+name                   = "kraken-attribution"
+publish                = false
+repository.workspace   = true
+rust-version.workspace = true
+version.workspace      = true
+
+[dependencies]
+kraken-contract = { workspace = true }
+strum           = { workspace = true }
+thiserror       = { workspace = true }
+uuid            = { workspace = true }
+
+[dev-dependencies]
+proptest = { workspace = true }
+
+[lints]
+workspace = true

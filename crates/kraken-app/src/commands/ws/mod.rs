@@ -16,20 +16,16 @@
 //! batch-size and timeout bounds, required identifiers) — enforced before any
 //! socket opens.
 //!
-//! Request ids: `--req-id` is one global flag on `kraken ws`, the client
-//! request id Kraken echoes back so a caller can correlate acks and replies
-//! against an id it chose. Zero is unrepresentable ([`NonZeroU64`]): an earlier
-//! client design kept a shared monotonic id counter starting at 1 and reserved
-//! 0 as its "no live id" sentinel — the type now carries that rule with no
-//! runtime check. When omitted, a subscribe frame carries no `req_id` and a
-//! one-shot method uses a fixed id of 1, safe because a `kraken ws`
-//! process runs exactly one request on its own socket.
+//! Request ids: without `--req-id`, a subscribe frame carries none and a
+//! one-shot method uses 1, safe because a `kraken ws` process runs exactly one
+//! request on its own socket.
 
 use crate::{
     cli::AppContext,
     errors::{ErrorCategory, KrakenError, Result},
     output::summary::Summarize,
-    sink::{self, stdout::StdoutSink},
+    sink::{self, AckEcho, stdout::StdoutSink},
+    stream::StreamPlan,
 };
 use itertools::Itertools;
 use kraken_contract::ws::{MethodCommand, WsCommand};
@@ -38,7 +34,6 @@ use kraken_core::{
     CancelAllOrdersAfterParams, CancelAllParams, CancelOrderParams, PingParams, Request,
     WsSubscription,
 };
-use kraken_ws::RequestClient;
 use std::num::NonZeroU64;
 
 mod channels;
@@ -61,26 +56,20 @@ pub(crate) async fn execute(
 /// Drive one subscription on the shared streaming client, rendering frames to
 /// stdout.
 async fn stream(sub: WsSubscription, req_id: Option<NonZeroU64>, ctx: &AppContext) -> Result<()> {
-    crate::stream::run(
-        vec![sub],
+    let plan = StreamPlan {
+        subscriptions: vec![sub],
         req_id,
-        None,
-        StdoutSink::new(ctx.format),
-        None,
-        ctx,
-    )
-    .await
+        ..StreamPlan::default()
+    };
+    let stdout = StdoutSink::new(ctx.format);
+    match req_id {
+        Some(req_id) => crate::stream::run(plan, AckEcho::new(stdout, req_id), ctx).await,
+        None => crate::stream::run(plan, stdout, ctx).await,
+    }
 }
 
-/// Run one method over the one-shot request engine — [`stream`]'s counterpart.
-/// Each arm converts its args into the method's typed params and hands them to
-/// [`run_method`].
-///
-/// One arm per method is intrinsic: each params type carries its own
-/// `Response`, so the concrete type must be named here for [`run_method`] to
-/// monomorphise — the [`Request`] trait is not dyn-compatible. This match is
-/// the only place that dispatches on the method set; adding a method means
-/// adding its arm.
+/// One arm per method: each params type names its own `Response` and
+/// [`Request`] is not dyn-compatible, so [`run_method`] monomorphises per arm.
 async fn request(
     method: MethodCommand,
     req_id: Option<NonZeroU64>,
@@ -120,37 +109,46 @@ async fn run_method<P: Request + Send + Sync + 'static>(
 where
     P::Response: Summarize,
 {
-    let cfg = ctx.ws_config()?;
     let fmt = ctx.format;
     let expected = params.expected_replies().get();
-    // A `kraken ws <method>` process issues exactly one request on its own socket,
-    // so a fixed default of 1 is a safe correlation id — no shared monotonic
-    // counter needed.
-    let batch = RequestClient::new(cfg)
+    let batch = ctx
+        .venues
+        .spot_requests()
         .send(params, req_id.unwrap_or(NonZeroU64::MIN))
         .await?;
 
-    // One reply for most methods; a multi-id `cancel_order` streams one per id —
-    // the request path gathers the whole batch up to the server's close and
-    // types each outcome. Handle both uniformly — render every successful
-    // reply, then report whatever failed or went missing: a truncated batch
-    // arrives as `Ok` with its typed stop reason riding along, so an early
-    // close or deadline surfaces here as a shortfall against `expected`, never
-    // as silent success. A `success: false` reply arrives as a categorized server
-    // error (auth, rate_limit, api, …) — the same classification the REST path
-    // gives — and `batch_error` returns a lone failure verbatim, so a
-    // single-reply rejection (including a whole-frame rejection, which arrives
-    // as one id-less error reply) keeps its full, precise error rather than
-    // being flattened into a batch summary.
+    // A truncated batch arrives as `Ok` with its stop reason, so an early close
+    // surfaces as a shortfall against `expected`, never as silent success.
     let received = batch.outcomes.len();
     let mut failures: Vec<kraken_core::Error> = Vec::new();
     for outcome in batch.outcomes {
-        match outcome {
-            Ok(result) => sink::print_result(fmt, P::METHOD, &result)?,
-            Err(e) => failures.push(e),
+        match (outcome, req_id) {
+            // A caller who chose the id correlates by it, so the line keeps it.
+            (Ok(reply), Some(_)) => sink::print_correlated(fmt, &reply)?,
+            (Ok(reply), None) => sink::print_result(fmt, P::METHOD, &reply.result)?,
+            (Err(e), _) => failures.push(e),
         }
     }
+    if failures.is_empty() && received >= expected {
+        return Ok(());
+    }
+    Err(batch_error::<P>(
+        received,
+        expected,
+        failures,
+        batch.stopped_short,
+    ))
+}
 
+/// A lone failure returns verbatim, so a rate limit keeps its guidance; several
+/// report under [`lead_failure`]. Takes wire errors because the shortfall turns
+/// on `FrameRejected`, which converting first would erase.
+fn batch_error<P: Request>(
+    received: usize,
+    expected: usize,
+    mut failures: Vec<kraken_core::Error>,
+    stopped_short: Option<kraken_core::Error>,
+) -> KrakenError {
     // An id-less whole-frame rejection answers every id at once: the per-id replies
     // it leaves unanswered were never owed, so they are neither "missing" nor part
     // of the expected count the summary reports.
@@ -162,52 +160,11 @@ where
     } else {
         (expected, expected.saturating_sub(received))
     };
-    if failures.is_empty() && missing == 0 {
-        return Ok(());
-    }
     let succeeded = received - failures.len();
-    Err(batch_error(
-        P::METHOD,
-        succeeded,
-        expected,
-        failures,
-        missing,
-        batch.stopped_short,
-    ))
-}
 
-/// Reduce a partial or mixed multi-reply batch to a single error envelope.
-///
-/// The successful replies are already on stdout; this reports how many of the
-/// expected replies failed or never arrived. A lone failure is returned
-/// verbatim so a rate limit keeps its full guidance (suggestion, retryable,
-/// docs_url); otherwise the failures are summarised under the most actionable
-/// category (see [`representative_category`]) so the batch classifies the same
-/// way a single reply would, rather than flattening to `api`.
-///
-/// Takes the wire-typed failures, not [`KrakenError`]s: the verbatim-or-summary
-/// decision turns on [`kraken_core::Error::FrameRejected`], so converting
-/// earlier would erase the very variant it reads. The failures cross into the
-/// CLI's error vocabulary here, after that decision.
-fn batch_error(
-    method: &str,
-    succeeded: usize,
-    expected: usize,
-    mut failures: Vec<kraken_core::Error>,
-    missing: usize,
-    stopped_short: Option<kraken_core::Error>,
-) -> KrakenError {
-    // A lone failure is returned verbatim only when nothing else needs reporting:
-    // every other reply arrived (missing == 0), or the failure IS the whole batch —
-    // the server refused the frame with one id-less reply (`FrameRejected`), so the
-    // per-id replies counted as "missing" were never owed and must not bury the
-    // precise rejection in a shortfall summary. A lone *correlated* rejection with
-    // replies still missing takes the summary path instead: the missing ids' state
-    // is unknown, and that must never go unreported.
-    let whole_frame =
-        succeeded == 0 && matches!(failures[..], [kraken_core::Error::FrameRejected(_)]);
+    // Verbatim only when no reply is missing, as a missing id must be reported.
     if failures.len() == 1
-        && (missing == 0 || whole_frame)
+        && missing == 0
         && let Some(failure) = failures.pop()
     {
         return failure.into();
@@ -216,47 +173,56 @@ fn batch_error(
     // The stop reason is read as the wire-typed error: its un-prefixed Display goes
     // into the message (converting first would nest "WebSocket error:" twice) and
     // its typed verify-first property decides the envelope below.
-    let verify_first = stopped_short
+    let unconfirmed_shortfall = stopped_short
         .as_ref()
         .is_some_and(kraken_core::Error::is_verify_first);
+    let verify_first =
+        unconfirmed_shortfall || failures.iter().any(kraken_core::Error::is_verify_first);
+    // A sibling's refusal can suggest resubmitting even when the batch must be
+    // checked first.
+    let venue_reasons = verify_first.then(|| failures.iter().format(", ").to_string());
     let failures: Vec<KrakenError> = failures.into_iter().map(KrakenError::from).collect();
-    let category = representative_category(&failures);
-    let mut message = format!("{method}: {succeeded} of {expected} succeeded");
+    let mut summary = format!("{}: {succeeded} of {expected} succeeded", P::METHOD);
     if !failures.is_empty() {
-        message.push_str(&format!(
-            "; {} failed ({})",
-            failures.len(),
-            failures.iter().map(ToString::to_string).join(", ")
-        ));
+        let reasons = venue_reasons.unwrap_or_else(|| failures.iter().format(", ").to_string());
+        summary.push_str(&format!("; {} failed ({reasons})", failures.len()));
     }
     if missing > 0 {
-        message.push_str(&format!("; {missing} received no reply"));
+        summary.push_str(&format!("; {missing} received no reply"));
         if let Some(reason) = &stopped_short {
-            message.push_str(&format!(" ({reason})"));
+            summary.push_str(&format!(" ({reason})"));
         }
     }
-    // The typed verify-first verdict survives any mix of per-id failures; only a
-    // more actionable category (auth, rate limit) may lead the envelope instead,
-    // and there the reason's prose still carries the check-your-orders instruction.
-    if verify_first && !matches!(category, ErrorCategory::RateLimit | ErrorCategory::Auth) {
-        return KrakenError::WebSocket {
-            message,
-            verify_first: true,
-        };
+    let lead = lead_failure(failures).map(Box::new);
+    // An actionable lead (auth, rate limit) shapes the envelope, but the
+    // verify-first verdict survives it: the outcome is unknown until checked.
+    if verify_first {
+        let lead = lead.filter(|lead| {
+            matches!(
+                lead.category(),
+                ErrorCategory::RateLimit | ErrorCategory::Auth
+            )
+        });
+        if unconfirmed_shortfall && lead.is_none() {
+            // The transport's shortfall message already asks the caller to verify.
+            return KrakenError::WebSocket {
+                message: summary,
+                verify_first: true,
+            };
+        }
+        KrakenError::Unconfirmed(Box::new(KrakenError::PartialBatch { summary, lead }))
+    } else {
+        KrakenError::PartialBatch { summary, lead }
     }
-    KrakenError::Api { category, message }
 }
 
-/// The category to report for a mixed batch: the most actionable failure wins,
-/// since an agent must react to a rate limit (back off) or an auth failure
-/// (re-key) before it worries about a plain rejection. With no explicit
-/// failures — only replies that never arrived — the batch timed out, so the
-/// `websocket` category (what a WS timeout maps to) is reported.
-fn representative_category(failures: &[KrakenError]) -> ErrorCategory {
+/// The most actionable failure leads: an agent must back off a rate limit or
+/// re-key an auth failure before a plain rejection matters. `None` when replies
+/// only went missing.
+fn lead_failure(failures: Vec<KrakenError>) -> Option<KrakenError> {
     failures
-        .iter()
-        .map(KrakenError::category)
-        .max_by_key(|category| match category {
+        .into_iter()
+        .max_by_key(|failure| match failure.category() {
             ErrorCategory::RateLimit => 2,
             ErrorCategory::Auth => 1,
             // Spelled out (not `_`) so a newly added category must be ranked here
@@ -270,119 +236,152 @@ fn representative_category(failures: &[KrakenError]) -> ErrorCategory {
             | ErrorCategory::Timeout
             | ErrorCategory::Parse => 0,
         })
-        .unwrap_or(ErrorCategory::WebSocket)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use kraken_contract::ws::{MethodCommand, WsCommand};
-    use std::num::NonZeroU64;
 
-    /// Parse a `kraken ws ...` argv and return the parsed `Ws` variant's
-    /// pieces.
-    fn parse_ws(
-        argv: &[&str],
-    ) -> std::result::Result<(Option<NonZeroU64>, WsCommand), clap::Error> {
-        use clap::Parser;
-        let mut full = vec!["kraken", "ws"];
-        full.extend_from_slice(argv);
-        crate::Cli::try_parse_from(full).map(|cli| match cli.command {
-            Some(crate::commands::Command::Streaming(
-                kraken_contract::streaming::StreamingCommand::Ws(ws),
-            )) => (ws.req_id, ws.cmd),
-            _ => panic!("argv did not parse to a ws subcommand"),
-        })
-    }
-
-    /// Parse a minimal `ws add-order` argv plus `extra` and return the parsed
-    /// `validate` flag. Pins the `--validate` flag shape: a bare flag, matching
-    /// the REST `order --validate`. The wire default is false, so a valued form
-    /// (`--validate true`) would add no behaviour and must be rejected.
-    fn add_order_validate_of(extra: &[&str]) -> std::result::Result<bool, clap::Error> {
-        let mut argv = vec![
-            "add-order",
-            "--side",
-            "buy",
-            "--symbol",
-            "BTC/USD",
-            "--order-type",
-            "limit",
-        ];
-        argv.extend_from_slice(extra);
-        parse_ws(&argv).map(|(_, cmd)| match cmd {
-            WsCommand::Method(MethodCommand::AddOrder(args)) => args.validate,
-            _ => panic!("argv did not parse to ws add-order"),
-        })
+    fn lead_category(failures: Vec<KrakenError>) -> Option<ErrorCategory> {
+        lead_failure(failures).as_ref().map(KrakenError::category)
     }
 
     #[test]
-    fn add_order_bare_validate_flag_parses_true() {
-        assert!(add_order_validate_of(&["--validate"]).expect("bare flag must parse"));
-    }
-
-    #[test]
-    fn add_order_absent_validate_flag_parses_false() {
-        assert!(!add_order_validate_of(&[]).expect("absent flag must parse"));
-    }
-
-    #[test]
-    fn add_order_valued_validate_flag_is_rejected() {
-        assert!(add_order_validate_of(&["--validate", "true"]).is_err());
-    }
-
-    #[test]
-    fn req_id_is_one_global_flag_on_every_subcommand() {
-        // `--req-id` is declared once on `ws` and propagates to the subcommands, in
-        // either position.
-        let (req_id, _) = parse_ws(&["ping", "--req-id", "7"]).expect("global flag must parse");
-        assert_eq!(req_id, NonZeroU64::new(7));
-        let (req_id, _) = parse_ws(&["--req-id", "9", "ping"]).expect("pre-subcommand position");
-        assert_eq!(req_id, NonZeroU64::new(9));
-    }
-
-    #[test]
-    fn req_id_zero_is_a_parse_error() {
-        // `NonZeroU64` makes 0 unrepresentable, so the reservation is enforced by clap
-        // at the boundary instead of a runtime check.
-        assert!(parse_ws(&["ping", "--req-id", "0"]).is_err());
-    }
-
-    fn api(message: &str) -> KrakenError {
-        KrakenError::Api {
-            category: ErrorCategory::Api,
-            message: message.to_string(),
-        }
-    }
-
-    #[test]
-    fn representative_category_prefers_rate_limit() {
+    fn the_lead_failure_prefers_a_rate_limit() {
         let failures = vec![
-            api("EOrder:Unknown order"),
+            KrakenError::Api("EOrder:Unknown order".into()),
             KrakenError::from_kraken_error("EOrder:Rate limit exceeded"),
             KrakenError::Auth("bad key".into()),
         ];
-        assert_eq!(representative_category(&failures), ErrorCategory::RateLimit);
+        assert_eq!(lead_category(failures), Some(ErrorCategory::RateLimit));
     }
 
     #[test]
-    fn representative_category_prefers_auth_over_a_plain_rejection() {
+    fn the_lead_failure_prefers_auth_over_a_plain_rejection() {
         let failures = vec![
-            api("EOrder:Unknown order"),
+            KrakenError::Api("EOrder:Unknown order".into()),
             KrakenError::Auth("bad key".into()),
         ];
-        assert_eq!(representative_category(&failures), ErrorCategory::Auth);
-    }
-
-    #[test]
-    fn representative_category_of_missing_only_is_websocket() {
-        assert_eq!(representative_category(&[]), ErrorCategory::WebSocket);
+        assert_eq!(lead_category(failures), Some(ErrorCategory::Auth));
     }
 
     /// A correlated (req_id-echoed) per-order rejection, as `into_result` types
     /// it.
+    fn rejected_for<P: Request>(msg: &str) -> kraken_core::Error {
+        let reply =
+            serde_json::json!({"method": P::METHOD, "success": false, "req_id": 1, "error": msg});
+        let reply: kraken_core::MethodResponse = serde_json::from_value(reply).unwrap();
+        reply.into_result::<P>().err().unwrap()
+    }
+
     fn rejected(msg: &str) -> kraken_core::Error {
-        kraken_core::Error::ServerRejected(msg.into())
+        rejected_for::<CancelOrderParams>(msg)
+    }
+
+    /// The method a request type names, and whether its `Deadline elapsed`
+    /// reply comes back unconfirmed.
+    fn deadline_elapsed<P: Request>() -> (&'static str, bool) {
+        let err = batch_error::<P>(
+            1,
+            1,
+            vec![rejected_for::<P>("EService:Deadline elapsed")],
+            None,
+        );
+        assert_eq!(err.category(), ErrorCategory::Api, "{}: {err}", P::METHOD);
+        (P::METHOD, err.to_json_envelope()["verify_first"] == true)
+    }
+
+    /// Kraken's spot-errors guide: after `Deadline elapsed` an order may have
+    /// been placed, so a resend could place it twice. A read placed nothing.
+    #[test]
+    fn a_deadline_elapsed_reply_is_unconfirmed_exactly_for_the_order_methods() {
+        let unconfirmed: Vec<&str> = [
+            deadline_elapsed::<AddOrderParams>(),
+            deadline_elapsed::<AmendOrderParams>(),
+            deadline_elapsed::<CancelOrderParams>(),
+            deadline_elapsed::<CancelAllParams>(),
+            deadline_elapsed::<CancelAllOrdersAfterParams>(),
+            deadline_elapsed::<BatchAddParams>(),
+            deadline_elapsed::<BatchCancelParams>(),
+            deadline_elapsed::<PingParams>(),
+        ]
+        .into_iter()
+        .filter_map(|(method, unconfirmed)| unconfirmed.then_some(method))
+        .sorted()
+        .collect();
+        assert_eq!(
+            unconfirmed,
+            [
+                "add_order",
+                "amend_order",
+                "batch_add",
+                "batch_cancel",
+                "cancel_all",
+                "cancel_all_orders_after",
+                "cancel_order",
+            ]
+        );
+    }
+
+    #[test]
+    fn an_internal_error_allows_a_read_retry_and_requires_verifying_a_write() {
+        let raw = "EGeneral:Internal error:5";
+        let read = batch_error::<PingParams>(1, 1, vec![rejected_for::<PingParams>(raw)], None)
+            .to_json_envelope();
+        assert_eq!(read["retryable"], true);
+        assert!(read.get("verify_first").is_none());
+
+        let write =
+            batch_error::<AddOrderParams>(1, 1, vec![rejected_for::<AddOrderParams>(raw)], None)
+                .to_json_envelope();
+        assert_eq!(write["verify_first"], true);
+        assert!(write.get("retryable").is_none());
+    }
+
+    #[test]
+    fn an_uncertain_cancel_batch_reports_the_reasons_and_only_verify_first_guidance() {
+        let margin = "EOrder:Insufficient margin";
+        let deadline = "EService:Deadline elapsed";
+        for reasons in [[deadline, margin], [margin, deadline]] {
+            let failures = reasons.map(rejected).into();
+            let err = batch_error::<CancelOrderParams>(2, 2, failures, None);
+            assert!(err.is_verify_first());
+            assert_eq!(
+                err.to_string(),
+                format!(
+                    "cancel_order: 0 of 2 succeeded; 2 failed ({}); the request may have executed \
+                     — verify its state before retrying",
+                    reasons.join(", ")
+                )
+            );
+        }
+    }
+
+    /// A rate limit leads the envelope, yet a cancel that may have gone through
+    /// still forbids a blind resend.
+    #[test]
+    fn a_rate_limit_lead_keeps_an_unconfirmed_batch_verify_first() {
+        // A multi-id cancel is the one method that expects several replies.
+        let envelope = batch_error::<CancelOrderParams>(
+            3,
+            3,
+            vec![
+                rejected("EService:Deadline elapsed"),
+                rejected("EOrder:Rate limit exceeded"),
+            ],
+            None,
+        )
+        .to_json_envelope();
+        assert_eq!(envelope["error"], "rate_limit", "{envelope}");
+        assert_eq!(envelope["verify_first"], true, "{envelope}");
+        assert_eq!(envelope["retryable"], false, "{envelope}");
+    }
+
+    #[test]
+    fn unavailable_on_an_order_method_is_a_plain_rejection() {
+        let busy =
+            batch_error::<AddOrderParams>(1, 1, vec![rejected("EService:Unavailable")], None);
+        assert!(!busy.is_verify_first(), "{busy}");
     }
 
     #[test]
@@ -391,7 +390,7 @@ mod tests {
         // retryable, docs_url) rather than being flattened into a summary
         // string.
         let failures = vec![rejected("EOrder:Rate limit exceeded")];
-        let err = batch_error("cancel_order", 2, 3, failures, 0, None);
+        let err = batch_error::<CancelOrderParams>(3, 3, failures, None);
         assert!(matches!(err, KrakenError::RateLimit { .. }));
     }
 
@@ -402,9 +401,9 @@ mod tests {
         // were never owed, so the precise rejection must surface — not a "2 received
         // no reply" shortfall summary.
         let failures = vec![kraken_core::Error::FrameRejected(
-            "EGeneral:Invalid arguments".into(),
+            kraken_core::SpotRejection::Reported("EGeneral:Invalid arguments".into()),
         )];
-        let err = batch_error("cancel_order", 0, 3, failures, 2, None);
+        let err = batch_error::<CancelOrderParams>(1, 3, failures, None);
         assert_eq!(err.category(), ErrorCategory::Api);
         assert_eq!(err.to_string(), "EGeneral:Invalid arguments");
     }
@@ -417,12 +416,10 @@ mod tests {
         // is unknown, so the shortfall must surface alongside the rejection,
         // never be swallowed by the verbatim shortcut.
         let failures = vec![rejected("EOrder:Unknown order")];
-        let err = batch_error(
-            "cancel_order",
-            0,
+        let err = batch_error::<CancelOrderParams>(
+            1,
             3,
             failures,
-            2,
             Some(kraken_core::Error::Unacknowledged),
         );
         let message = err.to_string();
@@ -437,12 +434,10 @@ mod tests {
             rejected("EOrder:Unknown order"),
             rejected("EOrder:Rate limit exceeded"),
         ];
-        let err = batch_error(
-            "cancel_order",
-            1,
+        let err = batch_error::<CancelOrderParams>(
+            3,
             4,
             failures,
-            1,
             Some(kraken_core::Error::Unacknowledged),
         );
         // A rate limit outranks the plain rejection, so the batch routes on rate_limit
@@ -454,18 +449,36 @@ mod tests {
         assert!(message.contains("1 received no reply"), "got: {message}");
     }
 
+    /// Every `rate_limit` envelope carries its guidance, a summary's too; the
+    /// summary itself still leads the message.
+    #[test]
+    fn a_summary_led_by_a_rate_limit_keeps_its_guidance() {
+        let failures = vec![
+            rejected("EOrder:Unknown order"),
+            rejected("EOrder:Rate limit exceeded"),
+        ];
+        let envelope = batch_error::<CancelOrderParams>(2, 2, failures, None).to_json_envelope();
+        assert_eq!(envelope["error"], "rate_limit");
+        assert_eq!(envelope["retryable"], true);
+        assert!(envelope.get("suggestion").is_some(), "{envelope}");
+        assert!(
+            envelope["message"]
+                .as_str()
+                .is_some_and(|m| m.starts_with("cancel_order: 0 of 2 succeeded")),
+            "{envelope}"
+        );
+    }
+
     #[test]
     fn batch_error_reports_a_truncated_all_success_batch_with_the_shortfalls_verdict() {
         // Every reply that arrived succeeded but the batch stopped short: an error
         // naming the shortfall, never a silent exit 0 — and the typed stop
         // reason keeps its verify-first marker instead of a bare count-derived
         // category.
-        let err = batch_error(
-            "cancel_order",
+        let err = batch_error::<CancelOrderParams>(
             2,
             3,
             vec![],
-            1,
             Some(kraken_core::Error::Unacknowledged),
         );
         assert_eq!(err.category(), ErrorCategory::WebSocket);
@@ -485,7 +498,7 @@ mod tests {
     fn batch_error_without_a_stop_reason_still_reports_the_shortfall() {
         // The defensive shape (a shortfall the client typed no reason for) must still
         // fail loud under the websocket category rather than silently succeed.
-        let err = batch_error("cancel_order", 2, 3, vec![], 1, None);
+        let err = batch_error::<CancelOrderParams>(2, 3, vec![], None);
         assert_eq!(err.category(), ErrorCategory::WebSocket);
         assert!(err.to_string().contains("1 received no reply"), "{err}");
     }

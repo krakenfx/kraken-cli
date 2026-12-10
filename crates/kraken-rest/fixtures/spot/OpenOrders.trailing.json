@@ -1,0 +1,63 @@
+{
+  "error": [],
+  "result": {
+    "open": {
+      "OPD5BS-LYLXF-4PQ2TG": {
+        "refid": null,
+        "userref": 0,
+        "status": "open",
+        "opentm": 1794914512.3341,
+        "starttm": 0,
+        "expiretm": 0,
+        "descr": {
+          "pair": "XBTUSD",
+          "type": "sell",
+          "ordertype": "trailing-stop",
+          "price": "+5.0000%",
+          "price2": "0",
+          "leverage": "none",
+          "order": "sell 0.00010000 XBTUSD @ trailing stop -5.0000%",
+          "close": ""
+        },
+        "vol": "0.00010000",
+        "vol_exec": "0.00000000",
+        "cost": "0.00000",
+        "fee": "0.00000",
+        "price": "0.00000",
+        "stopprice": "61572.40000",
+        "limitprice": "0.00000",
+        "misc": "",
+        "oflags": "fciq",
+        "trigger": "last"
+      },
+      "OOHYQZ-QPWFI-P3EYG4": {
+        "refid": null,
+        "userref": 0,
+        "status": "open",
+        "opentm": 1794914518.9071,
+        "starttm": 0,
+        "expiretm": 0,
+        "descr": {
+          "pair": "XBTUSD",
+          "type": "sell",
+          "ordertype": "trailing-stop-limit",
+          "price": "+5.0000%",
+          "price2": "+100.0",
+          "leverage": "none",
+          "order": "sell 0.00010000 XBTUSD @ trailing stop -5.0000% -> limit +100.0",
+          "close": ""
+        },
+        "vol": "0.00010000",
+        "vol_exec": "0.00000000",
+        "cost": "0.00000",
+        "fee": "0.00000",
+        "price": "0.00000",
+        "stopprice": "61572.40000",
+        "limitprice": "61672.40000",
+        "misc": "",
+        "oflags": "fciq",
+        "trigger": "last"
+      }
+    }
+  }
+}

@@ -1,5 +1,5 @@
 [package]
-description            = "Kraken v2 WebSocket client: connection lifecycle, correlation, and transport for kraken-core's wire model"
+description            = "Kraken WebSocket client: Spot v2 over kraken-core's wire model, and the Futures v1 feeds"
 edition.workspace      = true
 license.workspace      = true
 name                   = "kraken-ws"
@@ -13,9 +13,10 @@ version.workspace      = true
 [dependencies]
 futures-util      = { workspace = true }
 kraken-core       = { workspace = true }
-rustls            = { version = "0.23.46", default-features = false }
+rustls            = { version = "0.23.47", default-features = false }
 serde             = { workspace = true }
 serde_json        = { workspace = true }
+thiserror         = { workspace = true }
 tokio             = { workspace = true, features = ["macros", "net", "rt", "sync", "time"] }
 tokio-stream      = { workspace = true }
 tokio-tungstenite = { workspace = true }

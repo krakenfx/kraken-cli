@@ -41,14 +41,3 @@ pub(crate) fn render_error(err: &KrakenError) {
         }
     }
 }
-
-/// Render a single JSONL line to stdout (for WebSocket streaming).
-pub(crate) fn render_jsonl(data: &serde_json::Value) {
-    match serde_json::to_string(data) {
-        Ok(s) => print_line(&s),
-        Err(e) => {
-            tracing::error!(error = %e, "JSON serialization failed");
-            print_line(r#"{"error":"parse","message":"JSON serialization failed"}"#);
-        }
-    }
-}

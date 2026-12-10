@@ -1,0 +1,31 @@
+[package]
+description            = "The CLI's domain types under kraken-api-sdk's names: amounts, order ids, trading pairs and spot trade requests"
+edition.workspace      = true
+license.workspace      = true
+name                   = "kraken-types"
+publish                = false
+repository.workspace   = true
+rust-version.workspace = true
+version.workspace      = true
+
+[features]
+# `JsonSchema` on the input types the command tree exposes, so a tool schema
+# carries the same grammar the parser enforces.
+schema = ["dep:schemars"]
+
+# Layer 0, like kraken-core: pure data, no I/O, no async runtime, no clap.
+# kraken-core lends the order enums whose wire strings match the SDK's.
+[dependencies]
+chrono       = { workspace = true }
+kraken-core  = { workspace = true }
+rust_decimal = { workspace = true }
+schemars     = { workspace = true, optional = true }
+serde        = { workspace = true }
+serde_json   = { workspace = true }
+thiserror    = { workspace = true }
+
+[dev-dependencies]
+proptest = { workspace = true }
+
+[lints]
+workspace = true

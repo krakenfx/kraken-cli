@@ -5,7 +5,7 @@ use std::io::IsTerminal;
 
 /// Asks whether a new key replaces the active key, and saves the answer. The
 /// new key is already saved, so a failure here only warns: the active key
-/// stays. Returns the active key.
+/// stays.
 pub(crate) fn offer_new_key(
     store: &CredentialStore,
     stored: StoredAuth,
@@ -120,7 +120,6 @@ pub(super) fn report_override(
     Some(source.to_string())
 }
 
-/// The table cell for the active key.
 pub(super) fn active_cell(active: Option<KeySlot>) -> String {
     active.map_or_else(|| "(none)".into(), |slot| slot.to_string())
 }

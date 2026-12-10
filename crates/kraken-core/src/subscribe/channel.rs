@@ -61,6 +61,11 @@ pub enum SubscribableChannel {
 }
 
 impl SubscribableChannel {
+    /// The channels a recorded tape persists: the market-data feeds the
+    /// recording schema has rows for. Here so the command surface can offer
+    /// exactly what the recorder accepts.
+    pub const RECORDABLE: [Self; 4] = [Self::Ticker, Self::Trade, Self::Book, Self::Ohlc];
+
     /// Which socket endpoint serves this channel.
     pub const fn endpoint(self) -> Endpoint {
         match self {
@@ -217,6 +222,9 @@ pub struct OhlcInterval(u32);
 const DEFAULT_OHLC_INTERVAL: u32 = 1;
 
 impl OhlcInterval {
+    /// Hourly candles, the REST `ohlc` command's default.
+    pub const HOURLY: Self = Self(60);
+
     /// The wire interval in minutes.
     pub const fn minutes(self) -> u32 {
         self.0

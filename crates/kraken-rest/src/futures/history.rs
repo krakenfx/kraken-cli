@@ -134,7 +134,8 @@ pub struct FeeCalculation {
 }
 
 /// An order as the history API records it. Decimals are strings here, unlike
-/// the trading API's numbers.
+/// the trading API's numbers, and `""` where a value is absent (a rejected
+/// edit's untouched quantity).
 #[skip_serializing_none]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -144,13 +145,16 @@ pub struct HistoryOrder {
     pub tradeable: String,
     pub position_uid: Option<String>,
     pub direction: Direction,
-    #[serde(with = "crate::decimal::string")]
-    pub quantity: Decimal,
-    #[serde(with = "crate::decimal::string")]
-    pub filled: Decimal,
+    #[serialize_always]
+    #[serde(with = "crate::decimal::string::or_empty")]
+    pub quantity: Option<Decimal>,
+    #[serialize_always]
+    #[serde(with = "crate::decimal::string::or_empty")]
+    pub filled: Option<Decimal>,
     pub timestamp: i64,
-    #[serde(with = "crate::decimal::string")]
-    pub limit_price: Decimal,
+    #[serialize_always]
+    #[serde(with = "crate::decimal::string::or_empty")]
+    pub limit_price: Option<Decimal>,
     pub order_type: HistoryOrderType,
     pub client_id: String,
     pub reduce_only: bool,
@@ -305,6 +309,8 @@ pub struct TriggerEditRejected {
     pub order_error: String,
 }
 
+/// A trigger as the history API records it: `""` where a decimal is absent (a
+/// stop without a limit price).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct HistoryTrigger {
@@ -313,11 +319,11 @@ pub struct HistoryTrigger {
     pub account_uid: String,
     pub tradeable: String,
     pub direction: Direction,
-    #[serde(with = "crate::decimal::string")]
-    pub quantity: Decimal,
+    #[serde(with = "crate::decimal::string::or_empty")]
+    pub quantity: Option<Decimal>,
     pub timestamp: i64,
-    #[serde(with = "crate::decimal::string")]
-    pub limit_price: Decimal,
+    #[serde(with = "crate::decimal::string::or_empty")]
+    pub limit_price: Option<Decimal>,
     pub order_type: String,
     pub client_id: String,
     pub reduce_only: bool,
@@ -325,6 +331,9 @@ pub struct HistoryTrigger {
     pub trigger_options: HistoryTriggerOptions,
 }
 
+/// The description requires both offsets; Kraken omits the ones a trigger
+/// does not use.
+#[skip_serializing_none]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct HistoryTriggerOptions {
@@ -332,8 +341,8 @@ pub struct HistoryTriggerOptions {
     pub trigger_price: Decimal,
     pub trigger_signal: HistoryTriggerSignal,
     pub trigger_side: HistoryTriggerSide,
-    pub trailing_stop_options: Offset,
-    pub limit_price_offset: PriceOffset,
+    pub trailing_stop_options: Option<Offset>,
+    pub limit_price_offset: Option<PriceOffset>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]

@@ -20,7 +20,12 @@ clap             = { workspace = true, features = ["env"] }
 kraken-app       = { workspace = true }
 kraken-workspace = { workspace = true }
 rustyline        = "19.0.0"
+thiserror        = { workspace = true }
 tokio            = { workspace = true, features = ["rt-multi-thread"] }
+tracing          = { workspace = true }
+
+[dev-dependencies]
+proptest = { workspace = true }
 
 [lints]
 workspace = true

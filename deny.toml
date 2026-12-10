@@ -2,6 +2,14 @@
 all-features = true
 
 [advisories]
+ignore = [
+  # Unmaintained, not vulnerable. Arrow (DuckDB recording) depends on chrono
+  # too, so dropping our own use would not remove it.
+  { id = "RUSTSEC-2026-0543", reason = "chrono: transitive via arrow (DuckDB recording)" },
+  # Same announcement. Lab plans store humantime spans, so a replacement
+  # parser must accept the identical grammar before this goes.
+  { id = "RUSTSEC-2026-0542", reason = "humantime: grammar pinned by stored lab plans" },
+]
 yanked = "deny"
 
 [licenses]

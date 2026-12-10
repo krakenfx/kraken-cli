@@ -1,0 +1,28 @@
+---
+source: crates/kraken-app/src/commands/rest_contract.rs
+expression: "json_text(json!({\"headers\": iso.headers, \"rows\": iso.rows}))"
+---
+{
+  "headers": [
+    "Time",
+    "Bid",
+    "Ask"
+  ],
+  "rows": [
+    [
+      "2026-10-20T12:38:05Z",
+      "81401.30000",
+      "81401.40000"
+    ],
+    [
+      "2026-10-20T12:38:05Z",
+      "81399.90000",
+      "81401.40000"
+    ],
+    [
+      "2026-10-20T12:38:05Z",
+      "81399.90000",
+      "81416.00000"
+    ]
+  ]
+}

@@ -4,8 +4,9 @@
 use super::{Access as _, Endpoint};
 use crate::{
     RestError,
-    transport::{BodyLog, Reply, parse_json},
+    transport::{BodyLog, Delivery, Reply, parse_json},
 };
+use kraken_core::{RequestEffect, SpotRejection};
 use serde::{Deserialize, de::DeserializeOwned};
 use serde_json::value::RawValue;
 
@@ -17,15 +18,20 @@ struct Envelope<'a> {
     result: Option<&'a RawValue>,
 }
 
-/// Kraken's first error wins over the HTTP status: it reports a rejection with
-/// a 200 as often as with a 4xx.
-pub(super) fn decode<E: Endpoint>(reply: &Reply) -> Result<E::Response, RestError> {
-    decode_as(E::PATH, E::Access::BODY_LOG, reply)
+/// Kraken reports rejections with a 200 as often as with a 4xx.
+pub(super) fn decode<E: Endpoint>(request: &E, reply: &Reply) -> Result<E::Response, RestError> {
+    let effect = match request.delivery() {
+        Delivery::AtMostOnce => RequestEffect::MayWrite,
+        Delivery::Retryable => RequestEffect::ReadOnly,
+    };
+    decode_as(E::PATH, E::Access::BODY_LOG, effect, reply)
+        .map(|response| request.normalise(response))
 }
 
 fn decode_as<T: DeserializeOwned>(
     endpoint: &'static str,
     body_log: BodyLog,
+    effect: RequestEffect,
     reply: &Reply,
 ) -> Result<T, RestError> {
     reply.trace(body_log);
@@ -36,8 +42,8 @@ fn decode_as<T: DeserializeOwned>(
         }
         Err(e) => return Err(e),
     };
-    if let Some(first) = envelope.error.into_iter().next() {
-        return Err(RestError::Rejected(first));
+    if let Some(rejection) = SpotRejection::from_codes(envelope.error, effect) {
+        return Err(rejection.into());
     }
     if !reply.status.is_success() {
         return Err(RestError::status(reply.status, &reply.body));
@@ -50,9 +56,9 @@ fn decode_as<T: DeserializeOwned>(
 pub(super) fn file(reply: Reply) -> Result<Vec<u8>, RestError> {
     reply.trace(BodyLog::SizeOnly);
     if let Ok(envelope) = serde_json::from_slice::<Envelope<'_>>(&reply.body)
-        && let Some(first) = envelope.error.into_iter().next()
+        && let Some(rejection) = SpotRejection::from_codes(envelope.error, RequestEffect::ReadOnly)
     {
-        return Err(RestError::Rejected(first));
+        return Err(rejection.into());
     }
     if !reply.status.is_success() {
         return Err(RestError::status(reply.status, &reply.body));
@@ -60,10 +66,15 @@ pub(super) fn file(reply: Reply) -> Result<Vec<u8>, RestError> {
     Ok(reply.body)
 }
 
-/// Decodes a captured envelope the way a live reply is decoded, for fixture
-/// tests.
+/// Decodes a captured envelope the way a live reply is decoded, before its
+/// endpoint normalises it, for fixture tests.
 #[cfg(test)]
 pub(crate) fn decode_fixture<T: DeserializeOwned>(path: &str) -> Result<T, RestError> {
     let reply = crate::test_venue::fixture_reply("spot", path);
-    decode_as("fixture", BodyLog::SizeOnly, &reply)
+    decode_as(
+        "fixture",
+        BodyLog::SizeOnly,
+        RequestEffect::ReadOnly,
+        &reply,
+    )
 }

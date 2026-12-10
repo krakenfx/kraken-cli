@@ -27,3 +27,39 @@ pub enum Error {
     #[error(transparent)]
     Io(#[from] std::io::Error),
 }
+
+impl Error {
+    pub fn category(&self) -> kraken_core::ErrorCategory {
+        use kraken_core::ErrorCategory;
+        match self {
+            Self::Rejected(_) => ErrorCategory::Validation,
+            Self::Damaged(_) => ErrorCategory::Parse,
+            #[cfg(feature = "duckdb")]
+            Self::Engine(_) => ErrorCategory::Io,
+            Self::Io(_) => ErrorCategory::Io,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use kraken_core::ErrorCategory;
+
+    /// Callers route on the three-way split, so each side keeps its own code.
+    #[test]
+    fn each_failure_mode_has_its_own_category() {
+        assert_eq!(
+            Error::Rejected("in use".into()).category(),
+            ErrorCategory::Validation
+        );
+        assert_eq!(
+            Error::Damaged("bad line".into()).category(),
+            ErrorCategory::Parse
+        );
+        assert_eq!(
+            Error::Io(std::io::Error::other("disk gone")).category(),
+            ErrorCategory::Io
+        );
+    }
+}

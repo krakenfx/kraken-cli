@@ -16,6 +16,8 @@ mod vocabulary;
 pub mod account;
 pub mod earn;
 pub mod funding;
+pub mod iso_times;
+pub use iso_times::IsoTimes;
 pub mod market;
 pub mod subaccount;
 pub mod trading;
@@ -30,11 +32,12 @@ use secrecy::{ExposeSecret, SecretString};
 use serde::{Serialize, de::DeserializeOwned};
 use std::sync::Arc;
 pub use vocabulary::{
-    AssetClass, LedgerType, OrderFlag, OrderNote, OrderStatus, OrderType, PositionStatus,
-    RebaseMultiplier, TimeInForce, Trigger,
+    AssetClass, AssetVersion, LedgerType, OrderFlag, OrderNote, OrderStatus, OrderType, PairClass,
+    PositionStatus, RebaseMultiplier, TimeInForce, Trigger,
 };
 
-const DEFAULT_URL: &str = "https://api.kraken.com";
+/// The production base URL, used when [`SpotRest::new`] gets no override.
+pub const DEFAULT_URL: &str = "https://api.kraken.com";
 
 mod sealed {
     pub trait Sealed {}
@@ -52,6 +55,12 @@ pub trait Endpoint: Serialize + sealed::Sealed {
     /// write from a read, and a read that forgets to opt in only loses retries.
     fn delivery(&self) -> Delivery {
         Delivery::AtMostOnce
+    }
+
+    /// The decoded response, with any field whose meaning this request
+    /// changed corrected.
+    fn normalise(&self, response: Self::Response) -> Self::Response {
+        response
     }
 }
 
@@ -102,8 +111,11 @@ impl SpotRest {
     }
 
     #[must_use]
-    pub fn transport(&self) -> &Transport {
-        &self.transport
+    pub fn with_transport(&self, transport: Transport) -> Self {
+        Self {
+            transport,
+            ..self.clone()
+        }
     }
 
     #[must_use]
@@ -131,7 +143,7 @@ impl SpotRest {
             .send(
                 request.delivery(),
                 || Ok(self.transport.http().get(&url).query(request)),
-                |reply| envelope::decode::<E>(&reply),
+                |reply| envelope::decode(request, &reply),
             )
             .await
     }
@@ -147,6 +159,17 @@ pub struct SpotAccount {
 }
 
 impl SpotAccount {
+    /// This account signing on `rest`'s handle, with the same key and second
+    /// factor.
+    #[must_use]
+    pub fn on(&self, rest: &SpotRest) -> Self {
+        Self {
+            rest: rest.clone(),
+            auth: Arc::clone(&self.auth),
+            otp: self.otp.clone(),
+        }
+    }
+
     /// Replaces the second factor every request carries.
     #[must_use]
     pub fn with_otp(mut self, otp: Option<SecretString>) -> Self {
@@ -168,7 +191,7 @@ impl SpotAccount {
         &self,
         request: &E,
     ) -> Result<E::Response, RestError> {
-        self.post(request, |reply| envelope::decode::<E>(&reply))
+        self.post(request, |reply| envelope::decode(request, &reply))
             .await
     }
 

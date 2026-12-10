@@ -2,7 +2,7 @@
 
 use crate::domain_values::WorkspaceMode;
 use clap::Subcommand;
-use rust_decimal::Decimal;
+use kraken_types::Amount;
 
 /// The `workspace` family: the account lifecycle — created and funded once,
 /// reset to its capital, and promoted from paper to live.
@@ -12,8 +12,10 @@ pub enum WorkspaceCommand {
     /// Create a workspace and seed its local capital journal.
     ///
     /// Writes the contract (`workspace.json`) and seeds the journal with the
-    /// capital epoch, in one step. Paper mode simulates fills locally and
-    /// needs no credentials. Live mode allocates part of the configured
+    /// capital epoch, in one step. Paper mode requires a flat fee rate, both
+    /// maker and taker rates, or a Spot pair to copy the account's rates from.
+    /// Only the last option needs Spot credentials.
+    /// Live mode allocates part of the configured
     /// Kraken account: it needs working credentials, checks the requested
     /// allocation against the real balance minus what other live workspaces
     /// already claim, and refuses an allocation the account cannot cover.
@@ -59,7 +61,7 @@ pub struct Create {
     pub name: String,
     /// Starting capital, or the live workspace's logical allocation.
     #[arg(long)]
-    pub capital: Decimal,
+    pub capital: Amount,
     /// Capital currency, as the modern Kraken asset code (`BTC`, not `XBT`;
     /// `USD`, not `ZUSD`) — a workspace must key what its fills key.
     #[arg(long, default_value = "USD")]
@@ -68,17 +70,49 @@ pub struct Create {
     /// Required execution mode.
     #[arg(long)]
     pub mode: WorkspaceMode,
-    /// Fee rate as a decimal (default: 0.0026 = 0.26% Kraken Starter tier).
-    #[arg(long)]
-    pub fee_rate: Option<Decimal>,
+    #[command(flatten)]
+    #[serde(flatten)]
+    pub fees: PaperFees,
     /// Slippage rate as a decimal (default: 0.0 = no slippage simulation).
     #[arg(long, alias = "slippage")]
-    pub slippage_rate: Option<Decimal>,
+    pub slippage_rate: Option<Amount>,
     /// Restrict trading to these pairs (comma-separated) — the paper
     /// analogue of API-key pair permissions. Omit = unrestricted; an empty
     /// value = deny-all.
     #[arg(long, value_delimiter = ',', num_args = 0..)]
     pub allow_pairs: Option<Vec<String>>,
+}
+
+/// `fee_rate` sets both roles, so it never comes with a role's own rate.
+pub(crate) const FEE_RATE: &str = "fee_rate";
+pub(crate) const FEE_RATES_FROM: &str = "fee_rates_from";
+pub(crate) const MANUAL_FEE_RATES: &[&str] = &[FEE_RATE, "maker_fee_rate", "taker_fee_rate"];
+pub(crate) const ROLE_FEE_RATES: &[&str] = &["maker_fee_rate", "taker_fee_rate"];
+
+// A paper account's fee rates. No doc comment: schemars would lift it into
+// the input schema of every command that flattens this group.
+#[derive(
+    Debug, Clone, Default, clap::Args, serde::Serialize, serde::Deserialize, schemars::JsonSchema,
+)]
+pub struct PaperFees {
+    /// One fee rate for maker and taker fills, as a decimal of the traded
+    /// notional.
+    #[arg(long, conflicts_with_all = ROLE_FEE_RATES)]
+    pub fee_rate: Option<Amount>,
+    /// Fee rate a resting limit order pays when it fills, as a decimal of the
+    /// traded notional. On paper creation give both role rates. On reset,
+    /// omitting a role keeps its rate.
+    #[arg(long)]
+    pub maker_fee_rate: Option<Amount>,
+    /// Fee rate a market order, or a limit order that crosses the book when
+    /// placed, pays, as a decimal of the traded notional. On paper creation
+    /// give both role rates. On reset, omitting a role keeps its rate.
+    #[arg(long)]
+    pub taker_fee_rate: Option<Amount>,
+    /// Copy this Spot pair's current account rates once. Requires Spot Query
+    /// Funds credentials. Both rates stay fixed until the next explicit reset.
+    #[arg(long, conflicts_with_all = MANUAL_FEE_RATES)]
+    pub fee_rates_from: Option<String>,
 }
 
 #[derive(Debug, clap::Args, serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
@@ -100,6 +134,10 @@ pub struct Status {
 pub struct Balance {
     /// Workspace name (defaults to the active workspace, else `default`).
     pub name: Option<String>,
+    /// Omit assets whose balances are exactly zero.
+    #[arg(long)]
+    #[serde(default)]
+    pub hide_zero: bool,
 }
 
 #[derive(Debug, clap::Args, serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
@@ -109,16 +147,16 @@ pub struct Reset {
     /// Re-parameterize on reset: new starting capital (updates the
     /// contract; omit to return to the created capital).
     #[arg(long, alias = "balance")]
-    pub capital: Option<Decimal>,
+    pub capital: Option<Amount>,
     /// New capital currency.
     #[arg(long)]
     pub currency: Option<String>,
-    /// New fee rate as a decimal.
-    #[arg(long)]
-    pub fee_rate: Option<Decimal>,
+    #[command(flatten)]
+    #[serde(flatten)]
+    pub fees: PaperFees,
     /// New slippage rate as a decimal.
     #[arg(long, alias = "slippage")]
-    pub slippage_rate: Option<Decimal>,
+    pub slippage_rate: Option<Amount>,
 }
 
 #[derive(Debug, clap::Args, serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
@@ -136,21 +174,23 @@ pub struct Report {
 crate::tools! {
     /// The `kraken workspace` commands.
     fn workspace in ["workspace"] of WorkspaceCommand {
-        Create  as "create"  => Workspace, LocalOrLive, None, Tool
-            example "kraken workspace create btc-momentum --capital 10000 --mode paper -o json";
-        List    as "list"    => Workspace, ReadOnly,    None, Tool
+        Create  as "create"  => Workspace, LocalOrLive, SpotWhenLive, Tool
+            where Excludes(FEE_RATE, ROLE_FEE_RATES), Excludes(FEE_RATES_FROM, MANUAL_FEE_RATES)
+            example "kraken workspace create btc-momentum --capital 10000 --mode paper --fee-rates-from BTC/USD -o json";
+        List    as "list"    => Workspace, ReadOnly,    None,         Tool
             example "kraken workspace list -o json";
-        Show    as "show"    => Workspace, ReadOnly,    None, Tool
+        Show    as "show"    => Workspace, ReadOnly,    SpotWhenLive, Tool
             example "kraken workspace show btc-momentum -o json";
-        Status  as "status"  => Workspace, ReadOnly,    None, Tool
+        Status  as "status"  => Workspace, ReadOnly,    SpotWhenLive, Tool
             example "kraken workspace status btc-momentum -o json";
-        Balance as "balance" => Workspace, ReadOnly,    None, Tool
+        Balance as "balance" => Workspace, ReadOnly,    SpotWhenLive, Tool
             example "kraken workspace balance btc-momentum -o json";
-        Reset   as "reset"   => Workspace, Dangerous,   None, Tool
+        Reset   as "reset"   => Workspace, Dangerous,   SpotWhenLive, Tool
+            where Excludes(FEE_RATE, ROLE_FEE_RATES), Excludes(FEE_RATES_FROM, MANUAL_FEE_RATES)
             example "kraken workspace reset btc-momentum -o json";
-        Promote as "promote" => Workspace, Dangerous,   None, Tool
+        Promote as "promote" => Workspace, Dangerous,   SpotWhenLive, Tool
             example "kraken workspace promote btc-momentum -o json";
-        Report  as "report"  => Workspace, ReadOnly,    None, Tool
+        Report  as "report"  => Workspace, ReadOnly,    SpotWhenLive, Tool
             example "kraken workspace report btc-momentum -o json";
     }
 }

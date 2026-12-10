@@ -2,18 +2,26 @@
 //! boundary proof: if this flow cannot be written against `pub` items, the
 //! next crate up cannot write it either.
 
+#![allow(clippy::unwrap_used)]
+
+use chrono::Utc;
 use kraken_paper::{
-    AccountEvent, CommandEntry, OrderSide, PaperConfig, PaperError,
-    account::{Origin, PaperAccount},
+    OrderSide, Quote,
+    spot::{
+        AccountEvent, CommandEntry, DEFAULT_SLIPPAGE_RATE, FeeRates, FillSource, PaperConfig,
+        SpotError,
+        account::{AccountRecord, Origin, PaperAccount},
+    },
 };
 use rust_decimal_macros::dec;
+use std::path::Path;
 
 fn config(balance: rust_decimal::Decimal) -> PaperConfig {
     PaperConfig {
         balance,
         currency: "USD".into(),
-        fee_rate: dec!(0.0026),
-        slippage_rate: dec!(0.0),
+        fees: FeeRates::DEFAULT,
+        slippage_rate: DEFAULT_SLIPPAGE_RATE,
     }
 }
 
@@ -24,33 +32,39 @@ fn entry(name: &str) -> CommandEntry {
     }
 }
 
-/// Journal-is-the-source-of-truth: a lived sequence of init, market fill,
+fn funded(path: &Path) -> PaperAccount {
+    let mut account = PaperAccount::open_at(path.to_owned(), Origin::Cli).unwrap();
+    assert!(!account.is_initialized());
+    account.fund(config(dec!(10_000))).unwrap();
+    account
+}
+
+fn events(path: &Path) -> Vec<AccountEvent> {
+    std::fs::read_to_string(path)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str::<AccountRecord>(line).unwrap().event)
+        .collect()
+}
+
+/// Journal-is-the-source-of-truth: a lived sequence of fund, market fill,
 /// limit submit, and cancel folds back — on a fresh open — into exactly the
 /// live state the commands built.
 #[test]
 fn replayed_journal_equals_the_lived_account() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("events.jsonl");
+    let mut account = funded(&path);
+    let pair = "BTCUSD".parse().unwrap();
 
-    let mut account = PaperAccount::open_at(path.clone(), Origin::Cli).unwrap();
-    assert!(!account.is_initialized());
-    account
-        .commit_if_uninitialized(
-            vec![AccountEvent::Initialized(config(dec!(10_000)))],
-            entry("init"),
-        )
-        .unwrap();
-
+    let book = Quote {
+        ask: dec!(50_000),
+        bid: dec!(49_900),
+    };
     let trade = account
         .state()
         .unwrap()
-        .decide_market_order(
-            OrderSide::Buy,
-            "BTCUSD",
-            dec!(0.1),
-            dec!(50_000),
-            dec!(49_900),
-        )
+        .decide_market_order(OrderSide::Buy, &pair, dec!(0.1), book, Utc::now())
         .unwrap();
     account
         .commit(vec![AccountEvent::OrderFilled { trade }], entry("buy"))
@@ -59,7 +73,7 @@ fn replayed_journal_equals_the_lived_account() {
     let order = account
         .state()
         .unwrap()
-        .decide_limit_order(OrderSide::Sell, "BTCUSD", dec!(0.05), dec!(60_000))
+        .decide_limit_order(OrderSide::Sell, &pair, dec!(0.05), dec!(60_000), Utc::now())
         .unwrap();
     let order_id = order.id.clone();
     account
@@ -74,15 +88,60 @@ fn replayed_journal_equals_the_lived_account() {
         )
         .unwrap();
 
-    let live = serde_json::to_value(account.state().unwrap()).unwrap();
+    let live = account.state().unwrap().clone();
     drop(account); // release the writer lock for the fresh open
 
     let reopened = PaperAccount::open_at(path, Origin::Cli).unwrap();
     let folded = reopened.state().unwrap();
-    assert_eq!(serde_json::to_value(folded).unwrap(), live);
-    assert_eq!(folded.filled_trades.len(), 1);
-    assert_eq!(folded.cancelled_orders.len(), 1);
-    assert!(folded.open_orders.is_empty());
+    assert_eq!(folded, &live);
+    assert_eq!(folded.filled_trades().len(), 1);
+    assert_eq!(folded.cancelled_orders().len(), 1);
+    assert!(folded.open_orders().is_empty());
+}
+
+/// Funding is the one first epoch; a reset and a promotion each start a new
+/// one on the record, the promotion behind its fill-source divide.
+#[test]
+fn an_account_is_funded_once_then_reset_and_promoted_on_the_record() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("events.jsonl");
+    let mut account = funded(&path);
+    let err = account.fund(config(dec!(1))).unwrap_err();
+    assert!(matches!(err, SpotError::AlreadyInitialized), "{err}");
+
+    account
+        .reset(config(dec!(5_000)), "workspace reset")
+        .unwrap();
+    assert_eq!(account.state().unwrap().starting_balance(), dec!(5_000));
+    account
+        .promote(config(dec!(2_000)), "workspace promote")
+        .unwrap();
+    assert_eq!(account.state().unwrap().balance("USD"), dec!(2_000));
+    drop(account);
+
+    let kinds: Vec<String> = events(&path)
+        .iter()
+        .map(|event| match event {
+            AccountEvent::Command(entry) => format!("command:{}", entry.name),
+            AccountEvent::FillSourceChanged { from, to } => format!("{from:?}->{to:?}"),
+            other => format!("{other:?}")
+                .split('(')
+                .next()
+                .unwrap_or_default()
+                .to_owned(),
+        })
+        .collect();
+    assert_eq!(
+        kinds,
+        [
+            "Initialized",
+            "Reset",
+            "command:workspace reset",
+            &format!("{:?}->{:?}", FillSource::Simulated, FillSource::Venue),
+            "Reset",
+            "command:workspace promote",
+        ]
+    );
 }
 
 /// A journal written by a newer build refuses the whole handle at open, as
@@ -103,7 +162,7 @@ fn newer_version_record_is_refused_as_incompatible() {
         Ok(_) => panic!("newer journal must be refused at open"),
         Err(e) => e,
     };
-    assert!(matches!(err, PaperError::Incompatible(_)), "got: {err}");
+    assert!(matches!(err, SpotError::NewerJournal { .. }), "got: {err}");
 }
 
 /// Observational audit entries land on the record but never change the fold,
@@ -112,22 +171,12 @@ fn newer_version_record_is_refused_as_incompatible() {
 fn audit_entries_round_trip_without_changing_state() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("events.jsonl");
-
-    let mut account = PaperAccount::open_at(path.clone(), Origin::Cli).unwrap();
-    account
-        .commit_if_uninitialized(
-            vec![AccountEvent::Initialized(config(dec!(500)))],
-            entry("init"),
-        )
-        .unwrap();
-    let before = serde_json::to_value(account.state().unwrap()).unwrap();
+    let mut account = funded(&path);
+    let before = account.state().unwrap().clone();
 
     account.audit(&account.stamp(vec![AccountEvent::Command(entry("status"))]));
     drop(account);
 
     let reopened = PaperAccount::open_at(path, Origin::Cli).unwrap();
-    assert_eq!(
-        serde_json::to_value(reopened.state().unwrap()).unwrap(),
-        before
-    );
+    assert_eq!(reopened.state().unwrap(), &before);
 }

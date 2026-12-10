@@ -10,7 +10,7 @@
 
 use crate::{
     cli::AppContext, commands::subscription::plan_subscriptions, errors::Result,
-    sink::stdout::StdoutSink,
+    sink::stdout::StdoutSink, stream::StreamPlan,
 };
 use kraken_contract::streamd::{Start, StreamdCommand};
 
@@ -18,17 +18,20 @@ use kraken_contract::streamd::{Start, StreamdCommand};
 /// market channel given without symbols is rejected as `validation`; an
 /// unsupported channel (`level3`) is warned about and skipped, and only if
 /// *every* requested channel was skipped — leaving nothing to stream — is that
-/// a hard error. Socket drops are retried by the engine indefinitely (paced
-/// backoff); the session ends on shutdown, a fatal sink error, or every
-/// subscription being rejected.
+/// a hard error. Socket drops are retried by the engine on a paced backoff; the
+/// session ends on shutdown, a fatal sink error, every subscription being
+/// rejected, or a spent reconnect budget.
 pub(crate) async fn execute(cmd: &StreamdCommand, ctx: &AppContext) -> Result<()> {
     let StreamdCommand::Start(Start {
         symbols,
         channels,
         options,
     }) = cmd;
-    let subs = plan_subscriptions(symbols, channels, options)?;
-    crate::stream::run(subs, None, None, StdoutSink::new(ctx.format), None, ctx).await
+    let plan = StreamPlan {
+        subscriptions: plan_subscriptions(symbols, channels, options)?,
+        ..StreamPlan::default()
+    };
+    crate::stream::run(plan, StdoutSink::new(ctx.format), ctx).await
 }
 
 #[cfg(test)]

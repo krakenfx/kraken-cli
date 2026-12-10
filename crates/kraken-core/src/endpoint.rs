@@ -7,7 +7,7 @@
 //! production host, and the client's per-endpoint overrides (used for test
 //! environments) take precedence.
 
-use strum::Display;
+use strum::{Display, EnumIter};
 
 /// Production Kraken v2 WebSocket hosts, used when no override is configured.
 const DEFAULT_PUBLIC_URL: &str = "wss://ws.kraken.com/v2";
@@ -18,7 +18,7 @@ const DEFAULT_L3_URL: &str = "wss://ws-l3.kraken.com/v2";
 /// "which socket" identity reported on lifecycle events, and decides whether an
 /// auth token is required (every endpoint except [`Endpoint::Public`] needs
 /// one).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Display)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Display, EnumIter)]
 #[strum(serialize_all = "lowercase")]
 pub enum Endpoint {
     /// Public market data — no credentials.

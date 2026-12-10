@@ -9,8 +9,8 @@ rust-version.workspace = true
 version.workspace      = true
 
 [features]
-# Derive `clap::ValueEnum` on the CLI-facing enums (SubscribableChannel, EventTrigger)
-# so a binary can accept them as arguments; off by default to keep layer 0 CLI-free.
+# Derive `clap::ValueEnum` on the CLI-facing enums so a binary can accept them as
+# arguments; off by default to keep layer 0 CLI-free.
 clap = ["dep:clap"]
 
 # Derive `JsonSchema` on the wire enums the command tree exposes, so a tool
@@ -24,10 +24,7 @@ clap         = { workspace = true, optional = true }
 rust_decimal = { workspace = true }
 schemars     = { workspace = true, optional = true }
 serde        = { workspace = true }
-# `arbitrary_precision` must stay off, here and anywhere in the workspace tree:
-# `ChannelMessage`'s flattened envelope buffers payloads through serde's `Content`
-# type, which cannot carry that feature's number representation — every WS frame
-# would fail to decode. The captured-payload round-trip tests are the tripwire.
+# No `f64` under `ChannelMessage`'s flatten: `arbitrary_precision` refuses it.
 serde_json = { workspace = true }
 serde_with = { workspace = true }
 strum      = { workspace = true }

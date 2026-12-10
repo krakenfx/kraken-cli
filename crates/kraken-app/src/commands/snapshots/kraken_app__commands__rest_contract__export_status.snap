@@ -42,9 +42,27 @@ expression: "json!({\n    \"data\": output.data, \"headers\": output.headers, \"
     }
   ],
   "headers": [
-    "Field",
-    "Value"
+    "ID",
+    "Report",
+    "Format",
+    "Status",
+    "Created"
   ],
-  "rows": [],
+  "rows": [
+    [
+      "VSKC",
+      "trades",
+      "CSV",
+      "Processed",
+      "1688669085"
+    ],
+    [
+      "TCJA",
+      "trades",
+      "CSV",
+      "Processed",
+      "1688363637"
+    ]
+  ],
   "footer": []
 }

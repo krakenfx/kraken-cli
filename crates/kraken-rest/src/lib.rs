@@ -25,5 +25,6 @@ mod transport;
 
 pub use auth::Auth;
 pub use error::RestError;
-pub use primitives::{Asset, CommaList, Id, KeyedRows, Pair, UnixTime};
+pub use kraken_types::{Pair, time::UnixTime};
+pub use primitives::{Asset, CommaList, Id, KeyedRows};
 pub use transport::{ClientOptions, Delivery, Identity, Tls, Transport};

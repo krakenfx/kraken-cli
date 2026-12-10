@@ -18,16 +18,17 @@ record-duckdb = ["kraken-app/record-duckdb"]
 chrono = { workspace = true }
 clap   = { workspace = true }
 # A front-end depends on the engine; the engine never depends on a front-end.
-kraken-app       = { workspace = true }
-kraken-contract  = { workspace = true }
-kraken-workspace = { workspace = true }
-rmcp             = { workspace = true }
-schemars         = { workspace = true }
-serde            = { workspace = true }
-serde_json       = { workspace = true }
-thiserror        = { workspace = true }
-tokio            = { workspace = true, features = ["rt-multi-thread", "sync"] }
-tracing          = { workspace = true }
+kraken-app         = { workspace = true }
+kraken-attribution = { workspace = true }
+kraken-contract    = { workspace = true }
+kraken-workspace   = { workspace = true }
+rmcp               = { workspace = true }
+schemars           = { workspace = true }
+serde              = { workspace = true }
+serde_json         = { workspace = true }
+thiserror          = { workspace = true }
+tokio              = { workspace = true, features = ["rt-multi-thread", "sync"] }
+tracing            = { workspace = true }
 
 [dev-dependencies]
 insta = { workspace = true }

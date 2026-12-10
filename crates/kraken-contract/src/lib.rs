@@ -25,6 +25,7 @@ pub mod funding;
 pub mod futures;
 pub mod futures_paper;
 pub mod futures_ws;
+pub mod json_input;
 pub mod lab;
 pub mod market;
 pub mod order;

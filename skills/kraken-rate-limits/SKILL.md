@@ -3,6 +3,7 @@ name: kraken-rate-limits
 version: 2.0.0
 description: "Understand Kraken API rate limits and adapt agent behavior when limits are hit."
 metadata:
+  kraken_cli_version: "0.6.0"
   openclaw:
     category: "finance"
   requires:
@@ -10,6 +11,8 @@ metadata:
 ---
 
 # kraken-rate-limits
+
+Once per session for each distinct `metadata.kraken_cli_version`, pass this skill's stamp to `kraken whats-new --skill-cli-version <version>` or to `kraken_whats_new` as `skill_cli_version`. If the option is unavailable, compare the stamp with `kraken --version` or MCP `serverInfo.version`.
 
 Use this skill for:
 - understanding Kraken's rate limit systems (Spot REST, trading engine, Futures)
@@ -30,7 +33,7 @@ The CLI does not pre-throttle or retry rate-limited requests. The Kraken API ser
 }
 ```
 
-Read the `suggestion` field to understand what limit was hit and how to adapt.
+A Spot write over REST or WebSocket can return `rate_limit` or `auth` with `verify_first: true`. For a rate limit, `retryable` is then false and `suggestion` asks you to check the original write. For an order placement, check both `open-orders` and `closed-orders` with the original `--cl-ord-id` before retrying (Duplicate Order Prevention in `kraken-error-recovery`).
 
 ## Kraken's Rate Limit Systems
 
@@ -45,6 +48,8 @@ Counter-decay model. Each call adds to a counter; the counter decays over time.
 | Pro | 20 | 1.0/s |
 
 Most calls cost 1 point. Ledgers, trade history, and query-ledgers cost 2. AddOrder and CancelOrder are excluded from this counter (they use the trading engine limiter instead).
+
+`kraken fees paid` budgets 15 points per receipt. Each `TradesHistory` or `Ledgers` page costs 2 points, and each `QueryOrders` or `QueryTrades` batch costs 1. An order lookup fits at most three separate fill windows. Extra pages, including separate currency and tokenized-asset ledger reads for xStocks, can reduce that limit. A time range can exceed its budget as later pages reveal more linked debits. If a receipt exceeds its budget, wait for the counter to decay. Split filled orders across receipts. For a single filled order, request shorter time ranges, using the indexed fill span when available. Other activity on the same key and transport retries can trigger a venue rate limit sooner.
 
 Docs: https://docs.kraken.com/api/docs/guides/spot-rest-ratelimits/
 
@@ -87,7 +92,7 @@ Batch orders cost less per-order on both Spot and Futures. Up to 15 orders per b
 
 ### Read the suggestion field
 
-When a rate limit error is returned, the `suggestion` field contains the specific limit that was hit and concrete advice. Parse it and adapt:
+On a rate-limited read, `suggestion` explains how to adapt:
 
 ```bash
 RESULT=$(kraken balance -o json 2>/dev/null)

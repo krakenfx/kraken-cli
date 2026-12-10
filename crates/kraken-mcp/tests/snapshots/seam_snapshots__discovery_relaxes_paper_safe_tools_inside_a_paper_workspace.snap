@@ -1,22 +1,18 @@
 ---
 source: crates/kraken-mcp/tests/seam_snapshots.rs
-expression: "pinned_definitions(&registry(false, GateMode::Paper))"
+expression: "json_text(pinned_definitions(&registry(false, GateMode::Paper)))"
 ---
 [
   {
     "name": "kraken_order_buy",
     "title": "kraken order buy",
-    "description": "Place a buy order.\n\nRouted by workspace mode: fills on the paper journal inside a paper workspace, trades the real account otherwise. Inside a live workspace, an order spending beyond what the allocation ledger holds free of resting orders is refused before the venue (a validation envelope); the order that pays the allocated asset back in is never refused.",
+    "description": "Place a buy order.\n\nRouted by workspace mode: fills on the paper journal inside a paper workspace, trades the real account otherwise. Inside a live workspace, an order spending beyond what the allocation ledger holds free of resting orders is refused before the venue (a validation envelope), the order that pays the allocated asset back in included; an over-allocated or unverified allocation never refuses that one. Required shape: give exactly one of `volume`, `spend`.",
     "inputSchema": {
       "type": "object",
       "properties": {
         "pair": {
           "type": "string",
           "description": "Trading pair (e.g. XBTUSD)."
-        },
-        "volume": {
-          "type": "string",
-          "description": "Order volume."
         },
         "type": {
           "type": "string",
@@ -25,14 +21,17 @@ expression: "pinned_definitions(&registry(false, GateMode::Paper))"
         },
         "price": {
           "type": "string",
-          "description": "Price (required for non-market orders)."
+          "pattern": "^([0-9]+(\\.[0-9]+)?|[+-][0-9]+(\\.[0-9]+)?%?)$",
+          "description": "Price (required for non-market orders): absolute (50000), or relative to the last trade as +10/-10 or +1.5%/-2%. A trailing stop takes only an offset written with +: its distance from the market price."
         },
         "price2": {
           "type": "string",
-          "description": "Limit price for stop-loss-limit, take-profit-limit, and trailing-stop-limit orders."
+          "pattern": "^([0-9]+(\\.[0-9]+)?|[+-][0-9]+(\\.[0-9]+)?%?)$",
+          "description": "Limit price for stop-loss-limit, take-profit-limit, and trailing-stop-limit orders, in --price's forms."
         },
         "displayvol": {
           "type": "string",
+          "pattern": "^[0-9]+(\\.[0-9]+)?$",
           "description": "Display volume for iceberg orders (visible portion in the order book)."
         },
         "trigger": {
@@ -40,7 +39,10 @@ expression: "pinned_definitions(&registry(false, GateMode::Paper))"
           "description": "Price signal for triggered orders (last or index). Applies to stop-loss, stop-loss-limit, take-profit, take-profit-limit, trailing-stop, trailing-stop-limit."
         },
         "leverage": {
-          "type": "string",
+          "type": "integer",
+          "format": "uint8",
+          "minimum": 0,
+          "maximum": 255,
           "description": "Leverage."
         },
         "reduce_only": {
@@ -79,15 +81,17 @@ expression: "pinned_definitions(&registry(false, GateMode::Paper))"
         },
         "close_ordertype": {
           "type": "string",
-          "description": "Conditional close order type (limit, stop-loss, take-profit, stop-loss-limit, take-profit-limit)."
+          "description": "Conditional close order type (limit, stop-loss, take-profit, stop-loss-limit, take-profit-limit, trailing-stop, trailing-stop-limit)."
         },
         "close_price": {
           "type": "string",
-          "description": "Conditional close order price."
+          "pattern": "^([0-9]+(\\.[0-9]+)?|[+-][0-9]+(\\.[0-9]+)?%?)$",
+          "description": "Conditional close order price, in --price's forms."
         },
         "close_price2": {
           "type": "string",
-          "description": "Conditional close order secondary price."
+          "pattern": "^([0-9]+(\\.[0-9]+)?|[+-][0-9]+(\\.[0-9]+)?%?)$",
+          "description": "Conditional close order secondary price, in --price's forms."
         },
         "deadline": {
           "type": "string",
@@ -100,21 +104,96 @@ expression: "pinned_definitions(&registry(false, GateMode::Paper))"
         },
         "asset_class": {
           "type": "string",
+          "enum": [
+            "currency",
+            "tokenized_asset",
+            "forex"
+          ],
           "description": "Asset class (required for non-crypto pairs, e.g. tokenized_asset for xstocks)."
         },
         "reason": {
           "type": "string",
           "description": "Rationale to record in the decision log: the active session's when one is recording, else the workspace's, or the real account's outside one."
+        },
+        "volume": {
+          "type": "string",
+          "pattern": "^[0-9]+(\\.[0-9]+)?$",
+          "description": "Order volume in the base asset."
+        },
+        "spend": {
+          "type": "string",
+          "pattern": "^([0-9]*[1-9][0-9]*(\\.[0-9]+)?|[0-9]+\\.[0-9]*[1-9][0-9]*)$",
+          "description": "Total quote-currency budget including the fee. Live sizing requires Query Funds, including for validation. A limit buy defaults to the ask unless post-only, which requires a price. The limit budget covers rounding on each fill and can leave funds unused. A market price can move."
         }
       },
       "required": [
-        "pair",
-        "volume"
+        "pair"
       ],
       "additionalProperties": false
     },
+    "outputSchema": {
+      "type": "object",
+      "properties": {
+        "mode": {
+          "type": "string"
+        },
+        "status": {
+          "type": "string"
+        },
+        "pair": {
+          "type": "string"
+        },
+        "side": {
+          "type": "string",
+          "enum": [
+            "buy",
+            "sell"
+          ],
+          "description": "Order side. Shared by order requests and the `trade` channel."
+        },
+        "type": {
+          "type": "string",
+          "enum": [
+            "limit",
+            "market",
+            "iceberg",
+            "stop-loss",
+            "stop-loss-limit",
+            "take-profit",
+            "take-profit-limit",
+            "trailing-stop",
+            "trailing-stop-limit",
+            "settle-position"
+          ],
+          "description": "Order type — the ten execution models the `add_order` schema accepts (<https://docs.kraken.com/api/docs/websocket-v2/add_order>). Also decodes the `trade` channel's taker `ord_type`, where only `limit`/`market` occur."
+        },
+        "volume": {
+          "type": "string",
+          "description": "Base volume as a decimal string."
+        },
+        "order_id": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "An order ID in its own backend. Live Spot uses transaction IDs such as `OBE25Z-GZRP2-6YWYZI`, Futures uses UUIDs, and simulators use IDs such as `PAPER-00001` and `FP-00001`. Workspaces mirror live exchange IDs."
+        }
+      },
+      "required": [
+        "mode",
+        "status",
+        "pair",
+        "side",
+        "type",
+        "volume"
+      ],
+      "description": "The common Spot receipt in live, workspace and validation modes.",
+      "title": "SpotPlacement"
+    },
     "annotations": {
-      "readOnlyHint": false
+      "readOnlyHint": false,
+      "destructiveHint": false,
+      "idempotentHint": false
     }
   },
   {
@@ -134,7 +213,7 @@ expression: "pinned_definitions(&registry(false, GateMode::Paper))"
         },
         "all": {
           "type": "boolean",
-          "description": "Every tradable pair (currency + tokenized_asset; forex pairs are not enumerable upstream and need explicit pairs).",
+          "description": "Every tradable pair (currency + tokenized_asset; forex pairs are not enumerable upstream and need explicit pairs). A key ending in `:BTNL` is a Bitnomial market with its own order book, priced apart from the pair without the suffix; `pairs --execution-venue bitnomial_exchange` lists them under display names (`BTC/USD:BTNL`).",
           "default": false
         },
         "asset_class": {
@@ -170,6 +249,7 @@ expression: "pinned_definitions(&registry(false, GateMode::Paper))"
         },
         "amount": {
           "type": "string",
+          "pattern": "^[0-9]+(\\.[0-9]+)?$",
           "description": "Amount to withdraw."
         },
         "asset_class": {
@@ -187,6 +267,7 @@ expression: "pinned_definitions(&registry(false, GateMode::Paper))"
         },
         "max_fee": {
           "type": "string",
+          "pattern": "^[0-9]+(\\.[0-9]+)?$",
           "description": "Max fee — fails if processed fee exceeds this."
         },
         "rebase_multiplier": {
@@ -199,7 +280,7 @@ expression: "pinned_definitions(&registry(false, GateMode::Paper))"
         },
         "acknowledged": {
           "type": "boolean",
-          "description": "Set to true to state that you intend this operation. It is not the confirmation: where the client can reach the user, the user is asked and their answer decides."
+          "description": "Set to true to state that you intend this operation. It is not the confirmation: where the client can reach the user, the user is asked and their answer decides. Without an approval prompt, show the user the exact call and its arguments, and send \"acknowledged\": true only after they approve it."
         }
       },
       "required": [

@@ -1,6 +1,7 @@
 //! `kraken auth`.
 
 use clap::Subcommand;
+use secrecy::SecretString;
 
 /// The `auth` family: the stored API credentials this CLI signs with.
 #[derive(Debug, Subcommand, serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
@@ -30,7 +31,9 @@ pub enum AuthCommand {
     /// A flag or an env var still overrides the active key. Without an
     /// argument, a prompt asks which key to use.
     Switch(Switch),
-    /// Test authentication by calling the Balance endpoint.
+    /// Test authentication by calling the Balance endpoint, and the Futures
+    /// accounts endpoint when a Futures key is set in the environment or the
+    /// config file.
     Test(Test),
     /// Delete stored credentials.
     Reset(Reset),
@@ -44,20 +47,20 @@ pub struct Set {
     /// Kraken API key.
     #[arg(long)]
     #[serde(skip)]
-    pub api_key: String,
+    pub api_key: SecretString,
     /// Kraken API secret (prefer global --api-secret-stdin for security).
     #[arg(long)]
     #[serde(skip)]
-    pub api_secret: Option<String>,
+    pub api_secret: Option<SecretString>,
     /// Kraken Futures API key (optional).
     #[arg(long)]
     #[serde(skip)]
-    pub futures_api_key: Option<String>,
+    pub futures_api_key: Option<SecretString>,
     /// Kraken Futures API secret (prefer --futures-api-secret-stdin for
     /// security).
     #[arg(long, requires = "futures_api_key", conflicts_with_all = ["futures_api_secret_stdin", "futures_api_secret_file"])]
     #[serde(skip)]
-    pub futures_api_secret: Option<String>,
+    pub futures_api_secret: Option<SecretString>,
     /// Read Futures API secret from stdin (mutually exclusive with
     /// --futures-api-secret and --futures-api-secret-file).
     #[arg(long, requires = "futures_api_key", conflicts_with_all = ["futures_api_secret", "futures_api_secret_file"])]
@@ -128,7 +131,7 @@ crate::tools! {
     fn auth in ["auth"] of AuthCommand {
         Login  as "login"  => Auth, Dangerous, None, Interactive
             example "kraken auth login";
-        Set    as "set"    => Auth, Local,     None, Interactive
+        Set    as "set"    => Auth, Dangerous, None, Withheld
             example "kraken auth set --api-key <KEY> --api-secret-stdin";
         Show   as "show"   => Auth, ReadOnly,  None, Tool
             example "kraken auth show";

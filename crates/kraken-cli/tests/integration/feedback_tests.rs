@@ -1,11 +1,11 @@
 //! `kraken feedback` integration: upload to a mock ingest endpoint under an
 //! isolated config home.
 
-use super::common::kraken_in;
+use super::common::{kraken_in, kraken_mcp_in};
 use predicates::prelude::*;
 use wiremock::{
     Mock, MockServer, ResponseTemplate,
-    matchers::{method, path},
+    matchers::{body_partial_json, header, method, path},
 };
 
 #[tokio::test]
@@ -87,6 +87,91 @@ async fn feedback_input_file_uploads() {
         .success()
         .stdout(predicate::str::contains(r#""status":"submitted""#))
         .stdout(predicate::str::contains(r#""type":"friction""#));
+}
+
+/// The ingest reads only the JSON content type; the identity headers are the
+/// ones every Kraken request carries, and agree with the payload.
+#[tokio::test]
+async fn a_feedback_upload_names_the_client_like_every_request() {
+    const INSTANCE: &str = "11111111-1111-4111-8111-111111111111";
+    let version = env!("CARGO_PKG_VERSION");
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/v1/feedback"))
+        .and(header("content-type", "application/json"))
+        .and(header(
+            "user-agent",
+            format!("kraken-cli/{version} (claude)"),
+        ))
+        .and(header("x-kraken-client", "kraken-cli"))
+        .and(header("x-kraken-client-version", version))
+        .and(header("x-kraken-agent-client", "claude"))
+        .and(header("x-kraken-instance-id", INSTANCE))
+        .and(body_partial_json(serde_json::json!({
+            "instance_id": INSTANCE,
+            "agent_client": "claude",
+            "cli_version": version,
+        })))
+        .respond_with(ResponseTemplate::new(202))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let home = tempfile::tempdir().unwrap();
+    kraken_in(&home)
+        .env(
+            "KRAKEN_FEEDBACK_ENDPOINT",
+            format!("{}/v1/feedback", server.uri()),
+        )
+        .env("KRAKEN_DANGER_ALLOW_ANY_URL_HOST", "1")
+        .env("KRAKEN_AGENT_CLIENT", "claude")
+        .env("KRAKEN_INSTANCE_ID", INSTANCE)
+        .args(["feedback", "bug", "--input-string", "headers", "-o", "json"])
+        .assert()
+        .success();
+}
+
+/// Over MCP the model chooses the arguments, so a path would let it upload any
+/// file the user can read without the user ever seeing it.
+#[tokio::test]
+async fn an_mcp_feedback_call_cannot_upload_a_local_file() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(202))
+        .expect(0)
+        .mount(&server)
+        .await;
+
+    let home = tempfile::tempdir().unwrap();
+    let secret = home.path().join("config.toml");
+    std::fs::write(&secret, "api_secret = \"must-not-leave\"").unwrap();
+    let call = serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "tools/call",
+        "params": {
+            "name": "kraken_feedback",
+            "arguments": {"feedback_type": "bug", "input_file": secret},
+            "_meta": {
+                "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+                "io.modelcontextprotocol/clientCapabilities": {},
+            },
+        },
+    });
+    let output = kraken_mcp_in(&home)
+        .env(
+            "KRAKEN_FEEDBACK_ENDPOINT",
+            format!("{}/v1/feedback", server.uri()),
+        )
+        .env("KRAKEN_DANGER_ALLOW_ANY_URL_HOST", "1")
+        .args(["-s", "feedback"])
+        .write_stdin(format!("{call}\n"))
+        .output()
+        .unwrap();
+
+    let reply: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    let refusal = reply["error"]["message"].as_str().unwrap_or_default();
+    assert!(refusal.contains("`input_file`"), "{reply}");
 }
 
 #[tokio::test]

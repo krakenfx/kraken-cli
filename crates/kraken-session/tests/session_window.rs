@@ -7,8 +7,11 @@
 
 use chrono::{DateTime, TimeZone, Utc};
 use kraken_paper::{
-    AccountEvent, CommandEntry, OrderSide, PaperConfig, PaperState,
-    account::{Origin, PaperAccount},
+    OrderSide,
+    spot::{
+        AccountEvent, CommandEntry, PaperConfig, PaperState, Quotes,
+        account::{Origin, PaperAccount},
+    },
 };
 use kraken_session::{
     manifest::{PaperRef, SessionManifest, SessionWindow},
@@ -30,8 +33,8 @@ fn config(balance: Decimal) -> PaperConfig {
     PaperConfig {
         balance,
         currency: "USD".to_string(),
-        fee_rate: dec!(0.0026),
-        slippage_rate: Decimal::ZERO,
+        fees: kraken_paper::spot::FeeRates::DEFAULT,
+        slippage_rate: kraken_paper::Rate::try_from(Decimal::ZERO).unwrap(),
     }
 }
 
@@ -49,7 +52,16 @@ fn fill(account: &mut PaperAccount, at: DateTime<Utc>, volume: Decimal) {
         .state()
         .unwrap()
         .clone()
-        .decide_market_order(OrderSide::Buy, "BTCUSD", volume, dec!(100.0), dec!(99.0))
+        .decide_market_order(
+            OrderSide::Buy,
+            &"BTCUSD".parse().unwrap(),
+            volume,
+            kraken_paper::Quote {
+                ask: dec!(100.0),
+                bid: dec!(99.0),
+            },
+            chrono::Utc::now(),
+        )
         .unwrap();
     let records = account.stamp_at(vec![AccountEvent::OrderFilled { trade }], at);
     account.append(&records).unwrap();
@@ -130,14 +142,20 @@ fn windowed_fold_equals_prefix_fold() {
     let (scope, opening) = seeded_scope();
     let timeline = read_window(tracks(scope.path(), "s1", t(2))).unwrap();
 
-    let events = account_events(&timeline);
-    let AccountEvent::Attached(snapshot) = events[0] else {
+    let EventPayload::Account(record) = &timeline.events[0].payload else {
+        panic!("window must open with an account record");
+    };
+    let AccountEvent::Attached(snapshot) = &record.event else {
         panic!(
-            "window opens with the synthesized epoch, got {:?}",
-            events[0]
+            "window must open with the synthesized epoch, got {:?}",
+            record.event
         );
     };
-    for (asset, amount) in &opening.balances {
+    assert_eq!(
+        record.v, 2,
+        "the opening snapshot is readable by v2 clients"
+    );
+    for (asset, amount) in opening.balances() {
         assert_eq!(
             snapshot.balances.get(asset),
             Some(amount),
@@ -150,6 +168,40 @@ fn windowed_fold_equals_prefix_fold() {
         .expect("the window opener carries an anchor");
     assert_eq!(anchor.equity, dec!(9_950), "anchor from session.json");
     assert_eq!(anchor.currency, "USD");
+}
+
+/// Regression: a session an earlier build recorded on an `XDG` workspace
+/// anchored at `XDG` while its opening balances read as `DOGE`, so its cash
+/// valued as unmarked.
+#[test]
+fn a_window_recorded_under_an_old_code_values_its_cash_under_todays() {
+    let scope = tempfile::tempdir().unwrap();
+    let journal = scope.path().join("journal.jsonl");
+    let mut account = PaperAccount::open_at(journal.clone(), Origin::Cli).unwrap();
+    let funded = PaperConfig {
+        currency: "XDG".to_string(),
+        ..config(dec!(1_000))
+    };
+    let records = account.stamp_at(vec![AccountEvent::Initialized(funded)], t(0));
+    account.append(&records).unwrap();
+    let records = account.stamp_at(
+        vec![AccountEvent::Command(marker(START_MARKER, "s1"))],
+        t(1),
+    );
+    account.append(&records).unwrap();
+    drop(account);
+    let mut stored = serde_json::to_value(run_manifest(scope.path(), "s1", t(1))).unwrap();
+    stored["paper"]["currency"] = "XDG".into();
+    let manifest: SessionManifest = serde_json::from_value(stored).unwrap();
+
+    let mut state = PaperState::default();
+    for event in read_account_window(&journal, &manifest).unwrap() {
+        if let EventPayload::Account(record) = &event.payload {
+            state.apply(&record.event);
+        }
+    }
+    assert_eq!(state.starting_currency(), "DOGE");
+    assert!(state.valuation(&Quotes::new()).is_complete());
 }
 
 #[test]
@@ -167,11 +219,11 @@ fn read_account_window_folds_the_window_without_a_tape() {
     let mut state = PaperState::default();
     for event in &events {
         if let EventPayload::Account(record) = &event.payload {
-            state.apply(record.ts, &record.event);
+            state.apply(&record.event);
         }
     }
     assert_eq!(
-        state.filled_trades.len(),
+        state.filled_trades().len(),
         2,
         "the account window folds its own two fills, not the account's four"
     );
@@ -212,15 +264,15 @@ fn synthesized_epoch_is_the_final_epoch_and_anchors_the_fold() {
     let mut state = PaperState::default();
     for event in &timeline.events[start..] {
         if let EventPayload::Account(record) = &event.payload {
-            state.apply(record.ts, &record.event);
+            state.apply(&record.event);
         }
     }
     assert_eq!(
-        state.starting_balance,
+        state.starting_balance(),
         dec!(9_950),
         "the windowed fold anchors on the frozen opening equity"
     );
-    assert_eq!(state.filled_trades.len(), 2);
+    assert_eq!(state.filled_trades().len(), 2);
 }
 
 #[test]
@@ -362,7 +414,7 @@ mod proptests {
                 t(20),
             );
             account.append(&records).unwrap();
-            let expected = account.state().unwrap().balances.clone();
+            let expected = account.state().unwrap().balances().clone();
             drop(account);
 
             let timeline = read_window(tracks(scope.path(), "s1", t(20))).unwrap();

@@ -6,7 +6,7 @@
 use crate::decision::Decision;
 use chrono::{DateTime, Utc};
 use kraken_core::ChannelMessage;
-use kraken_paper::{AccountEvent, account::AccountRecord};
+use kraken_paper::spot::{AccountEvent, account::AccountRecord};
 use kraken_recording::MarketEvent;
 use serde::Serialize;
 
@@ -130,10 +130,7 @@ impl From<MarketEvent> for TimelineEvent {
 mod tests {
     use super::*;
     use crate::decision::DecisionKind;
-    use kraken_paper::{
-        PaperConfig,
-        account::{Origin, RECORD_VERSION},
-    };
+    use kraken_paper::spot::{PaperConfig, account::Origin};
     use kraken_recording::parse_instant;
     use rust_decimal_macros::dec;
 
@@ -155,17 +152,16 @@ mod tests {
         TimelineEvent::account(
             parse_instant(ts).unwrap(),
             0,
-            AccountRecord {
-                v: RECORD_VERSION,
-                ts: ts.parse().unwrap(),
-                origin: Origin::Cli,
-                event: AccountEvent::Initialized(PaperConfig {
+            AccountRecord::new(
+                ts.parse().unwrap(),
+                Origin::Cli,
+                AccountEvent::Initialized(PaperConfig {
                     balance: dec!(10_000.0),
                     currency: "USD".to_string(),
-                    fee_rate: dec!(0.0026),
-                    slippage_rate: dec!(0.0),
+                    fees: kraken_paper::spot::FeeRates::DEFAULT,
+                    slippage_rate: kraken_paper::Rate::try_from(dec!(0.0)).unwrap(),
                 }),
-            },
+            ),
         )
     }
 

@@ -6,8 +6,9 @@ use crate::RestError;
 use serde::Serialize;
 use serde_json::Value;
 
-/// Requests are flat structs of scalars; a nested value (a batch) is sent as
-/// its JSON text.
+/// Requests are flat structs of scalars. A list repeats its key once per item
+/// (`orderIds=a&orderIds=b`), as Kraken reads an array parameter; any other
+/// nested value is sent as its JSON text.
 pub(super) fn encode(request: &impl Serialize) -> Result<String, RestError> {
     let fields = match serde_json::to_value(request) {
         Ok(Value::Object(fields)) => fields,
@@ -25,15 +26,26 @@ pub(super) fn encode(request: &impl Serialize) -> Result<String, RestError> {
     };
     let mut form = url::form_urlencoded::Serializer::new(String::new());
     for (key, value) in fields {
-        let text = match value {
-            Value::Null => continue,
-            Value::String(text) => text,
-            nested @ (Value::Array(_) | Value::Object(_)) => nested.to_string(),
-            scalar @ (Value::Bool(_) | Value::Number(_)) => scalar.to_string(),
-        };
-        form.append_pair(&key, &text);
+        match value {
+            Value::Array(items) => {
+                for item in items {
+                    form.append_pair(&key, &text(item));
+                }
+            }
+            Value::Null => {}
+            value @ (Value::String(_) | Value::Bool(_) | Value::Number(_) | Value::Object(_)) => {
+                form.append_pair(&key, &text(value));
+            }
+        }
     }
     Ok(form.finish())
+}
+
+fn text(value: Value) -> String {
+    match value {
+        Value::String(text) => text,
+        other => other.to_string(),
+    }
 }
 
 #[cfg(test)]

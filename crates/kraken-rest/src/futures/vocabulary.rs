@@ -2,15 +2,11 @@
 //! description. The long status and error enums list the description's values
 //! verbatim; a token outside them fails the decode.
 
+pub use crate::decimal::Number;
 use kraken_core::OrderSide;
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 use serde_with::skip_serializing_none;
-
-/// A Futures number, published as Kraken sent it: integer or float.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(transparent)]
-pub struct Number(#[serde(with = "crate::decimal::json")] pub Decimal);
 
 /// An order as the matching engine reports it in an event.
 #[skip_serializing_none]
@@ -24,11 +20,11 @@ pub struct EngineOrder {
     pub kind: EngineOrderType,
     pub symbol: String,
     pub side: OrderSide,
-    #[serde(with = "crate::decimal::json")]
+    #[serde(with = "crate::decimal::number")]
     pub quantity: Decimal,
-    #[serde(with = "crate::decimal::json")]
+    #[serde(with = "crate::decimal::number")]
     pub filled: Decimal,
-    #[serde(with = "crate::decimal::json")]
+    #[serde(with = "crate::decimal::number")]
     pub limit_price: Decimal,
     pub reduce_only: bool,
     pub timestamp: String,
@@ -36,7 +32,9 @@ pub struct EngineOrder {
     pub algo_id: Option<String>,
 }
 
-/// A trigger (stop) order as the engine reports it in an event.
+/// A trigger (stop) order as the engine reports it in an event. An edit, and
+/// the refusal of one, also carry the offset, trailing and pending fields that
+/// a placement or cancel omits.
 #[skip_serializing_none]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -49,22 +47,41 @@ pub struct EngineTrigger {
     pub symbol: String,
     pub side: OrderSide,
     #[serialize_always]
-    #[serde(default, with = "crate::decimal::json::option")]
+    #[serde(default, with = "crate::decimal::number::option")]
     pub quantity: Option<Decimal>,
     #[serialize_always]
-    #[serde(default, with = "crate::decimal::json::option")]
+    #[serde(default, with = "crate::decimal::number::option")]
     pub limit_price: Option<Decimal>,
+    // Absent on a placement, `null` on an edit of a trigger without an offset.
+    #[serde(default, with = "serde_with::rust::double_option")]
+    pub limit_price_offset_value: Option<Option<Number>>,
+    #[serde(default, with = "serde_with::rust::double_option")]
+    pub limit_price_offset_unit: Option<Option<EngineOffsetUnit>>,
     #[serialize_always]
-    #[serde(default, with = "crate::decimal::json::option")]
+    #[serde(default, with = "crate::decimal::number::option")]
     pub trigger_price: Option<Decimal>,
     #[serialize_always]
     pub trigger_side: Option<TriggerSide>,
     #[serialize_always]
     pub trigger_signal: Option<EngineTriggerSignal>,
+    /// Kraken sends it as a decimal string.
+    #[serde(default, with = "crate::decimal::string::option")]
+    pub trailing_stop_max_deviation: Option<Decimal>,
+    pub trailing_stop_deviation_unit: Option<EngineOffsetUnit>,
     pub reduce_only: bool,
     pub timestamp: String,
     pub last_update_timestamp: String,
     pub start_time: Option<String>,
+    pub is_pending: Option<bool>,
+}
+
+/// The order an edit reports before and after: a trigger edits in its own
+/// shape, keyed by `uid` rather than `orderId`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum EditedOrder {
+    Order(EngineOrder),
+    Trigger(EngineTrigger),
 }
 
 /// One thing that happened to an order while the engine handled a request.
@@ -83,13 +100,13 @@ pub struct OrderEvent {
     pub order: Option<Option<EngineOrder>>,
     #[serde(default, with = "serde_with::rust::double_option")]
     pub order_trigger: Option<Option<EngineTrigger>>,
-    pub old: Option<EngineOrder>,
-    pub new: Option<EngineOrder>,
+    pub old: Option<EditedOrder>,
+    pub new: Option<EditedOrder>,
     pub reason: Option<OrderError>,
     pub execution_id: Option<String>,
-    #[serde(default, with = "crate::decimal::json::option")]
+    #[serde(default, with = "crate::decimal::number::option")]
     pub price: Option<Decimal>,
-    #[serde(default, with = "crate::decimal::json::option")]
+    #[serde(default, with = "crate::decimal::number::option")]
     pub amount: Option<Decimal>,
     #[serde(default, with = "serde_with::rust::double_option")]
     pub order_prior_edit: Option<Option<EngineOrder>>,
@@ -140,25 +157,34 @@ pub enum EngineTriggerSignal {
     SpotPrice,
 }
 
+/// What a trigger's offset or trailing deviation is measured in. The engine
+/// spells it lowercase, unlike the request's `PERCENT`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EngineOffsetUnit {
+    Percent,
+    QuoteCurrency,
+}
+
 /// Option sensitivities.
 #[skip_serializing_none]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Greeks {
-    #[serde(with = "crate::decimal::json")]
+    #[serde(with = "crate::decimal::number")]
     pub iv: Decimal,
-    #[serde(with = "crate::decimal::json")]
+    #[serde(with = "crate::decimal::number")]
     pub delta: Decimal,
     #[serialize_always]
-    #[serde(default, with = "crate::decimal::json::option")]
+    #[serde(default, with = "crate::decimal::number::option")]
     pub gamma: Option<Decimal>,
     #[serialize_always]
-    #[serde(default, with = "crate::decimal::json::option")]
+    #[serde(default, with = "crate::decimal::number::option")]
     pub vega: Option<Decimal>,
     #[serialize_always]
-    #[serde(default, with = "crate::decimal::json::option")]
+    #[serde(default, with = "crate::decimal::number::option")]
     pub theta: Option<Decimal>,
     #[serialize_always]
-    #[serde(default, with = "crate::decimal::json::option")]
+    #[serde(default, with = "crate::decimal::number::option")]
     pub rho: Option<Decimal>,
 }
 
@@ -169,11 +195,11 @@ pub struct Greeks {
 pub struct MarginLevel {
     #[serde(default)]
     pub contracts: Option<i64>,
-    #[serde(default, with = "crate::decimal::json::option")]
+    #[serde(default, with = "crate::decimal::number::option")]
     pub num_non_contract_units: Option<Decimal>,
-    #[serde(with = "crate::decimal::json")]
+    #[serde(with = "crate::decimal::number")]
     pub initial_margin: Decimal,
-    #[serde(with = "crate::decimal::json")]
+    #[serde(with = "crate::decimal::number")]
     pub maintenance_margin: Decimal,
 }
 
@@ -246,6 +272,55 @@ pub enum OrderPlacementStatus {
     InvalidDomainConfiguration,
     #[serde(rename = "editAlreadyHeld")]
     EditAlreadyHeld,
+    #[serde(rename = "makerProtectionOrderLimitExceeded")]
+    MakerProtectionOrderLimitExceeded,
+    #[serde(rename = "marketIsCancelOnly")]
+    MarketIsCancelOnly,
+}
+
+impl OrderPlacementStatus {
+    /// Kraken answers `"result": "success"` to an order it did not take; only
+    /// the status says so.
+    #[must_use]
+    pub fn is_refused(self) -> bool {
+        match self {
+            Self::Placed
+            | Self::PartiallyFilled
+            | Self::Filled
+            | Self::Cancelled
+            | Self::Edited => false,
+            Self::MarketSuspended
+            | Self::MarketInactive
+            | Self::InvalidPrice
+            | Self::InvalidSize
+            | Self::TooManySmallOrders
+            | Self::InsufficientAvailableFunds
+            | Self::WouldCauseLiquidation
+            | Self::ClientOrderIdAlreadyExist
+            | Self::ClientOrderIdTooBig
+            | Self::MaxPositionViolation
+            | Self::OutsidePriceCollar
+            | Self::WouldIncreasePriceDislocation
+            | Self::NotFound
+            | Self::OrderForEditNotAStop
+            | Self::OrderForEditNotFound
+            | Self::PostWouldExecute
+            | Self::IocWouldNotExecute
+            | Self::SelfFill
+            | Self::WouldNotReducePosition
+            | Self::MarketIsPostOnly
+            | Self::TooManyOrders
+            | Self::FixedLeverageTooHigh
+            | Self::ClientOrderIdInvalid
+            | Self::CannotEditTriggerPriceOfTrailingStop
+            | Self::CannotEditLimitPriceOfTrailingStop
+            | Self::WouldProcessAfterSpecifiedTime
+            | Self::InvalidDomainConfiguration
+            | Self::EditAlreadyHeld
+            | Self::MakerProtectionOrderLimitExceeded
+            | Self::MarketIsCancelOnly => true,
+        }
+    }
 }
 
 /// What happened to an edit.
@@ -279,6 +354,42 @@ pub enum EditStatus {
     OrderForEditNotAStop,
     #[serde(rename = "editAlreadyHeld")]
     EditAlreadyHeld,
+    #[serde(rename = "makerProtectionOrderLimitExceeded")]
+    MakerProtectionOrderLimitExceeded,
+    #[serde(rename = "marketIsCancelOnly")]
+    MarketIsCancelOnly,
+    // Missing from the description's edit list; the shared send list has them
+    // and Kraken answers an edit of a trailing stop with them.
+    #[serde(rename = "cannotEditTriggerPriceOfTrailingStop")]
+    CannotEditTriggerPriceOfTrailingStop,
+    #[serde(rename = "cannotEditLimitPriceOfTrailingStop")]
+    CannotEditLimitPriceOfTrailingStop,
+}
+
+impl EditStatus {
+    /// Whether Kraken left the order as it was. `iocWouldNotExecute` is not a
+    /// refusal: the edit applied and part of the order may have filled.
+    #[must_use]
+    pub fn is_refused(self) -> bool {
+        match self {
+            Self::Edited | Self::Filled | Self::IocWouldNotExecute => false,
+            Self::InvalidSize
+            | Self::InvalidPrice
+            | Self::InsufficientAvailableFunds
+            | Self::SelfFill
+            | Self::TooManySmallOrders
+            | Self::OutsidePriceCollar
+            | Self::PostWouldExecute
+            | Self::WouldNotReducePosition
+            | Self::OrderForEditNotFound
+            | Self::OrderForEditNotAStop
+            | Self::EditAlreadyHeld
+            | Self::MakerProtectionOrderLimitExceeded
+            | Self::MarketIsCancelOnly
+            | Self::CannotEditTriggerPriceOfTrailingStop
+            | Self::CannotEditLimitPriceOfTrailingStop => true,
+        }
+    }
 }
 
 /// What happened to a cancel.
@@ -292,6 +403,18 @@ pub enum CancelStatus {
     NotFound,
 }
 
+impl CancelStatus {
+    /// `filled` is a refusal too: the order filled before the cancel arrived,
+    /// so nothing was cancelled.
+    #[must_use]
+    pub fn is_refused(self) -> bool {
+        match self {
+            Self::Cancelled => false,
+            Self::Filled | Self::NotFound => true,
+        }
+    }
+}
+
 /// What a cancel-all found.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum CancelAllStatus {
@@ -301,15 +424,23 @@ pub enum CancelAllStatus {
     Cancelled,
 }
 
-/// What happened to one batch instruction.
+/// What happened to one batch instruction. A row answers in its instruction's
+/// own vocabulary, so this is the batch list joined with the send, edit and
+/// cancel ones: Kraken's batch list lacks `notFound` and others it sends.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum BatchInstructionStatus {
     #[serde(rename = "placed")]
     Placed,
+    #[serde(rename = "partiallyFilled")]
+    PartiallyFilled,
+    #[serde(rename = "filled")]
+    Filled,
     #[serde(rename = "edited")]
     Edited,
     #[serde(rename = "cancelled")]
     Cancelled,
+    #[serde(rename = "notFound")]
+    NotFound,
     #[serde(rename = "invalidOrderType")]
     InvalidOrderType,
     #[serde(rename = "invalidSide")]
@@ -332,6 +463,10 @@ pub enum BatchInstructionStatus {
     ClientOrderIdAlreadyExist,
     #[serde(rename = "clientOrderIdTooLong")]
     ClientOrderIdTooLong,
+    #[serde(rename = "clientOrderIdTooBig")]
+    ClientOrderIdTooBig,
+    #[serde(rename = "clientOrderIdInvalid")]
+    ClientOrderIdInvalid,
     #[serde(rename = "outsidePriceCollar")]
     OutsidePriceCollar,
     #[serde(rename = "postWouldExecute")]
@@ -340,6 +475,36 @@ pub enum BatchInstructionStatus {
     IocWouldNotExecute,
     #[serde(rename = "tooManyOrders")]
     TooManyOrders,
+    #[serde(rename = "wouldCauseLiquidation")]
+    WouldCauseLiquidation,
+    #[serde(rename = "maxPositionViolation")]
+    MaxPositionViolation,
+    #[serde(rename = "wouldIncreasePriceDislocation")]
+    WouldIncreasePriceDislocation,
+    #[serde(rename = "wouldNotReducePosition")]
+    WouldNotReducePosition,
+    #[serde(rename = "marketIsPostOnly")]
+    MarketIsPostOnly,
+    #[serde(rename = "fixedLeverageTooHigh")]
+    FixedLeverageTooHigh,
+    #[serde(rename = "orderForEditNotFound")]
+    OrderForEditNotFound,
+    #[serde(rename = "orderForEditNotAStop")]
+    OrderForEditNotAStop,
+    #[serde(rename = "cannotEditTriggerPriceOfTrailingStop")]
+    CannotEditTriggerPriceOfTrailingStop,
+    #[serde(rename = "cannotEditLimitPriceOfTrailingStop")]
+    CannotEditLimitPriceOfTrailingStop,
+    #[serde(rename = "wouldProcessAfterSpecifiedTime")]
+    WouldProcessAfterSpecifiedTime,
+    #[serde(rename = "invalidDomainConfiguration")]
+    InvalidDomainConfiguration,
+    #[serde(rename = "editAlreadyHeld")]
+    EditAlreadyHeld,
+    #[serde(rename = "makerProtectionOrderLimitExceeded")]
+    MakerProtectionOrderLimitExceeded,
+    #[serde(rename = "marketIsCancelOnly")]
+    MarketIsCancelOnly,
 }
 
 /// Why the engine refused an order or trigger.
@@ -507,5 +672,27 @@ mod tests {
         let cancel = json!({"type": "CANCEL", "uid": "u", "order": null});
         let event: OrderEvent = serde_json::from_value(cancel.clone()).unwrap();
         assert_eq!(serde_json::to_value(&event).unwrap(), cancel);
+    }
+
+    /// Regression: the batch list lacks these, so a reply carrying one lost
+    /// every executed row's receipt to a parse error.
+    #[test]
+    fn a_batch_row_answers_in_its_instructions_vocabulary() {
+        for (token, status) in [
+            ("notFound", BatchInstructionStatus::NotFound),
+            (
+                "orderForEditNotFound",
+                BatchInstructionStatus::OrderForEditNotFound,
+            ),
+            (
+                "wouldNotReducePosition",
+                BatchInstructionStatus::WouldNotReducePosition,
+            ),
+        ] {
+            assert_eq!(
+                serde_json::from_value::<BatchInstructionStatus>(json!(token)).unwrap(),
+                status
+            );
+        }
     }
 }

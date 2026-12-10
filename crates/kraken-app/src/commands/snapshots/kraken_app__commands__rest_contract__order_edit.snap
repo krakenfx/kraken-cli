@@ -1,9 +1,10 @@
 ---
 source: crates/kraken-app/src/commands/rest_contract.rs
-expression: "json!({\n    \"data\": output.data, \"headers\": output.headers, \"rows\": output.rows,\n    \"footer\": output.footer,\n})"
+expression: json_text(published)
 ---
 {
   "data": {
+    "order_id": "OFVXHJ-KPQ3B-VS7ELA",
     "status": "ok",
     "txid": "OFVXHJ-KPQ3B-VS7ELA",
     "originaltxid": "OHYO67-6LP66-HMQ437",
@@ -20,6 +21,10 @@ expression: "json!({\n    \"data\": output.data, \"headers\": output.headers, \"
     "Value"
   ],
   "rows": [
+    [
+      "order_id",
+      "OFVXHJ-KPQ3B-VS7ELA"
+    ],
     [
       "status",
       "ok"

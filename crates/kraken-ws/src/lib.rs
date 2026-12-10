@@ -1,7 +1,6 @@
-//! Kraken v2 WebSocket transport over [`kraken_core`]'s wire model.
-//!
-//! [`StreamClient`] reconnects per endpoint; [`RequestClient`] uses single-use
-//! sockets. Both share one connection layer and an abstract [`TokenSource`].
+//! Kraken WebSocket transport: Spot v2 over [`kraken_core`]'s wire model, and
+//! the Futures v1 [`futures`] feeds. [`StreamClient`] reconnects per endpoint;
+//! [`RequestClient`] uses single-use sockets.
 
 #![warn(missing_debug_implementations)]
 
@@ -16,6 +15,7 @@ mod config;
 mod connection;
 #[cfg(test)]
 mod connection_tests;
+pub mod futures;
 #[cfg(test)]
 mod mock_transport;
 mod request_client;
@@ -29,4 +29,3 @@ pub use connection::{AbortCause, Event};
 pub use request_client::{ReplyBatch, RequestClient};
 pub use stream_client::{EventStream, StreamClient};
 pub use token::{BoxFuture, Minted, TokenSource};
-pub use transport::dangerous_tls_connector;

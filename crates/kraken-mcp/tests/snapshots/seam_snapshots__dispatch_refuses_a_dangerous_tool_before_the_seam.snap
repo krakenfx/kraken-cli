@@ -4,5 +4,5 @@ expression: refusal
 ---
 {
   "code": -32602,
-  "message": "This operation modifies account state. Set \"acknowledged\": true to proceed, or start the server with --allow-dangerous."
+  "message": "This call modifies account state on the configured Kraken account. Without an approval prompt, show the user the exact call and its arguments, and send \"acknowledged\": true only after they approve it. The user can instead start the server with --allow-dangerous."
 }

@@ -1,7 +1,7 @@
 use crate::{
     CommaList, Delivery, KeyedRows, Pair,
-    decimal::Wire,
-    spot::{Endpoint, Public, sealed::Sealed, vocabulary::AssetClass},
+    decimal::Number,
+    spot::{Endpoint, Public, sealed::Sealed, vocabulary::PairClass},
 };
 use rust_decimal::Decimal;
 use serde::{Deserialize, Deserializer, Serialize};
@@ -15,7 +15,7 @@ pub struct TickerQuery {
     /// Every pair of the class when empty.
     #[serde(skip_serializing_if = "CommaList::is_empty")]
     pub pair: CommaList<Pair>,
-    pub asset_class: Option<AssetClass>,
+    pub asset_class: Option<PairClass>,
 }
 
 /// Tickers keyed by Kraken's wire pair name (`XXBTZUSD`), as it answered.
@@ -48,15 +48,15 @@ pub struct Ticker {
 /// Kraken's single-letter keys over positional arrays.
 #[derive(Deserialize)]
 struct WireTicker {
-    a: [Wire; 3],
-    b: [Wire; 3],
-    c: [Wire; 2],
-    v: [Wire; 2],
-    p: [Wire; 2],
+    a: [Number; 3],
+    b: [Number; 3],
+    c: [Number; 2],
+    v: [Number; 2],
+    p: [Number; 2],
     t: [u64; 2],
-    l: [Wire; 2],
-    h: [Wire; 2],
-    o: Wire,
+    l: [Number; 2],
+    h: [Number; 2],
+    o: Number,
 }
 
 impl<'de> Deserialize<'de> for Ticker {
@@ -64,23 +64,23 @@ impl<'de> Deserialize<'de> for Ticker {
         let WireTicker {
             a:
                 [
-                    Wire(ask_price),
-                    Wire(ask_whole_lot_volume),
-                    Wire(ask_lot_volume),
+                    Number(ask_price),
+                    Number(ask_whole_lot_volume),
+                    Number(ask_lot_volume),
                 ],
             b:
                 [
-                    Wire(bid_price),
-                    Wire(bid_whole_lot_volume),
-                    Wire(bid_lot_volume),
+                    Number(bid_price),
+                    Number(bid_whole_lot_volume),
+                    Number(bid_lot_volume),
                 ],
-            c: [Wire(last_price), Wire(last_volume)],
-            v: [Wire(volume_today), Wire(volume_24h)],
-            p: [Wire(vwap_today), Wire(vwap_24h)],
+            c: [Number(last_price), Number(last_volume)],
+            v: [Number(volume_today), Number(volume_24h)],
+            p: [Number(vwap_today), Number(vwap_24h)],
             t: [trades_today, trades_24h],
-            l: [Wire(low_today), Wire(low_24h)],
-            h: [Wire(high_today), Wire(high_24h)],
-            o: Wire(open),
+            l: [Number(low_today), Number(low_24h)],
+            h: [Number(high_today), Number(high_24h)],
+            o: Number(open),
         } = WireTicker::deserialize(d)?;
         Ok(Self {
             ask_price,

@@ -55,12 +55,8 @@ pub enum Command {
     #[command(subcommand)]
     Explain(ExplainCommand),
     /// Submit product feedback (feature request, friction, or bug).
-    ///
-    /// Sent to Kraken over HTTPS. The body comes from `--input-string` or
-    /// `--input-file` and is capped at 8192 UTF-8 bytes.
-    // The structure recommendations live in `long_about`: `--help` shows them,
-    // and a tool call's description does not pay for them.
-    #[command(long_about = crate::feedback::LONG_ABOUT)]
+    #[command(long_about = crate::feedback::long_about())]
+    #[schemars(description = crate::feedback::description())]
     Feedback(Feedback),
     /// Futures trading and market data.
     #[command(subcommand)]
@@ -91,6 +87,12 @@ pub enum Command {
     /// Withdrawal methods.
     #[command(subcommand)]
     Withdrawal(WithdrawalCommand),
+    /// Show the installed and latest CLI versions, the upgrade command, and
+    /// notes and links for newer stable GitHub Releases. Includes commands,
+    /// order types, markets and active fee promotions when the announcements
+    /// explicitly list them. Read-only and keyless. If GitHub is unavailable,
+    /// the latest version is unknown.
+    WhatsNew(WhatsNew),
     /// Strategy workspaces: the account, created and funded once.
     #[command(subcommand)]
     Workspace(WorkspaceCommand),
@@ -101,21 +103,33 @@ pub enum Command {
     /// Sessions: recorded windows over the account journal.
     #[command(subcommand)]
     Session(SessionCommand),
-    /// One-command demo: a recorded session in the `playground` paper
-    /// workspace.
+    /// Run a recorded session in the `playground` paper workspace. Create
+    /// that workspace with explicit fees first.
     Playground(PlaygroundCommand),
+}
+
+#[derive(Debug, clap::Args, serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
+pub struct WhatsNew {
+    /// The active skill's `metadata.kraken_cli_version`. Checks whether that
+    /// skill was shipped with an older CLI. With update checks disabled, the
+    /// comparison runs locally and the latest release version stays unknown.
+    #[arg(long, value_name = "VERSION")]
+    pub skill_cli_version: Option<semver::Version>,
 }
 
 crate::tools! {
     /// The commands that sit at the root of the tree.
     fn root in [] of Command {
         Feedback          as "feedback"        => Feedback,  Local,     None, Tool
-            where ExactlyOne(&["input_string", "input_file"])
+            where Given("input_string")
             example "kraken feedback bug --input-string \"order buy rejected with unclear error\" --llm-model claude-opus-4 -o json";
         WalletTransfer    as "wallet-transfer" => Funding,   Dangerous, Spot, Tool
-            example "kraken wallet-transfer USD 1000 --from Spot --to Futures";
+            example "kraken wallet-transfer USD 1000 --from \"Spot Wallet\" --to \"Futures Wallet\"";
         Withdraw          as "withdraw"        => Funding,   Dangerous, Spot, Tool
             example "kraken withdraw BTC my-btc-wallet 0.1";
+        WhatsNew          as "whats-new"       => Market,    ReadOnly,  None, Tool
+            returns(kraken_release::WhatsNew)
+            example "kraken whats-new -o json";
         PlaygroundCommand as "playground"      => Workspace, Local,     None, Stream
             example "kraken playground";
     }

@@ -9,8 +9,12 @@ pub(crate) mod json;
 pub(crate) mod summary;
 pub(crate) mod table;
 
+mod projection;
 use crate::errors::KrakenError;
+use kraken_contract::value_types::TimeFormat;
 use kraken_workspace::receipt::TradeMode;
+use projection::TableKind;
+pub(crate) use projection::{IsoView, OwnTable, Table};
 use rust_decimal::{Decimal, RoundingStrategy};
 
 /// A `Decimal` ready for `{:.dp}` display: rust_decimal's `Display`
@@ -19,6 +23,11 @@ use rust_decimal::{Decimal, RoundingStrategy};
 /// round away from zero, matching the old float renders.
 pub(crate) fn rounded(value: Decimal, dp: u32) -> Decimal {
     value.round_dp_with_strategy(dp, RoundingStrategy::MidpointAwayFromZero)
+}
+
+/// `value` at exactly `dp` places, [`rounded`] first.
+pub(crate) fn fixed(value: Decimal, dp: u32) -> String {
+    format!("{:.*}", dp as usize, rounded(value, dp))
 }
 
 /// A signed figure at `dp` resolution that keeps its sign when it is too small
@@ -94,6 +103,7 @@ pub enum OutputFormat {
 #[derive(Debug)]
 pub struct CommandOutput {
     pub data: serde_json::Value,
+    kind: TableKind,
     pub(crate) headers: Vec<String>,
     pub(crate) rows: Vec<Vec<String>>,
     /// Lines rendered below the table in table mode. For whole-output notes
@@ -105,18 +115,12 @@ pub struct CommandOutput {
 }
 
 impl CommandOutput {
-    pub(crate) fn new(
+    pub(crate) fn records(
         data: serde_json::Value,
         headers: Vec<String>,
         rows: Vec<Vec<String>>,
     ) -> Self {
-        Self {
-            data,
-            headers,
-            rows,
-            footer: Vec::new(),
-            inline: false,
-        }
+        Self::from_table(data, Table::records(headers, rows))
     }
 
     /// Attach footer lines rendered below the table (table mode only).
@@ -126,25 +130,31 @@ impl CommandOutput {
     }
 
     pub(crate) fn key_value(pairs: Vec<(String, String)>, json_data: serde_json::Value) -> Self {
-        let headers = vec!["Field".to_string(), "Value".to_string()];
-        let rows: Vec<Vec<String>> = pairs.into_iter().map(|(k, v)| vec![k, v]).collect();
-        Self {
-            data: json_data,
+        Self::from_table(json_data, Table::key_value(pairs))
+    }
+
+    pub(crate) fn from_table(data: serde_json::Value, table: Table) -> Self {
+        let Table {
+            kind,
             headers,
             rows,
-            footer: Vec::new(),
+            footer,
+        } = table;
+        Self {
+            data,
+            kind,
+            headers,
+            rows,
+            footer,
             inline: false,
         }
     }
 
     pub(crate) fn message(msg: &str) -> Self {
-        Self {
-            data: serde_json::json!({ "message": msg }),
-            headers: vec!["Message".to_string()],
-            rows: vec![vec![msg.to_string()]],
-            footer: Vec::new(),
-            inline: false,
-        }
+        Self::from_table(
+            serde_json::json!({ "message": msg }),
+            Table::note("Message", msg.to_string()),
+        )
     }
 
     /// A streaming/interactive command's receipt: output already emitted
@@ -152,6 +162,7 @@ impl CommandOutput {
     pub(crate) fn inline() -> Self {
         Self {
             data: serde_json::json!({}),
+            kind: TableKind::Note,
             headers: Vec::new(),
             rows: Vec::new(),
             footer: Vec::new(),
@@ -159,11 +170,8 @@ impl CommandOutput {
         }
     }
 
-    /// Stamp the session that scoped this output: the JSON payload gains a
-    /// `run` field, and the table a `Run` row — after the `Mode` row
-    /// when one leads (paper outputs), else first — with the name in the last
-    /// column and `—` filling any cells between. Single-column outputs carry
-    /// it in JSON only.
+    /// Stamp the session that scoped this output: a `session` JSON field, and a
+    /// `Session` fact wherever the table's [`TableKind`] puts context.
     pub(crate) fn stamp_session(&mut self, name: &str) {
         if let Some(obj) = self.data.as_object_mut() {
             obj.insert("session".into(), serde_json::json!(name));
@@ -189,18 +197,13 @@ impl CommandOutput {
         self.stamp_context_rows(&[(label, value)]);
     }
 
-    /// Carry `label: value` facts about the whole output, in order.
-    ///
-    /// A key/value table takes them as rows, after `Mode` when one leads. A
-    /// wide table (balances, open orders, trades) has real records in those
-    /// columns, so a label row there reads as a bogus record — those get
-    /// footer lines. Single-column outputs carry the facts in JSON only. A
-    /// label already present is left alone, so stamping twice cannot double
-    /// a row.
+    /// Carry whole-output facts, in order, where the table's [`TableKind`] puts
+    /// them: rows after a leading `Mode`, footer lines, or the JSON alone. A
+    /// label already present is skipped, so stamping twice cannot double a row.
     fn stamp_context_rows(&mut self, facts: &[(&str, &str)]) {
-        match self.headers.len() {
-            0 | 1 => {}
-            2 => {
+        match self.kind {
+            TableKind::Note => {}
+            TableKind::Fields => {
                 // After the leading run of context rows, so `Mode`/`Workspace`
                 // keep the top of the table and repeated stamps land in call
                 // order instead of reversing each other.
@@ -225,19 +228,18 @@ impl CommandOutput {
                     at += 1;
                 }
             }
-            _ => self
+            TableKind::Records => self
                 .footer
                 .extend(facts.iter().map(|(l, v)| format!("{l}: {v}"))),
         }
     }
 
     /// Carry summary facts at the END of a key/value table: identity rows
-    /// lead, summaries close. A wide table takes them as footer lines, same
-    /// as context rows; single-column outputs carry them in JSON only.
+    /// lead, summaries close. Elsewhere they go where context facts do.
     fn stamp_summary_rows(&mut self, facts: &[(&str, String)]) {
-        match self.headers.len() {
-            0 | 1 => {}
-            2 => {
+        match self.kind {
+            TableKind::Note => {}
+            TableKind::Fields => {
                 for (label, value) in facts {
                     if self
                         .rows
@@ -249,7 +251,7 @@ impl CommandOutput {
                     self.rows.push(vec![label.to_string(), value.clone()]);
                 }
             }
-            _ => self
+            TableKind::Records => self
                 .footer
                 .extend(facts.iter().map(|(l, v)| format!("{l}: {v}"))),
         }
@@ -367,38 +369,44 @@ impl CommandOutput {
         }
     }
 
-    /// A typed result whose table is its published JSON as key-value rows.
-    pub(crate) fn published(value: &impl serde::Serialize) -> crate::errors::Result<Self> {
-        published_json(value).map(Self::from_untyped)
+    /// A result with no table of its own: its JSON, and a row per top-level
+    /// JSON field.
+    pub(crate) fn field_table(value: &impl serde::Serialize) -> crate::errors::Result<Self> {
+        let data = published_json(value)?;
+        let table = Table::json_fields(&data);
+        Ok(Self::from_table(data, table))
     }
 
-    /// Render a JSON payload with no bespoke table as key-value rows: objects
-    /// by field, arrays by index, anything else as a single `Result` row.
-    pub(crate) fn from_untyped(data: serde_json::Value) -> Self {
-        let pairs: Vec<(String, String)> = if let Some(obj) = data.as_object() {
-            obj.iter()
-                .map(|(k, v)| {
-                    let val = match v {
-                        serde_json::Value::String(s) => s.clone(),
-                        other => other.to_string(),
-                    };
-                    (k.clone(), val)
-                })
-                .collect()
-        } else if let Some(arr) = data.as_array() {
-            arr.iter()
-                .enumerate()
-                .map(|(i, v)| (format!("[{i}]"), v.to_string()))
-                .collect()
-        } else {
-            vec![("Result".into(), data.to_string())]
-        };
-        Self::key_value(pairs, data)
+    pub(crate) fn timed_table<'a, T: OwnTable + IsoView>(
+        format: TimeFormat,
+        reply: &'a T,
+    ) -> crate::errors::Result<Self>
+    where
+        T::View<'a>: OwnTable,
+    {
+        match format {
+            TimeFormat::Unix => Self::own_table(reply),
+            TimeFormat::Iso8601 => Self::own_table(&reply.iso_view()),
+        }
+    }
+
+    pub(crate) fn timed_fields(
+        format: TimeFormat,
+        reply: &impl IsoView,
+    ) -> crate::errors::Result<Self> {
+        match format {
+            TimeFormat::Unix => Self::field_table(reply),
+            TimeFormat::Iso8601 => Self::field_table(&reply.iso_view()),
+        }
+    }
+
+    /// A reply's JSON, and the table it renders from its typed fields.
+    pub(crate) fn own_table(reply: &impl OwnTable) -> crate::errors::Result<Self> {
+        Ok(Self::from_table(published_json(reply)?, reply.table()))
     }
 }
 
-/// A typed result as its published JSON payload. Tables render from this same
-/// value, so the two output formats cannot disagree.
+/// A typed result as its published JSON payload.
 pub(crate) fn published_json(
     value: &impl serde::Serialize,
 ) -> crate::errors::Result<serde_json::Value> {
@@ -408,12 +416,47 @@ pub(crate) fn published_json(
 /// A JSON field as display text, `"-"` when absent — table cells never
 /// render `null` or panic on schema drift.
 pub(crate) fn json_field(val: &serde_json::Value, key: &str) -> String {
-    val.get(key)
-        .map(|v| match v {
-            serde_json::Value::String(s) => s.clone(),
-            other => other.to_string(),
-        })
-        .unwrap_or_else(|| "-".to_string())
+    val.get(key).map_or_else(|| "-".to_string(), cell)
+}
+
+/// An estimate's fee and total, maker first, as `kraken fees --side` shows
+/// them.
+pub(crate) fn cost_rows(cost: &kraken_fees::OrderCost) -> [(&'static str, String); 3] {
+    let ((maker_fee, taker_fee), (maker_total, taker_total)) = (cost.fees(), cost.totals());
+    [
+        (
+            "Fee (maker / taker)",
+            format!("{maker_fee} / {taker_fee} {}", cost.fee_currency()),
+        ),
+        (
+            "Total (maker / taker)",
+            format!("{maker_total} / {taker_total} {}", cost.total_currency()),
+        ),
+        ("Likely role", cost.likely_role().to_string()),
+    ]
+}
+
+/// A JSON value as table text: a string without its quotes, anything else as
+/// JSON.
+pub(crate) fn cell(value: &serde_json::Value) -> String {
+    match value {
+        serde_json::Value::String(text) => text.clone(),
+        other => other.to_string(),
+    }
+}
+
+/// A typed field as its published JSON reads, so a typed table cell matches
+/// the payload digit for digit. `None` prints `-`, like an absent field.
+pub(crate) fn json_cell(value: &impl serde::Serialize) -> String {
+    match serde_json::to_value(value) {
+        Ok(serde_json::Value::Null) => "-".to_string(),
+        Ok(json) => cell(&json),
+        // Unreachable for a reply whose payload already serialized.
+        Err(error) => {
+            tracing::warn!(%error, "a table cell has no JSON form");
+            "-".to_string()
+        }
+    }
 }
 
 pub(crate) fn render(format: OutputFormat, output: &CommandOutput) {
@@ -524,7 +567,7 @@ mod tests {
     /// as labeled footer lines instead of bogus rows.
     #[test]
     fn the_live_stamp_footers_a_wide_table_with_labeled_lines() {
-        let mut out = CommandOutput::new(
+        let mut out = CommandOutput::records(
             json!({}),
             vec!["ID".into(), "Pair".into(), "Volume".into()],
             vec![],
@@ -603,7 +646,7 @@ mod tests {
     /// was the workspace name.
     #[test]
     fn stamp_run_keeps_wide_tables_free_of_label_rows() {
-        let mut out = CommandOutput::new(
+        let mut out = CommandOutput::records(
             json!({"components": []}),
             vec!["Line".into(), "Amount".into(), "Explanation".into()],
             vec![vec!["Total".into(), "-16.83".into(), "ended at…".into()]],
@@ -619,6 +662,33 @@ mod tests {
             out.data.get("session").and_then(|v| v.as_str()),
             Some("board-demo")
         );
+    }
+
+    /// A typed cell prints what the payload prints, trailing zeros included.
+    #[test]
+    fn a_typed_decimal_cell_matches_its_published_json() {
+        let price = dec!(81401.40000);
+        assert_eq!(json_cell(&price), "81401.40000");
+        assert_eq!(json_cell(&price), cell(&published_json(&price).unwrap()));
+    }
+
+    #[test]
+    fn an_absent_typed_field_shows_as_a_dash() {
+        assert_eq!(json_cell(&None::<Decimal>), "-");
+    }
+
+    /// Regression: two columns once meant key/value, so a two-column record
+    /// (`futures fee-schedule-volumes`) took context as a bogus record.
+    #[test]
+    fn a_two_column_records_table_takes_context_in_its_footer() {
+        let mut out = CommandOutput::records(
+            json!({}),
+            vec!["fee_schedule_uid".into(), "volume".into()],
+            vec![vec!["d46c2190".into(), "1500000".into()]],
+        );
+        out.stamp_session("board-demo");
+        assert_eq!(out.rows, vec![vec!["d46c2190", "1500000"]]);
+        assert_eq!(out.footer, ["Session: board-demo"]);
     }
 
     #[test]

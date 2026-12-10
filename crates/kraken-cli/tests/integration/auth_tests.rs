@@ -231,10 +231,27 @@ fn auth_reset_deletes_every_key_and_keeps_the_settings() {
         "{OWN_KEY}{}\n[settings]\ndefault_pair = \"XBTUSD\"\n",
         login_key(FUTURE)
     ));
-    kraken(&home).args(["auth", "reset"]).assert().success();
+    kraken(&home)
+        .args(["auth", "reset", "--yes"])
+        .assert()
+        .success();
     let saved = std::fs::read_to_string(config_dir_in(&home).join("config.toml")).unwrap();
     assert!(!saved.contains("[auth"), "{saved}");
     assert!(saved.contains("default_pair"), "{saved}");
+}
+
+/// Regression: `auth reset` is dangerous in the catalog but deleted the keys
+/// unasked, even with no terminal to ask on.
+#[test]
+fn auth_reset_without_yes_and_no_terminal_is_refused_and_keeps_the_keys() {
+    let home = home_with_config(OWN_KEY);
+    let output = kraken(&home)
+        .args(["auth", "reset", "-o", "json"])
+        .output()
+        .unwrap();
+    assert_eq!(error_category(&output), "validation", "{output:?}");
+    let saved = std::fs::read_to_string(config_dir_in(&home).join("config.toml")).unwrap();
+    assert!(saved.contains("manual-key"), "{saved}");
 }
 
 /// `auth login` with a client ID and `extra`. It must fail validation before

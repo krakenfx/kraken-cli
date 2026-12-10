@@ -1,6 +1,6 @@
 ---
 source: crates/kraken-lab/tests/snapshots.rs
-expression: pass
+expression: json_text(pass)
 ---
 {
   "pass": true,
@@ -8,13 +8,13 @@ expression: pass
     {
       "criterion": "min_return_pct",
       "threshold": 1.0,
-      "observed": 1.87,
+      "observed": 1.8700,
       "pass": true
     },
     {
       "criterion": "min_fills",
-      "threshold": 1.0,
-      "observed": 1.0,
+      "threshold": 1,
+      "observed": 1,
       "pass": true
     }
   ]

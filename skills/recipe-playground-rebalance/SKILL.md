@@ -3,6 +3,7 @@ name: recipe-playground-rebalance
 version: 1.1.0
 description: "Example driver: drive a portfolio-rebalance hypothesis into a recorded session."
 metadata:
+  kraken_cli_version: "0.6.0"
   openclaw:
     category: "recipe"
     domain: "sessions"
@@ -12,6 +13,8 @@ metadata:
 ---
 
 # Playground: Rebalance
+
+Once per session for each distinct `metadata.kraken_cli_version`, pass this skill's stamp to `kraken whats-new --skill-cli-version <version>` or to `kraken_whats_new` as `skill_cli_version`. If the option is unavailable, compare the stamp with `kraken --version` or MCP `serverInfo.version`.
 
 > **PREREQUISITE:** Load the following skills to execute this recipe: `kraken-playground`, `kraken-rebalancing`
 
@@ -37,7 +40,7 @@ Check every 2 hours. Report final weights and P&L.
 
 ## Start the Session
 
-Work inside a paper workspace (create one once: `kraken workspace create rebalance --capital 10000 --mode paper`). Every session, balance and order command below names it with `--workspace rebalance`. An exported `KRAKEN_WORKSPACE` does not reach a later shell, such as a `/loop` fire, and without a workspace `kraken order buy` and `kraken order sell` trade the real account.
+Work inside a paper workspace (create one once: `kraken workspace create rebalance --capital 10000 --mode paper --fee-rate "$PAPER_FEE_RATE"`). Every session, balance and order command below names it with `--workspace rebalance`. An exported `KRAKEN_WORKSPACE` does not reach a later shell, such as a `/loop` fire, and without a workspace `kraken order buy` and `kraken order sell` trade the real account.
 
 ```bash
 kraken --workspace rebalance session start \
@@ -134,7 +137,7 @@ THINK: value the portfolio, then decide each leg.
 - Per symbol: `value = holdings × price`, `current_pct = value / total_value × 100`, `target_pct = target × 100`, `drift = current_pct − target_pct`, `delta_usd = target_value − value` where `target_value = total_value × target`.
 - A leg needs action only when `|drift| > drift_pct` **AND** `|delta_usd| > threshold_usd`. Otherwise leave it.
 
-ACT: **sells before buys.** Execute every overweight leg (`delta_usd < 0`) first so its proceeds land back in cash, then execute the underweight legs. Size each buy against a fee/slippage reserve so the last leg never rejects: keep the buy cost at or below `available_cash / (1 + fee_rate + slippage_rate)` (defaults 0.0026 fee, 0.0 slippage — read them from `kraken workspace show rebalance` if unsure). Between legs, re-read the balance rather than assuming the pre-trade cash, and skip or shrink a buy the remaining cash can no longer fund.
+ACT: **sells before buys.** Execute every overweight leg (`delta_usd < 0`) first so its proceeds land back in cash, then execute the underweight legs. Size each buy against a fee/slippage reserve so the last leg never rejects: keep the buy cost at or below `available_cash / (1 + taker_fee_rate + slippage_rate)` (read both from `kraken workspace show rebalance`). Between legs, re-read the balance rather than assuming the pre-trade cash, and skip or shrink a buy the remaining cash can no longer fund.
 
 ```bash
 # Overweight — sell the excess first

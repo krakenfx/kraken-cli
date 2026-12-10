@@ -5,12 +5,8 @@ use crate::{
     config,
     errors::{KrakenError, Result},
     output::CommandOutput,
-    url_policy,
 };
-use kraken_auth::{
-    AuthClient, ClientId, Config, Endpoints, KeyLifetime, KeySlot, Permissions, ReplacedKey,
-    SavedLogin,
-};
+use kraken_auth::{KeyLifetime, KeySlot, Permissions, ReplacedKey, SavedLogin};
 use kraken_contract::auth::Login;
 use url::Url;
 
@@ -32,7 +28,7 @@ impl Execute for Login {
         let store = config::credential_store()?;
         store.load()?;
 
-        let config = sign_in_config(ctx)?;
+        let client = ctx.venues.login_client()?;
         // Friction, not a boundary: a script can allocate a terminal. Kraken can
         // skip the consent page after a first approval, so without it an agent
         // could mint a trading key with no one at the keyboard.
@@ -43,12 +39,7 @@ impl Execute for Login {
                     .into(),
             ));
         }
-        let http = kraken_rest::Transport::sign_in_http(&crate::cli::rest_options(
-            ctx.accept_invalid_certs,
-        ))?;
-        let pending = AuthClient::new(config, http)
-            .start_login(permissions)
-            .await?;
+        let pending = client.start_login(permissions).await?;
         prompt_sign_in(pending.authorize_url(), no_browser);
         let grant = pending.finish().await?;
 
@@ -61,7 +52,7 @@ impl Execute for Login {
                 "the replaced sign-in key is deleted. Restart a stream or session that still uses it."
             );
         }
-        let overridden_by = report_override(active, ctx.spot.source_in_use());
+        let overridden_by = report_override(active, ctx.venues.spot().source_in_use());
         Ok(signed_in(&saved, active, overridden_by))
     }
 }
@@ -76,49 +67,6 @@ fn key_lifetime(valid_for: Option<&str>) -> Result<KeyLifetime> {
     };
     let parsed = kraken_lab::parse_window(text).map_err(|why| refuse(&why))?;
     KeyLifetime::try_from(parsed).map_err(|why| refuse(&why))
-}
-
-/// kraken-cli's Kraken Connect client: public, PKCE S256, localhost redirects
-/// only. A public client ID is not a secret.
-const KRAKEN_CLI_CLIENT_ID: &str = "230dc4f672711a31e0ae01db611cf68c";
-
-/// Which sign-in page, and where its code goes. A production code needs
-/// verified TLS: it grants the user's real account.
-fn sign_in_config(ctx: &AppContext) -> Result<Config> {
-    let spot = ctx.spot();
-    let authorize = url_policy::resolve_authorize_url_override(
-        ctx.oauth.authorize_url.as_deref(),
-        ctx.allow_any_url_host,
-    )
-    .map_err(|e| e.labelled("--oauth-authorize-url / KRAKEN_OAUTH_AUTHORIZE_URL"))?;
-    let authorize = match authorize {
-        Some(url) => Url::parse(&url)?,
-        None => Endpoints::production().authorize().clone(),
-    };
-    let endpoints = Endpoints::new(authorize, Url::parse(spot.base_url())?)?;
-    if endpoints.is_production() && ctx.accept_invalid_certs {
-        return Err(KrakenError::Validation(
-            "The sign-in to your Kraken account needs verified TLS. Unset \
-             KRAKEN_DANGER_ACCEPT_INVALID_CERTS."
-                .into(),
-        ));
-    }
-    let client_id = client_id_for(ctx.oauth.client_id.as_deref(), &endpoints)?;
-    Ok(Config::new(client_id).with_endpoints(endpoints))
-}
-
-/// The built-in client is registered on the production sign-in page only, so
-/// another page needs its own client ID rather than a confusing remote refusal.
-fn client_id_for(client_id: Option<&str>, endpoints: &Endpoints) -> Result<ClientId> {
-    match client_id {
-        Some(id) => Ok(id.parse()?),
-        None if endpoints.is_production() => Ok(KRAKEN_CLI_CLIENT_ID.parse()?),
-        None => Err(KrakenError::Config(
-            "A sign-in page override (KRAKEN_OAUTH_AUTHORIZE_URL) needs its own client ID: set \
-             KRAKEN_OAUTH_CLIENT_ID."
-                .into(),
-        )),
-    }
 }
 
 /// Always write the URL to stderr. Then a session without a browser, for
@@ -209,33 +157,6 @@ mod tests {
 
     fn old_key() -> KeyName {
         "kraken-cli-0ldkey00".parse().unwrap()
-    }
-
-    fn sign_in_page(authorize: &str) -> Endpoints {
-        Endpoints::new(
-            Url::parse(authorize).unwrap(),
-            Url::parse("https://api.kraken.com").unwrap(),
-        )
-        .unwrap()
-    }
-
-    #[test]
-    fn production_sign_in_uses_the_registered_client() {
-        let id = client_id_for(None, &Endpoints::production()).unwrap();
-        assert_eq!(id.as_str(), "230dc4f672711a31e0ae01db611cf68c");
-    }
-
-    #[test]
-    fn an_explicit_client_id_wins_over_the_registered_one() {
-        let id = client_id_for(Some("abc123"), &Endpoints::production()).unwrap();
-        assert_eq!(id.as_str(), "abc123");
-    }
-
-    #[test]
-    fn another_sign_in_page_never_gets_the_production_client() {
-        let page = sign_in_page("https://sign-in.example/oauth/authorize");
-        let refused = client_id_for(None, &page).unwrap_err();
-        assert!(matches!(refused, KrakenError::Config(_)), "{refused}");
     }
 
     #[test]

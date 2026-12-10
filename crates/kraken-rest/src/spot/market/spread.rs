@@ -1,8 +1,8 @@
 use super::pages::PairPage;
 use crate::{
     Delivery, Pair, UnixTime,
-    decimal::Wire,
-    spot::{Endpoint, Public, sealed::Sealed, vocabulary::AssetClass},
+    decimal::Number,
+    spot::{Endpoint, Public, sealed::Sealed, vocabulary::PairClass},
 };
 use rust_decimal::Decimal;
 use serde::{Deserialize, Deserializer, Serialize};
@@ -15,7 +15,7 @@ pub struct SpreadsQuery {
     pub pair: Pair,
     /// Exclusive lower bound: a previous page's `last`.
     pub since: Option<String>,
-    pub asset_class: Option<AssetClass>,
+    pub asset_class: Option<PairClass>,
 }
 
 /// A page of best bid/ask snapshots. `pair` is Kraken's wire name until the
@@ -37,7 +37,7 @@ pub struct Spread {
 
 impl<'de> Deserialize<'de> for Spread {
     fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-        let (time, Wire(bid), Wire(ask)) = Deserialize::deserialize(d)?;
+        let (time, Number(bid), Number(ask)) = Deserialize::deserialize(d)?;
         Ok(Self { time, bid, ask })
     }
 }

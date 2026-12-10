@@ -15,6 +15,7 @@ pub struct PingParams {}
 
 impl Request for PingParams {
     const METHOD: &'static str = "ping";
+    const WRITES_ORDERS: bool = false;
     type Response = Pong;
 
     fn endpoint(&self) -> Endpoint {

@@ -3,6 +3,7 @@ name: kraken-grid-trading
 version: 1.0.0
 description: "Grid trading strategy with layered buy and sell orders across a price range."
 metadata:
+  kraken_cli_version: "0.6.0"
   openclaw:
     category: "finance"
   requires:
@@ -10,6 +11,8 @@ metadata:
 ---
 
 # kraken-grid-trading
+
+Once per session for each distinct `metadata.kraken_cli_version`, pass this skill's stamp to `kraken whats-new --skill-cli-version <version>` or to `kraken_whats_new` as `skill_cli_version`. If the option is unavailable, compare the stamp with `kraken --version` or MCP `serverInfo.version`.
 
 Use this skill for:
 - placing a grid of limit orders across a price range
@@ -33,25 +36,38 @@ Grid spacing = (upper - lower) / grid levels.
 
 ## Paper Grid Test
 
-Always test in paper mode first:
+Create `sandbox` once in a separate Bash call. Stop if setup fails. Skip setup on later runs in this workspace.
 
 ```bash
-kraken workspace create sandbox --capital 10000 --mode paper -o json 2>/dev/null
-export KRAKEN_WORKSPACE=sandbox
-
-# Place buy grid below current price
-kraken paper buy BTCUSD 0.001 --type limit --price 58000 -o json 2>/dev/null
-kraken paper buy BTCUSD 0.001 --type limit --price 57000 -o json 2>/dev/null
-kraken paper buy BTCUSD 0.001 --type limit --price 56000 -o json 2>/dev/null
-
-# Place sell grid above current price
-kraken paper sell BTCUSD 0.001 --type limit --price 62000 -o json 2>/dev/null
-kraken paper sell BTCUSD 0.001 --type limit --price 63000 -o json 2>/dev/null
-kraken paper sell BTCUSD 0.001 --type limit --price 64000 -o json 2>/dev/null
-
-kraken paper orders -o json 2>/dev/null
-kraken workspace status -o json 2>/dev/null
+set -e
+kraken workspace create sandbox --capital 10000 --mode paper \
+  --fee-rate "${PAPER_FEE_RATE:?Set PAPER_FEE_RATE to your chosen fee fraction}" -o json
 ```
+
+After setup succeeds, run the grid block.
+
+```bash
+(
+  set -euo pipefail
+  # The bids may all rest, so fund the three sell orders first.
+  kraken --workspace sandbox paper buy BTCUSD 0.003 -o json
+
+  # Place buy grid below current price
+  kraken --workspace sandbox paper buy BTCUSD 0.001 --type limit --price 58000 -o json
+  kraken --workspace sandbox paper buy BTCUSD 0.001 --type limit --price 57000 -o json
+  kraken --workspace sandbox paper buy BTCUSD 0.001 --type limit --price 56000 -o json
+
+  # Place sell grid above current price
+  kraken --workspace sandbox paper sell BTCUSD 0.001 --type limit --price 62000 -o json
+  kraken --workspace sandbox paper sell BTCUSD 0.001 --type limit --price 63000 -o json
+  kraken --workspace sandbox paper sell BTCUSD 0.001 --type limit --price 64000 -o json
+
+  kraken --workspace sandbox paper orders -o json
+  kraken workspace status sandbox -o json
+)
+```
+
+After the user confirms a reset, run `kraken workspace reset sandbox --yes -o json`. Once it succeeds, repeat the grid block to place a fresh grid.
 
 ## Live Grid Placement
 
@@ -112,7 +128,8 @@ Cancel all grid orders cleanly. `--yes` skips the CLI prompt, so pass it only af
 kraken order cancel-all --yes -o json 2>/dev/null
 ```
 
-Or cancel specific orders by TXID:
+Or cancel 2 to 50 specific orders by TXID in one request (for a single order,
+use `order cancel`):
 
 ```bash
 kraken order cancel-batch <TXID1> <TXID2> <TXID3> -o json 2>/dev/null

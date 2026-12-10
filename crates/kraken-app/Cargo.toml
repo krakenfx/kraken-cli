@@ -21,34 +21,34 @@ version.workspace      = true
 record-duckdb = ["kraken-recording/duckdb", "kraken-session/duckdb"]
 
 [dependencies]
-anyhow  = "1.0.104"
-chrono  = { workspace = true }
-clap    = { workspace = true, features = ["env"] }
-colored = "3.1.1"
-# duckdb >=1.10503 pins `comfy-table ~7.1`; anything above 7.1.x is
-# unresolvable until upstream relaxes it (duckdb-rs Cargo.toml, comfy-table dep).
-comfy-table      = "7.1.4"
-dialoguer        = "0.12"
-dirs             = { workspace = true }
-futures-util     = { workspace = true }
-humantime        = { workspace = true }
-indicatif        = "0.18.6"
-itertools        = "0.15.0"
-kraken-auth      = { workspace = true }
-kraken-contract  = { workspace = true }
-kraken-core      = { workspace = true, features = ["clap"] }
-kraken-lab       = { workspace = true }
-kraken-paper     = { workspace = true }
-kraken-recipe    = { workspace = true }
-kraken-recording = { workspace = true }
-kraken-replay    = { workspace = true }
-kraken-rest      = { workspace = true }
-kraken-session   = { workspace = true, features = ["clap"] }
-kraken-workspace = { workspace = true }
-kraken-ws        = { workspace = true }
-reqwest          = { workspace = true, features = ["json", "query"] }
-# serde-float: wire prices are JSON numbers, so Decimal must (de)serialize as a
-# number, not rust_decimal's default string form.
+anyhow              = "1.0.105"
+chrono              = { workspace = true }
+clap                = { workspace = true, features = ["env"] }
+colored             = "3.1.1"
+comfy-table         = "7.1.4"
+dialoguer           = "0.12"
+dirs                = { workspace = true }
+futures-util        = { workspace = true }
+humantime           = { workspace = true }
+indicatif           = "0.18.6"
+itertools           = "0.15.0"
+kraken-attribution  = { workspace = true }
+kraken-auth         = { workspace = true }
+kraken-contract     = { workspace = true }
+kraken-core         = { workspace = true, features = ["clap"] }
+kraken-fees         = { workspace = true }
+kraken-lab          = { workspace = true }
+kraken-paper        = { workspace = true }
+kraken-recipe       = { workspace = true }
+kraken-recording    = { workspace = true }
+kraken-release      = { workspace = true }
+kraken-replay       = { workspace = true }
+kraken-rest         = { workspace = true }
+kraken-session      = { workspace = true, features = ["clap"] }
+kraken-types        = { workspace = true }
+kraken-workspace    = { workspace = true }
+kraken-ws           = { workspace = true }
+reqwest             = { workspace = true, features = ["json", "query"] }
 rust_decimal        = { workspace = true }
 rust_decimal_macros = { workspace = true }
 secrecy             = { workspace = true, features = ["serde"] }
@@ -59,12 +59,11 @@ strum               = { workspace = true }
 thiserror           = { workspace = true }
 tokio               = { workspace = true, features = ["fs", "macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
 tokio-stream        = { workspace = true }
-tokio-tungstenite   = { workspace = true }
 tokio-util          = { workspace = true }
 tracing             = { workspace = true }
 tracing-subscriber  = { version = "0.3.23", features = ["env-filter", "json"] }
 url                 = { workspace = true }
-uuid                = { version = "1.28.0", features = ["v4"] }
+uuid                = { workspace = true, features = ["v4"] }
 
 [target.'cfg(unix)'.dependencies]
 # `kill(pid, 0)` liveness probe and SIGTERM delivery for playground's recorder
@@ -77,6 +76,8 @@ assert_cmd = "2.2.2"
 base64 = { workspace = true }
 # Surface snapshots for the MCP tool contract (tests/mcp_surface.rs).
 insta = { workspace = true }
+# Without arbitrary-precision: it calls a serde_json function 1.0.157 removed.
+jsonschema = { version = "0.64.1", default-features = false }
 # Journal-accurate fixture sessions for the timeline consumers' tests;
 # feature unification turns fixtures on for every root test target.
 kraken-session = { workspace = true, features = ["fixtures"] }
@@ -87,7 +88,7 @@ proptest = "1.12.0"
 tempfile = { workspace = true }
 # test-util's paused clock keeps time-based tests (WS read-idle timeout)
 # instant and deterministic.
-tokio    = { version = "1.53.3", features = ["test-util"] }
+tokio    = { version = "1.54.1", features = ["test-util"] }
 wiremock = { workspace = true }
 
 [lints]

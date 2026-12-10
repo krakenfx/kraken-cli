@@ -22,8 +22,8 @@ pub enum RecipeCommand {
     List(List),
     /// Show one recipe's contract and where its artifacts live.
     Show(Show),
-    /// Run a recipe: provision (or reuse) its paper workspace and start the
-    /// session it records.
+    /// Run a recipe in the paper workspace named after it and start the
+    /// session it records. Create the workspace with explicit fees first.
     Run(Run),
 }
 
@@ -90,13 +90,13 @@ pub struct Run {
 crate::tools! {
     /// The `kraken recipe` commands.
     fn recipe in ["recipe"] of RecipeCommand {
-        Create as "create" => Workspace, Local,       None, Tool
+        Create as "create" => Workspace, Local,       None,         Tool
             example "kraken recipe create btc-levels --from-session latest -o json";
-        List   as "list"   => Workspace, ReadOnly,    None, Tool
+        List   as "list"   => Workspace, ReadOnly,    None,         Tool
             example "kraken recipe list -o json";
-        Show   as "show"   => Workspace, ReadOnly,    None, Tool
+        Show   as "show"   => Workspace, ReadOnly,    None,         Tool
             example "kraken recipe show btc-levels -o json";
-        Run    as "run"    => Workspace, LocalOrLive, None, Stream
+        Run    as "run"    => Workspace, LocalOrLive, SpotWhenLive, Stream
             example "kraken recipe run btc-levels --for 15m";
     }
 }

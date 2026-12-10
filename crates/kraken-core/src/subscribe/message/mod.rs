@@ -41,6 +41,9 @@ pub use executions::{
 pub use instrument::{AssetInfo, AssetStatus, InstrumentData, PairInfo, PairStatus};
 pub use level3::{Level3Data, Level3Event, Level3Order};
 pub use ohlc::OhlcData;
-pub use status::{StatusData, SystemStatus};
+pub use status::{
+    Emergency, Impact, IncidentStatus, Maintenance, MaintenancePhase, NextStep, NextStepKind,
+    OrderSubmission, RecommendedAction, Service, StatusData, SystemStatus,
+};
 pub use ticker::TickerData;
 pub use trade::TradeData;

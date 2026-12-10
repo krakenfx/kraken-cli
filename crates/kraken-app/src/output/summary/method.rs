@@ -3,7 +3,7 @@
 use super::{Summarize, SummaryLine};
 use kraken_core::{
     AddOrderResult, AmendOrderResult, CancelAllOrdersAfterResult, CancelOrderResult, CountResult,
-    Pong,
+    Pong, SubscribeAck,
 };
 
 impl Summarize for AddOrderResult {
@@ -42,6 +42,15 @@ impl Summarize for CancelOrderResult {
         SummaryLine::default()
             .field("order_id", self.order_id.as_deref().unwrap_or("-"))
             .opt("cl_ord_id", self.cl_ord_id.as_deref())
+            .warnings(self.warnings.as_deref())
+            .build()
+    }
+}
+
+impl Summarize for SubscribeAck {
+    fn summary(&self) -> String {
+        SummaryLine::default()
+            .opt("symbol", self.symbol.as_deref())
             .warnings(self.warnings.as_deref())
             .build()
     }

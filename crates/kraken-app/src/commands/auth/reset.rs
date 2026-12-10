@@ -1,5 +1,11 @@
 use super::active_key::EXPIRY_FORMAT;
-use crate::{AppContext, commands::Execute, config, errors::Result, output::CommandOutput};
+use crate::{
+    AppContext,
+    commands::{Confirmation, Execute},
+    config,
+    errors::Result,
+    output::CommandOutput,
+};
 use kraken_auth::{CredentialStore, LoginKey};
 use kraken_contract::auth::Reset;
 
@@ -9,6 +15,12 @@ impl Execute for Reset {
         let left = left_on_kraken(&store);
         store.reset()?;
         Ok(render(&left))
+    }
+
+    fn confirmation(&self, _ctx: &AppContext) -> Result<Option<Confirmation>> {
+        Ok(Some(Confirmation::new(
+            "Delete the stored API credentials?",
+        )))
     }
 }
 

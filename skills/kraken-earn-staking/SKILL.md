@@ -3,6 +3,7 @@ name: kraken-earn-staking
 version: 1.0.0
 description: "Discover staking strategies, allocate funds, and track earn positions."
 metadata:
+  kraken_cli_version: "0.6.0"
   openclaw:
     category: "finance"
   requires:
@@ -10,6 +11,8 @@ metadata:
 ---
 
 # kraken-earn-staking
+
+Once per session for each distinct `metadata.kraken_cli_version`, pass this skill's stamp to `kraken whats-new --skill-cli-version <version>` or to `kraken_whats_new` as `skill_cli_version`. If the option is unavailable, compare the stamp with `kraken --version` or MCP `serverInfo.version`.
 
 Use this skill for:
 - browsing available earn/staking strategies
@@ -82,7 +85,9 @@ Key fields in each strategy (under `.items[]`): `id`, `asset`, `apr_estimate`, `
 
 1. Record what is allocated to it now. In `.items[]`, find the entry whose
    `strategy_id` is the strategy's `id`, and note `amount_allocated.total.native` and
-   `amount_allocated.pending.native` (a missing `pending`, or a strategy that is not listed, counts as zero):
+   `amount_allocated.pending.native` (a missing `pending`, or a strategy that is not listed, counts as zero),
+   and the entries in `amount_allocated.unbonding.allocations` and `amount_allocated.exit_queue.allocations`
+   (a missing stage has none):
    ```bash
    kraken earn allocations -o json 2>/dev/null
    ```
@@ -97,7 +102,7 @@ Key fields in each strategy (under `.items[]`): `id`, `asset`, `apr_estimate`, `
 
 Bonded strategies may have unbonding periods. The status response indicates whether funds are pending or available.
 
-If `earn allocate` or `earn deallocate` returns a `network` error with `"verify_first": true`, the move may already have happened. Run `kraken earn allocations -o json` again, compare both values with the ones you recorded, and check `kraken ledgers`. Send the call again only if neither shows the move. `earn allocate-status` and `earn deallocate-status` only say whether a known move is still pending.
+If `earn allocate` or `earn deallocate` returns any error with `"verify_first": true`, the move may already have happened. Run `kraken earn allocations -o json` again, compare both values with the ones you recorded, and check `kraken ledgers`. A bonded deallocation can leave these unchanged until unbonding ends; it also counts as done if `amount_allocated.unbonding.allocations` or `amount_allocated.exit_queue.allocations` holds an entry for the amount that was not there before. Amounts are decimal strings: compare them as numbers. Send the call again only if nothing shows the move. `earn allocate-status` and `earn deallocate-status` only say whether a known move is still pending.
 
 ## View Current Allocations
 

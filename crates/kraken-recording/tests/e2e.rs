@@ -52,7 +52,9 @@ fn status_frame() -> ChannelMessage {
     ChannelMessage {
         body: ChannelData::Status(vec![StatusData {
             api_version: "v2".into(),
-            connection_id: 1,
+            connection_id: Some(1),
+            upcoming_maintenance: None,
+            emergency: None,
             system: SystemStatus::Online,
             version: "2.0".into(),
             extra: ExtraFields::new(),

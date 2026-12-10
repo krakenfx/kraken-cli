@@ -12,7 +12,7 @@ impl Execute for Show {
             Ok(config::credential_store()?.load()?)
         })
         .await??;
-        Ok(render(&stored, ctx.spot.source_in_use()))
+        Ok(render(&stored, ctx.venues.spot().source_in_use()))
     }
 }
 

@@ -50,7 +50,9 @@ mod tests {
             order: OrderRef::ClientOrderId("mine-1".into()),
             order_qty: None,
             display_qty: None,
-            limit_price: Some("51000".parse().unwrap()),
+            limit_price: Some(
+                kraken_types::trade::Price::from(rust_decimal_macros::dec!(51000)).into(),
+            ),
             trigger_price: None,
             pair: None,
             post_only: false,

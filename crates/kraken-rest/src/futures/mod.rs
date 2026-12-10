@@ -29,7 +29,9 @@ pub use sign::sign_challenge;
 use std::{borrow::Cow, fmt, sync::Arc};
 pub use vocabulary::*;
 
-const DEFAULT_URL: &str = "https://futures.kraken.com/derivatives/api/v3";
+/// The production trading API root, used when [`FuturesRest::new`] gets no
+/// override.
+pub const DEFAULT_URL: &str = "https://futures.kraken.com/derivatives/api/v3";
 const TRADING_SUFFIX: &str = "/derivatives/api/v3";
 const HISTORY_SUFFIX: &str = "/api/history/v3";
 
@@ -59,6 +61,13 @@ pub trait Endpoint: Serialize + sealed::Sealed {
             Method::Get | Method::Put => Delivery::Retryable,
             Method::Post => Delivery::AtMostOnce,
         }
+    }
+
+    /// The status token of a request Kraken refused inside a
+    /// `"result": "success"` reply, which then decodes as
+    /// [`RestError::Rejected`].
+    fn refusal(_response: &Self::Response) -> Option<String> {
+        None
     }
 }
 
@@ -218,6 +227,14 @@ impl FuturesRest {
         &self.trading_root
     }
 
+    #[must_use]
+    pub fn with_transport(&self, transport: Transport) -> Self {
+        Self {
+            transport,
+            ..self.clone()
+        }
+    }
+
     /// This client signed in to the account `auth` belongs to.
     #[must_use]
     pub fn authenticate(&self, auth: impl Into<Arc<Auth>>) -> FuturesAccount {
@@ -295,6 +312,15 @@ pub struct FuturesAccount {
 }
 
 impl FuturesAccount {
+    /// This account signing on `rest`'s handle, with the same key.
+    #[must_use]
+    pub fn on(&self, rest: &FuturesRest) -> Self {
+        Self {
+            rest: rest.clone(),
+            auth: Arc::clone(&self.auth),
+        }
+    }
+
     #[must_use]
     pub fn auth(&self) -> &Arc<Auth> {
         &self.auth

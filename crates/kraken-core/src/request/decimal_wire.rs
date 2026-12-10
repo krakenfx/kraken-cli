@@ -1,13 +1,6 @@
-//! Exact (de)serialization for `Decimal` fields that cross the wire boundary as
-//! money.
-//!
-//! The crate-wide `serde-float` default routes `Decimal` through `f64`, which
-//! silently rounds past ~17 significant digits — tolerable on ingest (forced by
-//! the flattened envelope, see the manifest note on `arbitrary_precision`),
-//! never for money we place on the wire. The serializers emit the decimal's own
-//! digits as a raw JSON number; the deserializers capture the raw token and let
-//! `Decimal` parse its own digits, so user-supplied JSON (`--orders`) is never
-//! rounded before the exact serializers run.
+//! Money we place on the wire, as raw JSON tokens: its digits never depend on
+//! serde features, and a plain token `Decimal` cannot hold is refused, not
+//! rounded.
 //!
 //! The deserializers require serde_json's native str/slice deserializer
 //! (`RawValue` does not survive `serde_json::Value` or a `#[serde(flatten)]`

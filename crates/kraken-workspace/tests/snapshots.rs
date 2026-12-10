@@ -5,13 +5,19 @@
 #![allow(clippy::unwrap_used)]
 
 use chrono::{TimeZone, Utc};
-use insta::assert_json_snapshot;
+use insta::assert_snapshot;
 use kraken_workspace::{
     AssetBalance, ListedWorkspace, WORKSPACE_VERSION, WorkspaceBalances, WorkspaceManifest,
     WorkspaceMode, WorkspaceOverview,
     receipt::{OrderReceipt, PaperFill, ReceiptCore, ReceiptStatus, TradeMode},
 };
 use rust_decimal_macros::dec;
+
+/// serde_json's own text: insta's JSON writer cannot print the exact numbers
+/// `arbitrary_precision` keeps.
+fn json_text(value: impl serde::Serialize) -> String {
+    serde_json::to_string_pretty(&value).unwrap()
+}
 
 fn manifest() -> WorkspaceManifest {
     WorkspaceManifest {
@@ -21,7 +27,7 @@ fn manifest() -> WorkspaceManifest {
         capital: dec!(10000),
         currency: "USD".to_string(),
         mode: WorkspaceMode::Paper,
-        fee_rate: dec!(0.0026),
+        fees: kraken_paper::spot::FeeRates::DEFAULT,
         slippage_rate: dec!(0),
         allowed_pairs: Some(vec!["BTC/USD".to_string(), "ETH/USD".to_string()]),
         created_at: Utc.with_ymd_and_hms(2026, 1, 1, 0, 0, 0).unwrap(),
@@ -30,7 +36,7 @@ fn manifest() -> WorkspaceManifest {
 
 #[test]
 fn workspace_manifest_wire_shape_is_pinned() {
-    assert_json_snapshot!(manifest());
+    assert_snapshot!(json_text(manifest()));
 }
 
 /// The 1.0 key set, as a literal: an accidental rename or reorder of the
@@ -56,12 +62,22 @@ fn manifest_1_0_keys_are_pinned() {
             "capital",
             "currency",
             "mode",
-            "fee_rate",
+            "maker_fee_rate",
+            "taker_fee_rate",
             "slippage_rate",
             "allowed_pairs",
             "created_at",
         ]
     );
+}
+
+/// A 0.5.x manifest names one rate; it charges both roles, with no migration.
+#[test]
+fn a_0_5_x_manifest_reads_its_one_rate_as_both() {
+    let stored = r#"{"workspace_version":"1.0","cli_version":"0.5.1","name":"btc","capital":"10000","currency":"USD","mode":"paper","fee_rate":"0.0026","slippage_rate":"0","allowed_pairs":null,"created_at":"2026-01-01T00:00:00Z"}"#;
+    let manifest: WorkspaceManifest = serde_json::from_str(stored).unwrap();
+    let rate = kraken_paper::Rate::try_from(dec!(0.0026)).unwrap();
+    assert_eq!(manifest.fees, kraken_paper::spot::FeeRates::flat(rate));
 }
 
 #[test]
@@ -84,13 +100,13 @@ fn listed_workspaces_include_the_synthesized_default_row() {
             damaged: None,
         },
     ];
-    assert_json_snapshot!(rows);
+    assert_snapshot!(json_text(rows));
 }
 
 #[test]
 fn workspace_overview_wire_shape_is_pinned() {
     let overview: WorkspaceOverview = manifest().into();
-    assert_json_snapshot!(overview);
+    assert_snapshot!(json_text(overview));
 }
 
 #[test]
@@ -119,7 +135,7 @@ fn balances_wire_shape_is_pinned() {
         .into_iter()
         .collect(),
     };
-    assert_json_snapshot!(balances);
+    assert_snapshot!(json_text(balances));
 }
 
 fn receipt_core(mode: TradeMode, status: ReceiptStatus) -> ReceiptCore {
@@ -127,37 +143,39 @@ fn receipt_core(mode: TradeMode, status: ReceiptStatus) -> ReceiptCore {
         mode,
         status,
         order_id: Some("OTEST1-RCPT0-000001".to_string()),
-        pair: Some("BTC/USD".to_string()),
-        side: Some(kraken_core::OrderSide::Buy),
-        order_type: Some("limit".to_string()),
-        volume: Some(dec!(0.01)),
+        pair: "BTC/USD".to_string(),
+        side: kraken_core::OrderSide::Buy,
+        order_type: kraken_core::OrderType::Limit,
+        volume: dec!(0.01),
         price: Some(dec!(50000)),
     }
 }
 
 #[test]
 fn paper_order_receipt_wire_shape_is_pinned() {
-    assert_json_snapshot!(OrderReceipt {
+    assert_snapshot!(json_text(OrderReceipt {
         core: receipt_core(TradeMode::Paper, ReceiptStatus::Filled),
         venue: None,
         paper: Some(PaperFill {
-            trade_id: Some("PAPER-00002".to_string()),
-            fee: Some(dec!(1.3)),
-            cost: Some(dec!(500)),
+            trade_id: "PAPER-00002".to_string(),
+            fee: dec!(1.3),
+            cost: dec!(500),
         }),
-    });
+        cost: None,
+    }));
 }
 
 #[test]
 fn live_order_receipt_wire_shape_is_pinned() {
-    assert_json_snapshot!(OrderReceipt {
+    assert_snapshot!(json_text(OrderReceipt {
         core: receipt_core(TradeMode::Live, ReceiptStatus::Submitted),
         venue: Some(serde_json::json!({
             "descr": { "order": "buy 0.01000000 XBTUSD @ limit 50000.0" },
             "txid": ["OTEST1-RCPT0-000001"]
         })),
         paper: None,
-    });
+        cost: None,
+    }));
 }
 
 mod proptests {

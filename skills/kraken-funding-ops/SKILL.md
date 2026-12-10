@@ -3,6 +3,7 @@ name: kraken-funding-ops
 version: 1.0.0
 description: "Manage deposits, withdrawals, and wallet transfers safely."
 metadata:
+  kraken_cli_version: "0.6.0"
   openclaw:
     category: "finance"
   requires:
@@ -10,6 +11,8 @@ metadata:
 ---
 
 # kraken-funding-ops
+
+Once per session for each distinct `metadata.kraken_cli_version`, pass this skill's stamp to `kraken whats-new --skill-cli-version <version>` or to `kraken_whats_new` as `skill_cli_version`. If the option is unavailable, compare the stamp with `kraken --version` or MCP `serverInfo.version`.
 
 Use this skill for:
 - checking deposit methods and addresses
@@ -23,11 +26,14 @@ Use this skill for:
    ```bash
    kraken deposit methods BTC -o json 2>/dev/null
    ```
-2. Get a deposit address:
+2. Get a deposit address. `deposit addresses` is flagged dangerous and the CLI
+   does not prompt, so get explicit human approval first. A workspace refuses it
+   with `validation`; unset `KRAKEN_WORKSPACE` to run it:
    ```bash
    kraken deposit addresses BTC "Bitcoin" -o json 2>/dev/null
    ```
-3. Generate a new address (if supported):
+3. Generate a new address (if supported). This takes a new address on the real
+   account, so it needs its own approval:
    ```bash
    kraken deposit addresses BTC "Bitcoin" --new -o json 2>/dev/null
    ```
@@ -82,7 +88,7 @@ kraken withdrawal cancel BTC <REFID> -o json 2>/dev/null
 Move funds between spot and futures wallets:
 
 ```bash
-kraken wallet-transfer USD 1000 --from <SPOT_IIBAN> --to <FUTURES_IIBAN> -o json 2>/dev/null
+kraken wallet-transfer USD 1000 --from "Spot Wallet" --to "Futures Wallet" -o json 2>/dev/null
 ```
 
 Futures-specific transfer:
@@ -109,7 +115,7 @@ INFO=$(kraken withdrawal info BTC "my-btc-address" 0.5 -o json 2>/dev/null)
 
 ## Hard Rules
 
-- Withdrawals are flagged as dangerous. Never execute without explicit human approval.
+- Withdrawals and `deposit addresses` are flagged as dangerous. Never execute them without explicit human approval.
 - Always verify the withdrawal address matches a pre-approved address in account settings.
 - Use `--verified true` when listing addresses to confirm approval status.
 - Check fees before every withdrawal; network fees fluctuate.

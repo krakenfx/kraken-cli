@@ -3,6 +3,7 @@ name: kraken-portfolio-intel
 version: 1.0.0
 description: "Portfolio analysis, P&L tracking, trade history, and export reports."
 metadata:
+  kraken_cli_version: "0.6.0"
   openclaw:
     category: "finance"
   requires:
@@ -10,6 +11,8 @@ metadata:
 ---
 
 # kraken-portfolio-intel
+
+Once per session for each distinct `metadata.kraken_cli_version`, pass this skill's stamp to `kraken whats-new --skill-cli-version <version>` or to `kraken_whats_new` as `skill_cli_version`. If the option is unavailable, compare the stamp with `kraken --version` or MCP `serverInfo.version`.
 
 Use this skill for:
 - reading balances and computing portfolio value
@@ -117,17 +120,17 @@ kraken ledgers --asset BTC --type trade --start 1704067200 --end 1706745600 -o j
 
 ## Fee Analysis
 
-Check current volume and fee tier:
+Check the account's fee rates, 30-day volume and next fee tier:
 
 ```bash
-kraken volume --pair BTCUSD -o json 2>/dev/null
+kraken fees BTCUSD -o json 2>/dev/null
 ```
 
-The response includes 30-day volume and the corresponding maker/taker fee rates.
+`kraken-fee-optimization` explains the fields.
 
 ## Export Reports
 
-Request a trade or ledger export for offline analysis:
+Request a trade or ledger export for offline analysis (`export-report` is flagged dangerous: it queues a report on the real account, so confirm with the user first, and a workspace refuses it):
 
 ```bash
 kraken export-report --report trades --description "Q1 2024 trades" --format CSV --starttm 1704067200 --endtm 1711929600 -o json 2>/dev/null

@@ -3,7 +3,7 @@
 //! the can't-disagree contract proven from outside the crate.
 
 use kraken_lab::score;
-use kraken_paper::{OrderSide, account::Origin};
+use kraken_paper::{OrderSide, spot::account::Origin};
 use kraken_replay::explain_pnl;
 use kraken_session::{
     manifest::SessionOutcome,
@@ -43,6 +43,7 @@ fn stopped_session() -> SessionTimeline {
         ended_at: "2026-01-01T00:00:04Z".parse().unwrap(),
         final_value: dec!(10_187),
         pnl: dec!(187),
+        reconciled: None,
     });
     builder.session(None, manifest)
 }

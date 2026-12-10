@@ -38,4 +38,7 @@ pub use cancel_all::{CancelAllParams, CountResult};
 pub use cancel_all_orders_after::{CancelAllOrdersAfterParams, CancelAllOrdersAfterResult};
 pub use cancel_order::{CancelOrderParams, CancelOrderResult};
 pub use ping::{PingParams, Pong};
-pub use value::{FeePreference, PriceType, StpType, TimeInForce, TriggerReference};
+pub use value::{
+    FeePreference, OrderUserref, OrderUserrefError, PriceType, StpType, TimeInForce,
+    TriggerReference,
+};

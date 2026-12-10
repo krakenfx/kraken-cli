@@ -1,6 +1,6 @@
 ---
 source: crates/kraken-app/src/commands/rest_contract.rs
-expression: "json!({\n    \"data\": output.data, \"headers\": output.headers, \"rows\": output.rows,\n    \"footer\": output.footer,\n})"
+expression: json_text(&published)
 ---
 {
   "data": {
@@ -9,18 +9,18 @@ expression: "json!({\n    \"data\": output.data, \"headers\": output.headers, \"
     "spreads": [
       {
         "time": 1792499885,
-        "bid": 81399.9,
-        "ask": 81416.0
+        "bid": 81399.90000,
+        "ask": 81416.00000
       },
       {
         "time": 1792499885,
-        "bid": 81399.9,
-        "ask": 81401.4
+        "bid": 81399.90000,
+        "ask": 81401.40000
       },
       {
         "time": 1792499885,
-        "bid": 81401.3,
-        "ask": 81401.4
+        "bid": 81401.30000,
+        "ask": 81401.40000
       }
     ]
   },
@@ -32,18 +32,18 @@ expression: "json!({\n    \"data\": output.data, \"headers\": output.headers, \"
   "rows": [
     [
       "1792499885",
-      "81401.3",
-      "81401.4"
+      "81401.30000",
+      "81401.40000"
     ],
     [
       "1792499885",
-      "81399.9",
-      "81401.4"
+      "81399.90000",
+      "81401.40000"
     ],
     [
       "1792499885",
-      "81399.9",
-      "81416.0"
+      "81399.90000",
+      "81416.00000"
     ]
   ],
   "footer": []

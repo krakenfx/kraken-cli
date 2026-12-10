@@ -1,0 +1,16 @@
+---
+source: crates/kraken-app/src/commands/rest_contract.rs
+expression: "json_text(json!({\"headers\": iso.headers, \"rows\": iso.rows}))"
+---
+{
+  "headers": [
+    "Field",
+    "Value"
+  ],
+  "rows": [
+    [
+      "L4UESK-KG3EQ-UFO4T5",
+      "{\"refid\":\"TJKLXF-PGMUI-4NTLXU\",\"time\":\"1688464484.1787\",\"ledger_type\":\"trade\",\"subtype\":\"\",\"aclass\":\"currency\",\"asset\":\"GBP\",\"amount\":-24.5000,\"fee\":0.0490,\"balance\":459567.9171,\"time_iso\":\"2023-07-04T09:54:44.1787Z\"}"
+    ]
+  ]
+}

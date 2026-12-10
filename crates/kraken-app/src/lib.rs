@@ -17,19 +17,21 @@ pub mod cli;
 pub(crate) mod commands;
 pub mod config;
 pub mod errors;
-pub(crate) mod futures_paper;
+pub(crate) mod local_file;
 pub mod logging;
 pub(crate) mod monitor;
 pub mod output;
 pub(crate) mod process;
 pub(crate) mod record;
+mod release;
 pub(crate) mod session;
 pub(crate) mod sink;
 pub(crate) mod stream;
 pub mod telemetry;
+pub mod update;
 pub(crate) mod url_policy;
+pub mod usage;
 pub(crate) mod venue;
-pub(crate) mod ws_token;
 
 pub use cli::{
     AppContext, Cli, ConnectionArgs, GlobalArgs, InteractiveArgs, LineFlags, MonitorArgs,
@@ -37,4 +39,5 @@ pub use cli::{
 // The three entry points a front-end needs, and the one read it needs to
 // announce which account it is addressing. Everything else stays internal:
 // this list is the whole contract between the engine and its adapters.
-pub use commands::{active_manifest, dispatch, execute_command, run};
+pub use commands::{active_ledger, dispatch, execute_command, run};
+pub use local_file::LocalFiles;

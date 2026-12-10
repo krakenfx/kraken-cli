@@ -6,6 +6,8 @@
 //! workspace claims, what the account holds, and what other live workspaces
 //! have already claimed of it.
 
+use crate::{Result, WorkspaceError};
+use kraken_types::AssetCode;
 use rust_decimal::Decimal;
 use serde::Serialize;
 
@@ -40,6 +42,32 @@ impl Claims {
             total,
             complete: true,
         }
+    }
+}
+
+/// The account behind an allocation as read once: what it holds of the
+/// allocation's asset, and what other live workspaces claim of it. Held apart
+/// from the claim, which a later fold of the same ledger can still move.
+#[derive(Debug, Clone)]
+pub struct AccountBehind {
+    asset: AssetCode,
+    held: Option<Decimal>,
+    elsewhere: Claims,
+}
+
+impl AccountBehind {
+    /// `held` is `None` when the venue balance could not be read.
+    pub fn new(asset: AssetCode, held: Option<Decimal>, elsewhere: Claims) -> Self {
+        Self {
+            asset,
+            held,
+            elsewhere,
+        }
+    }
+
+    /// A claim of `claim` set against this account.
+    pub fn backing(&self, claim: Decimal) -> Backing {
+        Backing::evaluate(self.asset.clone(), claim, self.elsewhere, self.held)
     }
 }
 
@@ -89,6 +117,22 @@ impl Backing {
             account,
             allocated_elsewhere: allocated_elsewhere.total,
             unallocated,
+        }
+    }
+
+    /// Refuse to open an allocation of `currency` (as the caller named it) the
+    /// account cannot cover: a claim nobody can check is not a safer claim.
+    pub fn ensure_claimable(&self, currency: &str) -> Result<()> {
+        match self.status {
+            BackingStatus::Backed => Ok(()),
+            BackingStatus::OverAllocated => Err(WorkspaceError::AllocationUncovered {
+                currency: currency.to_owned(),
+                backing: Box::new(self.clone()),
+            }),
+            BackingStatus::Unverified => Err(WorkspaceError::AllocationUnchecked {
+                currency: currency.to_owned(),
+                backing: Box::new(self.clone()),
+            }),
         }
     }
 
@@ -148,6 +192,37 @@ mod tests {
         let backing = Backing::evaluate("BTC", dec!(100), Claims::known(dec!(0)), None);
         assert_eq!(backing.status, BackingStatus::Unverified);
         assert!(backing.summary().contains("unverified"));
+    }
+
+    /// The refusals are published envelope messages, worded in the currency
+    /// as the caller named it.
+    #[test]
+    fn an_unbacked_claim_is_refused_naming_its_numbers() {
+        let crowded =
+            Backing::evaluate("BTC", dec!(100), Claims::known(dec!(950)), Some(dec!(1000)));
+        let err = crowded.ensure_claimable("XBT").unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            format!(
+                "cannot allocate 100 XBT to a live workspace: {}",
+                crowded.summary()
+            )
+        );
+        assert_eq!(err.category(), kraken_core::ErrorCategory::Validation);
+    }
+
+    #[test]
+    fn an_unverifiable_claim_is_refused_until_it_can_be_checked() {
+        let unread = Backing::evaluate("BTC", dec!(100), Claims::known(dec!(0)), None);
+        let err = unread.ensure_claimable("BTC").unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            format!(
+                "cannot allocate 100 BTC to a live workspace before the claim can be checked: {}",
+                unread.summary()
+            )
+        );
+        assert_eq!(err.category(), kraken_core::ErrorCategory::Validation);
     }
 
     /// Nor may an unreadable neighbour: its claim is unknown, so the headroom

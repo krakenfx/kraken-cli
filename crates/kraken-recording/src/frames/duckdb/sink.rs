@@ -64,10 +64,7 @@ impl DuckdbSink {
         // open(), between the engine creating the file and the bootstrap
         // transaction committing. Either way, bootstrap it; a file with
         // tables but no stamp stays refused below.
-        let is_new = db.scalar_u64(
-            "SELECT count(*) FROM information_schema.tables WHERE table_catalog = \
-             current_database() AND table_schema = 'main'",
-        )? == 0;
+        let is_new = db.is_empty()?;
         // Generate the DDL for `_meta` plus a table for each channel this session
         // records, and apply it idempotently — so a tape carries only the
         // tables it uses, not an empty table for every channel. Reopening to

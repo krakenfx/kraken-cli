@@ -8,12 +8,13 @@ mod login;
 mod oauth;
 
 pub use credentials::{
-    CredentialSource, CredentialStore, Credentials, Engine, KeyPair, KeySlot, LoginKey,
-    SecretSource, StoredAuth, Supplied, read_secret, resolve_stored, resolve_supplied,
+    CredentialSource, CredentialStore, Credentials, Engine, EnvNames, KeyPair, KeySlot, KeyTiers,
+    LoginKey, SecretSource, StoredAuth, StoredKeys, Supplied, is_usable_secret, read_secret,
+    write_private_file,
 };
 pub use error::{Error, KeyMismatch, Result};
 pub use login::{ReplacedKey, SavedLogin, save_login_key};
 pub use oauth::{
-    ApiKey, AuthClient, ClientId, Config, Endpoints, Grant, KeyLifetime, KeyName,
-    PRODUCTION_SIGN_IN_HOST, PendingLogin, Permission, Permissions,
+    ApiKey, AuthClient, ClientId, Config, Endpoints, Grant, KeyLifetime, KeyName, PendingLogin,
+    Permission, Permissions,
 };

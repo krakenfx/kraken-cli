@@ -4,7 +4,7 @@
 //! remain derivable from the recorded curve and ledger.
 
 use crate::{Curve, Result, replay, trades::RoundTrip};
-use kraken_paper::{OrderSide, PaperTrade};
+use kraken_paper::{OrderSide, spot::PaperTrade};
 use kraken_replay::{Anchor, ComponentKind, ComponentLine, PnlReport, explain_pnl};
 use kraken_session::timeline::SessionTimeline;
 use rust_decimal::Decimal;
@@ -19,7 +19,12 @@ pub fn score(session: &SessionTimeline) -> Result<Scorecard> {
     let folded = replay(session)?;
 
     let source = source_of(&session.manifest);
-    let metrics = metrics(&report, &folded.curve, &folded.fills);
+    let metrics = metrics(
+        &report,
+        &folded.curve,
+        &folded.fills,
+        session.manifest.window.opening_complete,
+    );
     let trades = trade_stats(&report, &folded.fills);
     let curve = curve_summary(&folded.curve);
     let divergence = divergence_caveat(&report.anchor, &curve);
@@ -133,8 +138,9 @@ fn source_of(manifest: &kraken_session::manifest::SessionManifest) -> ScoreSourc
 #[skip_serializing_none]
 #[derive(Debug, Serialize)]
 pub struct Metrics {
-    /// `total_pnl / starting_balance`, in percent. `None` only for a
-    /// zero-balance epoch (a hand-edited journal).
+    /// `total_pnl / starting_balance`, in percent. `None` for a zero-balance
+    /// epoch (a hand-edited journal), or when the opening could not price every
+    /// holding: the total then carries the value of what the open missed.
     pub return_pct: Option<Decimal>,
     /// Largest peak-to-trough drop on the marked curve (≥ 0); `None` when
     /// the curve has no points.
@@ -200,7 +206,12 @@ pub struct CurveSummary {
     pub unmarked: BTreeSet<String>,
 }
 
-fn metrics(report: &PnlReport, curve: &Curve, fills: &[PaperTrade]) -> Metrics {
+fn metrics(
+    report: &PnlReport,
+    curve: &Curve,
+    fills: &[PaperTrade],
+    opening_complete: bool,
+) -> Metrics {
     let component = |kind: ComponentKind| {
         report
             .components
@@ -226,7 +237,8 @@ fn metrics(report: &PnlReport, curve: &Curve, fills: &[PaperTrade]) -> Metrics {
             .anchor
             .total_pnl
             .checked_div(report.anchor.starting_balance)
-            .map(|ratio| ratio * dec!(100)),
+            .map(|ratio| ratio * dec!(100))
+            .filter(|_| opening_complete),
         max_drawdown,
         max_drawdown_pct,
         fees: component(ComponentKind::Fees),
@@ -402,7 +414,7 @@ fn merged_caveats(report: Vec<String>, fold: impl IntoIterator<Item = String>) -
 mod tests {
     use super::*;
     use crate::LabError;
-    use kraken_paper::account::Origin;
+    use kraken_paper::spot::account::Origin;
     use kraken_session::{
         manifest::SessionOutcome,
         timeline::fixtures::{self, SessionBuilder},
@@ -439,6 +451,7 @@ mod tests {
             ended_at: "2026-01-01T00:00:04Z".parse().unwrap(),
             final_value: dec!(10_187),
             pnl: dec!(187),
+            reconciled: None,
         });
         builder.session(None, manifest)
     }
@@ -501,6 +514,7 @@ mod tests {
             ended_at: "2026-01-01T00:00:05Z".parse().unwrap(),
             final_value: dec!(10_200),
             pnl: dec!(200),
+            reconciled: None,
         });
         let card = score(&builder.session(None, manifest)).unwrap();
 
@@ -549,6 +563,7 @@ mod tests {
             ended_at: "2026-01-01T00:00:05Z".parse().unwrap(),
             final_value: dec!(9_900),
             pnl: dec!(-100),
+            reconciled: None,
         });
         let card = score(&builder.session(None, manifest)).unwrap();
 
@@ -572,6 +587,7 @@ mod tests {
             ended_at: "2026-01-01T00:00:02Z".parse().unwrap(),
             final_value: dec!(10_000),
             pnl: dec!(0),
+            reconciled: None,
         });
         let card = score(&builder.session(None, manifest)).unwrap();
 
@@ -629,6 +645,7 @@ mod tests {
             ended_at: "2026-01-01T00:00:07Z".parse().unwrap(),
             final_value: dec!(10_200),
             pnl: dec!(200),
+            reconciled: None,
         });
         let session = builder.session(None, manifest);
 
@@ -672,6 +689,7 @@ mod tests {
             ended_at: "2026-01-01T00:00:06Z".parse().unwrap(),
             final_value: dec!(8_900),
             pnl: dec!(7_900),
+            reconciled: None,
         });
         let session = builder.session(None, manifest);
 
@@ -796,6 +814,7 @@ mod tests {
             ended_at: "2026-01-01T00:00:04Z".parse().unwrap(),
             final_value: dec!(10_200),
             pnl: dec!(200),
+            reconciled: None,
         });
         let card = score(&session).unwrap();
         assert!(
@@ -817,6 +836,7 @@ mod tests {
             ended_at: "2026-01-01T00:00:04Z".parse().unwrap(),
             final_value: dec!(10_187),
             pnl: dec!(187),
+            reconciled: None,
         });
         let card = score(&session).unwrap();
         assert!(
@@ -844,6 +864,22 @@ mod tests {
             },
         ];
         assert_eq!(profit_factor(&trips), None);
+    }
+
+    /// An opening that missed a holding lets the total carry that holding's
+    /// whole value; a return criterion must fail closed on it.
+    #[test]
+    fn an_incomplete_opening_gives_no_return_so_a_return_criterion_fails() {
+        let mut session = stopped_session();
+        session.manifest.window.opening_complete = false;
+        let card = score(&session).unwrap();
+
+        assert_eq!(card.metrics.return_pct, None);
+        let criteria = crate::Criteria {
+            min_return_pct: Some(dec!(-100)),
+            ..crate::Criteria::default()
+        };
+        assert!(!criteria.evaluate(&card).pass);
     }
 
     #[test]
