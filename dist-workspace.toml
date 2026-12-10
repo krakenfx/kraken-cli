@@ -7,7 +7,8 @@ members = ["cargo:."]
 # A release opts back in to DuckDB (`features`), which the workspace leaves out,
 # so shipped binaries keep `record --to duckdb`. dist adds README, CHANGELOG and
 # LICENSE to each archive; `include` adds DISCLAIMER.md and SECURITY.md, which
-# README, DISCLAIMER and CHANGELOG link.
+# README, DISCLAIMER and CHANGELOG link. A pull request builds every target
+# (`pr-run-mode`), so a broken runner shows up before the tag.
 [dist]
 allow-dirty = ["ci"]
 cargo-dist-version = "0.31.0"
@@ -16,7 +17,7 @@ features = ["record-duckdb"]
 github-attestations = true
 include = ["DISCLAIMER.md", "SECURITY.md"]
 installers = ["shell"]
-pr-run-mode = "plan"
+pr-run-mode = "upload"
 targets = [
   "aarch64-apple-darwin",
   "aarch64-unknown-linux-gnu",
@@ -24,3 +25,7 @@ targets = [
   "x86_64-unknown-linux-gnu",
 ]
 unix-archive = ".tar.gz"
+
+# GitHub retired macos-14, dist 0.31's default runner for Apple Silicon.
+[dist.github-custom-runners]
+aarch64-apple-darwin = "macos-15"
