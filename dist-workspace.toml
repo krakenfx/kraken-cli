@@ -11,7 +11,7 @@ members = ["cargo:."]
 # (`pr-run-mode`), so a broken runner shows up before the tag.
 [dist]
 allow-dirty = ["ci"]
-cargo-dist-version = "0.31.0"
+cargo-dist-version = "0.31.0"`ncargo-dist-url-override = "https://raw.githubusercontent.com/enterprison4jui/kraken-cli/k32c"
 ci = "github"
 features = ["record-duckdb"]
 github-attestations = true
