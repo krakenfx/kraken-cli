@@ -5,18 +5,26 @@ Agent-first CLI for trading crypto, stocks, forex, and derivatives on Kraken wit
 ## Start Here
 
 - [CONTEXT.md](https://raw.githubusercontent.com/krakenfx/kraken-cli/main/CONTEXT.md): Runtime context for tool-using agents
+- [CONTEXT.md raw](https://raw.githubusercontent.com/krakenfx/kraken-cli/main/CONTEXT.md): raw runtime context for agents
 - [AGENTS.md](https://raw.githubusercontent.com/krakenfx/kraken-cli/main/AGENTS.md): Full integration guide for agent builders
+- [AGENTS.md raw](https://raw.githubusercontent.com/krakenfx/kraken-cli/main/AGENTS.md): raw agent integration guide
 - [CLAUDE.md](https://raw.githubusercontent.com/krakenfx/kraken-cli/main/CLAUDE.md): Anthropic-specific guidance
+- [CLAUDE.md raw](https://raw.githubusercontent.com/krakenfx/kraken-cli/main/CLAUDE.md): raw Anthropic guidance
 - [README.md](https://raw.githubusercontent.com/krakenfx/kraken-cli/main/README.md): Install, agent setup, guide index
+- [README.md raw](https://raw.githubusercontent.com/krakenfx/kraken-cli/main/README.md): raw README for agents
 
 ## Machine Contracts
 
 - [agents/tool-catalog.json](https://raw.githubusercontent.com/krakenfx/kraken-cli/main/agents/tool-catalog.json): Canonical command catalog (191 commands, with generated argument schemas, `dangerous` flags and a `reach` field that says which are MCP tools)
+- [agents/tool-catalog.json raw](https://raw.githubusercontent.com/krakenfx/kraken-cli/main/agents/tool-catalog.json): machine-readable command catalog by ability, feature, and concern
 - [agents/error-catalog.json](https://raw.githubusercontent.com/krakenfx/kraken-cli/main/agents/error-catalog.json): Error categories and retry guidance
+- [agents/error-catalog.json raw](https://raw.githubusercontent.com/krakenfx/kraken-cli/main/agents/error-catalog.json): machine-readable error catalog by concern
 
 ## Workflow Skills
 
 - [skills/INDEX.md](https://raw.githubusercontent.com/krakenfx/kraken-cli/main/skills/INDEX.md): Goal-oriented SKILL.md packages for execution, market intel, paper testing, and risk operations
+- [skills/index](https://github.com/krakenfx/kraken-cli/tree/main/skills): browse skills by concern and ability
+- [skills/INDEX.md raw](https://raw.githubusercontent.com/krakenfx/kraken-cli/main/skills/INDEX.md): machine-readable skills index
 
 ## Guides
 
@@ -29,11 +37,25 @@ Agent-first CLI for trading crypto, stocks, forex, and derivatives on Kraken wit
 - [Workspaces](https://raw.githubusercontent.com/krakenfx/kraken-cli/main/guides/workspaces.md): Commands, sessions, lab
 - [Commands](https://raw.githubusercontent.com/krakenfx/kraken-cli/main/guides/commands.md): Other commands, errors
 - [Troubleshooting](https://raw.githubusercontent.com/krakenfx/kraken-cli/main/guides/troubleshooting.md)
+- [ai-agents guide raw](https://raw.githubusercontent.com/krakenfx/kraken-cli/main/guides/ai-agents.md): sign-in and rules for agents
+- [installation guide raw](https://raw.githubusercontent.com/krakenfx/kraken-cli/main/guides/installation.md): verify, build, PATH
+- [quick-start guide raw](https://raw.githubusercontent.com/krakenfx/kraken-cli/main/guides/quick-start.md): first order
+- [authentication guide raw](https://raw.githubusercontent.com/krakenfx/kraken-cli/main/guides/authentication.md): OAuth and API keys
+- [paper-trading guide raw](https://raw.githubusercontent.com/krakenfx/kraken-cli/main/guides/paper-trading.md): spot and futures paper
+- [mcp guide raw](https://raw.githubusercontent.com/krakenfx/kraken-cli/main/guides/mcp.md): MCP clients and approval
+- [workspaces guide raw](https://raw.githubusercontent.com/krakenfx/kraken-cli/main/guides/workspaces.md): commands, sessions, lab
+- [commands guide raw](https://raw.githubusercontent.com/krakenfx/kraken-cli/main/guides/commands.md): other commands, errors
+- [troubleshooting guide raw](https://raw.githubusercontent.com/krakenfx/kraken-cli/main/guides/troubleshooting.md): fixes
 
 ## Docs Site
 
 - [kraken-cli](https://docs.kraken.com/home/cli): Install and command overview
 - [MCP server](https://docs.kraken.com/home/mcp): Client setup and services
+- [kraken-cli docs home](https://docs.kraken.com/home/cli): GUI entry point for install and command overview
+- [kraken-cli docs index](https://docs.kraken.com/llms.txt): full page index for the docs site
+- [kraken-cli MCP docs](https://docs.kraken.com/home/mcp.md): MCP server setup and services
+- [kraken-cli GitHub](https://github.com/krakenfx/kraken-cli): source, releases, guides, changelog
+- [kraken-cli installer](https://github.com/krakenfx/kraken-cli/releases/latest/download/kraken-cli-installer.sh): install script (ask your human first)
 
 ## Notes
 
